@@ -233,6 +233,71 @@ html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}
 .ifull{margin-left:auto;flex:0 0 auto;color:var(--muted);font-size:11px;
   padding:1px 6px;border:1px solid var(--line);border-radius:6px;text-decoration:none}
 .ifull:hover{color:var(--fg);border-color:var(--accent);text-decoration:none}
+.ilayout{display:block}
+.ires.is-active{outline:2px solid var(--accent);outline-offset:4px;border-radius:10px;
+  background:color-mix(in srgb,var(--accent) 6%,transparent)}
+.iv-backdrop[hidden],.iv-drawer[hidden]{display:none}
+.iv-handle{display:none}
+.iv-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+.iv-nav{display:flex;align-items:center;gap:6px}
+.iv-iconbtn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;
+  padding:0;border-radius:7px;border:1px solid var(--line);background:var(--field);
+  color:var(--muted);cursor:pointer;transition:background-color .12s,color .12s,border-color .12s}
+.iv-iconbtn:hover:not(:disabled){background:var(--chip);color:var(--fg);border-color:color-mix(in srgb,var(--fg) 22%,var(--line))}
+.iv-iconbtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.iv-iconbtn:disabled{opacity:.4;cursor:default}
+.iv-iconbtn svg{width:16px;height:16px;display:block}
+.iv-stage{border-radius:12px;background:var(--chip);border:1px solid var(--line);
+  padding:12px;display:flex;align-items:center;justify-content:center;min-height:180px;overflow:hidden}
+.iv-stage img{max-width:100%;max-height:360px;width:auto;height:auto;object-fit:contain;
+  border-radius:8px;display:block}
+.iv-note{margin:8px 0 0;font-size:12px;color:var(--muted);line-height:1.4}
+.iv-note[hidden]{display:none}
+.iv-title{margin:14px 0 0;font-size:15.5px;font-weight:600;line-height:1.38;color:var(--fg);
+  overflow-wrap:anywhere}
+.iv-meta{margin:12px 0 0;padding-top:10px;border-top:1px solid var(--line);
+  font-size:12.5px;display:flex;flex-direction:column;gap:7px}
+.iv-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.iv-row[hidden]{display:none}
+.iv-meta dt{color:var(--muted);flex:0 0 auto}
+.iv-meta dd{margin:0;color:var(--fg);font-weight:500;text-align:right;min-width:0;
+  overflow-wrap:anywhere;display:inline-flex;align-items:center;justify-content:flex-end;
+  gap:6px;flex-wrap:wrap}
+.iv-actions{margin-top:16px;display:flex;align-items:center;gap:10px}
+.iv-btn{flex:1;display:inline-flex;align-items:center;justify-content:center;
+  padding:9px 14px;border-radius:8px;font-size:13.5px;font-weight:600;
+  text-decoration:none;text-align:center;min-height:38px;
+  transition:opacity .12s,background-color .12s,border-color .12s}
+.iv-btn:hover{text-decoration:none}
+.iv-primary,.iv-primary:visited{background:var(--accent);color:#fff;border:1px solid var(--accent)}
+.iv-primary:hover{opacity:.92}
+.iv-secondary,.iv-secondary:visited{background:var(--field);color:var(--fg);border:1px solid var(--line)}
+.iv-secondary:hover{background:var(--chip);border-color:color-mix(in srgb,var(--fg) 22%,var(--line))}
+html[data-theme="dark"] .iv-primary,html[data-theme="dark"] .iv-primary:visited{color:#0b0d10}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="light"]) .iv-primary,
+  html:not([data-theme="light"]) .iv-primary:visited{color:#0b0d10}
+}
+@media (min-width: 901px){
+  body.iv-open .wrap{max-width:1240px}
+  .ilayout.open{display:flex;align-items:flex-start;gap:24px}
+  .ilayout.open .igrid{flex:1;min-width:0;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}
+  .iv-backdrop{display:none!important}
+  .iv-drawer{width:380px;flex:0 0 380px;border-left:1px solid var(--line);padding:4px 0 12px 24px;
+    position:sticky;top:16px;max-height:calc(100vh - 32px);overflow-y:auto;margin-top:12px}
+}
+@media (max-width: 900px){
+  body.iv-open{overflow:hidden}
+  .iv-backdrop{position:fixed;inset:0;background:rgba(15,17,21,.46);z-index:110}
+  .iv-drawer{position:fixed;left:0;right:0;bottom:0;z-index:120;max-height:88vh;overflow-y:auto;
+    background:var(--bg);border-top:1px solid var(--line);border-radius:16px 16px 0 0;
+    padding:10px 16px calc(20px + env(safe-area-inset-bottom,0px));
+    box-shadow:0 -10px 32px rgba(0,0,0,.22)}
+  .iv-handle{display:block;width:38px;height:4px;border-radius:99px;
+    background:var(--line);margin:0 auto 10px}
+  .iv-stage{min-height:140px;padding:10px}
+  .iv-stage img{max-height:42vh}
+}
 .pages{display:flex;gap:10px;justify-content:space-between;align-items:center;
   margin:26px 0 12px;font-size:14px}
 .pages a,.pages span{padding:8px 14px;border-radius:8px;border:1px solid var(--line)}
@@ -695,19 +760,34 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
     src = thumb_proxy.proxy_path(hit.thumb_url or hit.image_url)
     if not src:
         return ""
+    preview_src = thumb_proxy.proxy_path(hit.image_url or hit.thumb_url) or src
     order = {s.name: i for i, s in enumerate(engines.values())}
     names = [engines[e].label for e in sorted(hit.engines, key=lambda n: order.get(n, 99))
              if e in engines]
-    prov = "Found by " + " · ".join(names) if names else ""
+    engines_text = " · ".join(names)
+    prov = "Found by " + engines_text if names else ""
     agree = (f'<span class="iagree" title="{escape(prov)}">{len(names)}×</span>'
              if len(names) > 1 else "")
-    dim = (f'<span class="idim">{hit.width}×{hit.height}</span>'
-           if hit.width and hit.height else "")
+    dims_text = f"{hit.width}×{hit.height}" if hit.width and hit.height else ""
+    dim = f'<span class="idim">{dims_text}</span>' if dims_text else ""
     page_href = _safe_href(hit.url)
     full_href = _safe_href(hit.image_url or hit.url)
     target = ' target="_blank"' if new_tab else ""
     prov_attr = f' title="{escape(prov)}"' if prov else ""
-    return f"""<figure class="ires"{prov_attr}>
+    flag_attrs = ""
+    if rep is not None and getattr(rep, "flagged", False):
+        flag_label = FLAG_LABELS.get(rep.category, rep.category)
+        flag_detail = rep.detail or rep.source or ""
+        flag_title = "Flagged as " + flag_label + (" by " + flag_detail if flag_detail else "")
+        flag_attrs = (
+            f' data-flag-cat="{escape(rep.category)}"'
+            f' data-flag-label="{escape(flag_label)}"'
+            f' data-flag-title="{escape(flag_title)}"'
+        )
+    return f"""<figure class="ires"{prov_attr}
+  data-thumb="{escape(src)}" data-preview="{escape(preview_src)}"
+  data-title="{escape(hit.title)}" data-domain="{escape(hit.domain)}"
+  data-dims="{escape(dims_text)}" data-engines="{escape(engines_text)}"{flag_attrs}>
   <a class="ithumb" href="{escape(page_href)}" rel="noopener"{target}>
     <img src="{escape(src)}" alt="{escape(hit.title)}" loading="lazy" decoding="async">
     {dim}
@@ -721,6 +801,279 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
     </div>
   </figcaption>
 </figure>"""
+
+
+IMAGE_VIEWER_JS = r"""
+(() => {
+  const layout = document.querySelector('.ilayout');
+  const drawer = document.getElementById('image-viewer');
+  const backdrop = document.getElementById('iv-backdrop');
+  if (!layout || !drawer) return;
+  const tiles = Array.from(layout.querySelectorAll('.igrid .ires'));
+  if (!tiles.length) return;
+
+  const img = document.getElementById('iv-img');
+  const note = document.getElementById('iv-note');
+  const titleEl = document.getElementById('iv-title');
+  const domainEl = document.getElementById('iv-domain');
+  const dimsRow = document.getElementById('iv-dims-row');
+  const dimsEl = document.getElementById('iv-dims');
+  const enginesRow = document.getElementById('iv-engines-row');
+  const enginesEl = document.getElementById('iv-engines');
+  const visitLink = document.getElementById('iv-visit');
+  const fullLink = document.getElementById('iv-full');
+  const btnPrev = document.getElementById('iv-prev');
+  const btnNext = document.getElementById('iv-next');
+  const btnClose = document.getElementById('iv-close');
+
+  let currentIndex = -1;
+  let isOpen = false;
+  let loadToken = 0;
+  let pushedHash = false;
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchActive = false;
+
+  const setActiveTile = (index) => {
+    tiles.forEach((tile, i) => {
+      const active = i === index;
+      tile.classList.toggle('is-active', active);
+      const link = tile.querySelector('a.ithumb');
+      if (link) {
+        if (active) link.setAttribute('aria-current', 'true');
+        else link.removeAttribute('aria-current');
+      }
+    });
+  };
+
+  const renderTile = (index) => {
+    const wrapped = (index + tiles.length) % tiles.length;
+    currentIndex = wrapped;
+    const tile = tiles[wrapped];
+    setActiveTile(wrapped);
+
+    const thumb = tile.dataset.thumb || '';
+    const preview = tile.dataset.preview || thumb;
+    const title = tile.dataset.title || '';
+    const domain = tile.dataset.domain || '';
+    const dims = tile.dataset.dims || '';
+    const engines = tile.dataset.engines || '';
+    const pageHref = (tile.querySelector('a.ithumb') || {}).getAttribute
+      ? tile.querySelector('a.ithumb').getAttribute('href') || '#' : '#';
+    const fullHref = (tile.querySelector('a.ifull') || {}).getAttribute
+      ? tile.querySelector('a.ifull').getAttribute('href') || pageHref : pageHref;
+
+    img.alt = title;
+    img.src = thumb;
+    note.hidden = true;
+    loadToken++;
+    const token = loadToken;
+    if (preview && preview !== thumb) {
+      const loader = new Image();
+      loader.onload = () => {
+        if (token !== loadToken || !isOpen) return;
+        img.src = preview;
+        note.hidden = true;
+      };
+      loader.onerror = () => {
+        if (token !== loadToken || !isOpen) return;
+        img.src = thumb;
+        note.hidden = false;
+      };
+      loader.src = preview;
+    }
+
+    titleEl.textContent = title;
+    domainEl.replaceChildren();
+    domainEl.append(document.createTextNode(domain));
+    if (tile.dataset.flagCat) {
+      const badge = document.createElement('span');
+      badge.className = 'flag';
+      badge.dataset.cat = tile.dataset.flagCat;
+      if (tile.dataset.flagTitle) badge.title = tile.dataset.flagTitle;
+      badge.textContent = tile.dataset.flagLabel || tile.dataset.flagCat;
+      domainEl.append(badge);
+    }
+
+    if (dims) {
+      dimsEl.textContent = dims;
+      dimsRow.hidden = false;
+    } else {
+      dimsEl.textContent = '';
+      dimsRow.hidden = true;
+    }
+
+    if (engines) {
+      enginesEl.textContent = 'Found by ' + engines;
+      enginesRow.hidden = false;
+    } else {
+      enginesEl.textContent = '';
+      enginesRow.hidden = true;
+    }
+
+    visitLink.setAttribute('href', pageHref);
+    fullLink.setAttribute('href', fullHref);
+
+    const single = tiles.length <= 1;
+    btnPrev.disabled = single;
+    btnNext.disabled = single;
+
+    tile.scrollIntoView({block: 'nearest'});
+  };
+
+  const openDrawer = (index) => {
+    const wasOpen = isOpen;
+    isOpen = true;
+    layout.classList.add('open');
+    document.body.classList.add('iv-open');
+    drawer.hidden = false;
+    if (backdrop) backdrop.hidden = false;
+    renderTile(index);
+    if (!wasOpen) {
+      if (location.hash !== '#image-viewer') {
+        history.pushState({imageViewer: true}, '', '#image-viewer');
+        pushedHash = true;
+      }
+      btnClose.focus({preventScroll: true});
+    }
+  };
+
+  const closeDrawer = (fromHistory = false) => {
+    if (!isOpen) return;
+    isOpen = false;
+    loadToken++;
+    const activeTile = tiles[currentIndex];
+    layout.classList.remove('open');
+    document.body.classList.remove('iv-open');
+    drawer.hidden = true;
+    if (backdrop) backdrop.hidden = true;
+    setActiveTile(-1);
+
+    if (!fromHistory) {
+      if (pushedHash && location.hash === '#image-viewer') {
+        pushedHash = false;
+        history.back();
+      } else {
+        pushedHash = false;
+        if (location.hash === '#image-viewer') {
+          history.replaceState(null, '', location.pathname + location.search);
+        }
+      }
+    } else {
+      pushedHash = false;
+    }
+
+    if (activeTile) {
+      const target = activeTile.querySelector('a.ithumb');
+      if (target) target.focus({preventScroll: true});
+    }
+  };
+
+  tiles.forEach((tile, index) => {
+    tile.addEventListener('click', (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+      const trigger = event.target.closest('a.ithumb, a.ititle');
+      if (!trigger || !tile.contains(trigger)) return;
+      event.preventDefault();
+      openDrawer(index);
+    });
+  });
+
+  btnPrev.addEventListener('click', () => {
+    if (isOpen && tiles.length > 1) renderTile(currentIndex - 1);
+  });
+  btnNext.addEventListener('click', () => {
+    if (isOpen && tiles.length > 1) renderTile(currentIndex + 1);
+  });
+  btnClose.addEventListener('click', () => closeDrawer(false));
+  if (backdrop) backdrop.addEventListener('click', () => closeDrawer(false));
+
+  document.addEventListener('keydown', (event) => {
+    if (!isOpen) return;
+    const tag = document.activeElement ? document.activeElement.tagName : '';
+    const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (event.key === 'Escape') {
+      if (inField) return;
+      event.preventDefault();
+      closeDrawer(false);
+    } else if (!inField && event.key === 'ArrowRight' && tiles.length > 1) {
+      event.preventDefault();
+      renderTile(currentIndex + 1);
+    } else if (!inField && event.key === 'ArrowLeft' && tiles.length > 1) {
+      event.preventDefault();
+      renderTile(currentIndex - 1);
+    }
+  });
+
+  drawer.addEventListener('touchstart', (event) => {
+    if (!isOpen || event.touches.length !== 1) return;
+    touchStartX = event.touches[0].clientX;
+    touchStartY = event.touches[0].clientY;
+    touchActive = true;
+  }, {passive: true});
+
+  drawer.addEventListener('touchend', (event) => {
+    if (!touchActive || !isOpen || !event.changedTouches.length) return;
+    touchActive = false;
+    if (tiles.length <= 1) return;
+    const dx = event.changedTouches[0].clientX - touchStartX;
+    const dy = event.changedTouches[0].clientY - touchStartY;
+    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      renderTile(dx < 0 ? currentIndex + 1 : currentIndex - 1);
+    }
+  }, {passive: true});
+
+  const onHistoryChange = () => {
+    if (isOpen && location.hash !== '#image-viewer') {
+      closeDrawer(true);
+    }
+  };
+  window.addEventListener('popstate', onHistoryChange);
+  window.addEventListener('hashchange', onHistoryChange);
+})();
+"""
+
+
+def _image_viewer(new_tab: bool = False) -> str:
+    target = ' target="_blank"' if new_tab else ""
+    return f"""<div id="iv-backdrop" class="iv-backdrop" hidden></div>
+<aside id="image-viewer" class="iv-drawer" aria-label="Image preview" tabindex="-1" hidden>
+  <div class="iv-handle" aria-hidden="true"></div>
+  <div class="iv-bar">
+    <div class="iv-nav">
+      <button type="button" id="iv-prev" class="iv-iconbtn" aria-label="Previous image">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M15 19l-7-7 7-7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button type="button" id="iv-next" class="iv-iconbtn" aria-label="Next image">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M9 5l7 7-7 7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </div>
+    <button type="button" id="iv-close" class="iv-iconbtn" aria-label="Close preview">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="M6 18L18 6M6 6l12 12" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+  </div>
+  <div class="iv-stage">
+    <img id="iv-img" alt="">
+  </div>
+  <p id="iv-note" class="iv-note" hidden>Showing thumbnail — full preview unavailable via proxy.</p>
+  <h2 id="iv-title" class="iv-title"></h2>
+  <dl class="iv-meta">
+    <div class="iv-row"><dt>Domain</dt><dd id="iv-domain"></dd></div>
+    <div class="iv-row" id="iv-dims-row"><dt>Dimensions</dt><dd id="iv-dims"></dd></div>
+    <div class="iv-row" id="iv-engines-row"><dt>Provenance</dt><dd id="iv-engines"></dd></div>
+  </dl>
+  <div class="iv-actions">
+    <a id="iv-visit" class="iv-btn iv-primary" href="#" rel="noopener"{target}>Visit page</a>
+    <a id="iv-full" class="iv-btn iv-secondary" href="#" rel="noopener"{target}>Full image</a>
+  </div>
+</aside>
+<script>{IMAGE_VIEWER_JS}</script>"""
 
 
 _ANSWER_TOKEN = re.compile(
@@ -852,7 +1205,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     if mode == "images":
         tiles = "".join(_image_result(h, by_name, reps.get(h.domain), new_tab)
                         for h in hits)
-        body_hits = f'<div class="igrid">{tiles}</div>' if tiles else ""
+        body_hits = (f'<div class="ilayout"><div class="igrid">{tiles}</div>'
+                     f'{_image_viewer(new_tab)}</div>') if tiles else ""
     else:
         body_hits = "".join(_result(h, by_name, (page - 1) * per + i, reps.get(h.domain),
                                     new_tab, mode=mode)

@@ -357,6 +357,78 @@ def test_image_results_page_uses_same_origin_proxy_urls(env):
     assert 'href="/search?q=red+panda"' in html   # Web tab drops per-tab engine narrowing
 
 
+def test_image_preview_drawer_markup_proxy_urls_and_new_tab(env):
+    from types import SimpleNamespace
+    providers = _fresh("providers")
+    merge_mod = _fresh("merge")
+    render = _fresh("render")
+    tp = _fresh("thumb_proxy")
+
+    hit = merge_mod.MergedHit(
+        title="Red Panda <close up>",
+        url="https://safeworldwide.org/red-panda/",
+        image_url="https://safeworldwide.org/panda-full.jpg",
+        thumb_url="https://imgs.search.brave.com/thumb.jpg",
+        width=3000, height=2001,
+        engines=["brave", "serper"], score=0.032, best_rank=1,
+    )
+    flagged = SimpleNamespace(flagged=True, category="suspicious",
+                              detail="blocklist", source="test")
+    specs = [s for s in providers.SPECS if s.image_fn is not None]
+
+    html = render.results_page(
+        q="red panda", hits=[hit], page=1, per=24, total_unique=1, elapsed=0.42,
+        results=[_R("brave"), _R("serper")], engines_on={"brave", "serper"},
+        all_engines=specs, time_range="any", ss="moderate",
+        reps={hit.domain: flagged}, new_tab=False, mode="images",
+    )
+
+    thumb_path = tp.proxy_path(hit.thumb_url).replace("&", "&amp;")
+    full_path = tp.proxy_path(hit.image_url).replace("&", "&amp;")
+    assert f'data-thumb="{thumb_path}"' in html
+    assert f'data-preview="{full_path}"' in html
+    assert 'src="https://' not in html
+    # No-JS direct links remain intact
+    assert 'class="ithumb" href="https://safeworldwide.org/red-panda/"' in html
+    assert 'class="ifull" href="https://safeworldwide.org/panda-full.jpg"' in html
+    # Metadata & safety flag attributes
+    assert 'data-title="Red Panda &lt;close up&gt;"' in html
+    assert 'data-dims="3000×2001"' in html
+    assert 'data-engines="Brave · Google (Serper)"' in html
+    assert 'data-flag-cat="suspicious"' in html
+    assert 'data-flag-label="suspicious"' in html
+    # Drawer controls & action links respect new_tab=False
+    assert 'id="image-viewer"' in html
+    assert 'id="iv-prev"' in html
+    assert 'id="iv-next"' in html
+    assert 'id="iv-close"' in html
+    assert '<a id="iv-visit" class="iv-btn iv-primary" href="#" rel="noopener">Visit page</a>' in html
+    assert '<a id="iv-full" class="iv-btn iv-secondary" href="#" rel="noopener">Full image</a>' in html
+
+    # When new_tab=True, both drawer action links open in a new tab
+    html_new_tab = render.results_page(
+        q="red panda", hits=[hit], page=1, per=24, total_unique=1, elapsed=0.42,
+        results=[_R("brave")], engines_on={"brave"}, all_engines=specs,
+        time_range="any", ss="moderate", new_tab=True, mode="images",
+    )
+    assert '<a id="iv-visit" class="iv-btn iv-primary" href="#" rel="noopener" target="_blank">Visit page</a>' in html_new_tab
+    assert '<a id="iv-full" class="iv-btn iv-secondary" href="#" rel="noopener" target="_blank">Full image</a>' in html_new_tab
+
+    # Drawer is not emitted on web mode or empty image results
+    html_empty = render.results_page(
+        q="red panda", hits=[], page=1, per=24, total_unique=0, elapsed=0.1,
+        results=[_R("brave")], engines_on={"brave"}, all_engines=specs,
+        time_range="any", ss="moderate", mode="images",
+    )
+    assert 'id="image-viewer"' not in html_empty
+    html_web = render.results_page(
+        q="red panda", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.1,
+        results=[_R("brave")], engines_on={"brave"}, all_engines=specs,
+        time_range="any", ss="moderate", mode="web",
+    )
+    assert 'id="image-viewer"' not in html_web
+
+
 def test_img_route_requires_auth_and_valid_hmac(env, monkeypatch):
     import base64
     from fastapi.testclient import TestClient
