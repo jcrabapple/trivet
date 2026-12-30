@@ -1289,3 +1289,139 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ----------------------------------------- unified nav, home banner, auth hints
+def test_home_setup_banner_and_footer_links_depend_on_keyed_engines(env):
+    import re
+    from fastapi.testclient import TestClient
+
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+
+    # Log in so we can exercise the full /settings/keys save flow with CSRF.
+    login_resp = client.post("/login", data={"password": "hunter2", "next": "/"},
+                             follow_redirects=False)
+    assert login_resp.status_code == 303
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "Firecrawl" in home.text
+    assert 'class="setup-banner"' in home.text
+    assert "rate-limits back-to-back searches" in home.text
+    assert 'href="/settings/keys">Add API keys' in home.text
+    for href, label in (("/settings/keys", "API keys"), ("/preferences", "Preferences"),
+                        ("/stats", "Engine stats"), ("/about", "About")):
+        assert f'<a href="{href}">{label}</a>' in home.text
+
+    # Empty /search renders the same home page with the setup banner.
+    empty_search = client.get("/search")
+    assert empty_search.status_code == 200
+    assert 'class="setup-banner"' in empty_search.text
+
+    # Saving any engine API key hides the home setup banner on the next load of /.
+    keys_page = client.get("/settings/keys")
+    assert keys_page.status_code == 200
+    csrf_match = re.search(r'name="csrf" value="([^"]+)"', keys_page.text)
+    assert csrf_match
+    save_resp = client.post(
+        "/settings/keys",
+        data={"csrf": csrf_match.group(1), "key": "BRAVE_API_KEY",
+              "value": "brave-test-key", "action": "save"},
+        follow_redirects=False,
+    )
+    assert save_resp.status_code == 303
+    assert "saved=BRAVE_API_KEY" in save_resp.headers["location"]
+
+    home_after = client.get("/")
+    assert home_after.status_code == 200
+    assert 'class="setup-banner"' not in home_after.text
+
+
+def test_unified_navigation_and_auth_aware_logout(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    expected_links = [
+        ("/settings/keys", "API keys"),
+        ("/preferences", "Preferences"),
+        ("/stats", "Engine stats"),
+        ("/about", "About"),
+    ]
+
+    async def fake_search(*args, **kwargs):
+        return {"results": [], "merged": [], "ranked": [], "reps": {},
+                "window": [], "elapsed": 0.01, "fetch": 10, "cached_age": None}
+
+    # --- Case 1: auth enabled ---
+    app_auth = _fresh("app")
+    monkeypatch.setattr(app_auth, "search", fake_search)
+    client_auth = TestClient(app_auth.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    for path, active in (("/search?q=trivet", None), ("/stats", "/stats"),
+                         ("/preferences", "/preferences"),
+                         ("/settings/keys", "/settings/keys"), ("/about", "/about")):
+        resp = client_auth.get(path, headers=headers)
+        assert resp.status_code == 200, path
+        for href, label in expected_links:
+            if href == active:
+                assert f'<a class="on" aria-current="page" href="{href}">{label}</a>' in resp.text
+            else:
+                assert f'<a href="{href}">{label}</a>' in resp.text
+        assert '<a href="/logout">Log out</a>' in resp.text
+
+    logout_auth = client_auth.get("/logout", follow_redirects=False)
+    assert logout_auth.status_code == 303
+    assert logout_auth.headers["location"] == "/login"
+
+    # --- Case 2: auth disabled (local mode) ---
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    app_local = _fresh("app")
+    monkeypatch.setattr(app_local, "search", fake_search)
+    client_local = TestClient(app_local.app)
+
+    for path, active in (("/", None), ("/search?q=trivet", None), ("/stats", "/stats"),
+                         ("/preferences", "/preferences"),
+                         ("/settings/keys", "/settings/keys"), ("/about", "/about")):
+        resp = client_local.get(path)
+        assert resp.status_code == 200, path
+        assert "/logout" not in resp.text
+        assert "Log out" not in resp.text
+        if path != "/":
+            for href, label in expected_links:
+                if href == active:
+                    assert f'<a class="on" aria-current="page" href="{href}">{label}</a>' in resp.text
+                else:
+                    assert f'<a href="{href}">{label}</a>' in resp.text
+
+    logout_local = client_local.get("/logout", follow_redirects=False)
+    assert logout_local.status_code == 303
+    assert logout_local.headers["location"] == "/"
+
+
+def test_login_displays_live_session_days_with_singular_and_plural(env):
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+
+    # Default (14 days)
+    resp = client.get("/login")
+    assert resp.status_code == 200
+    assert "Stays signed in on this browser for 14 days." in resp.text
+    assert "90 days" not in resp.text
+
+    # Singular (1 day)
+    env.setenv("TRIVET_SESSION_DAYS", "1")
+    resp_one = client.get("/login")
+    assert "Stays signed in on this browser for 1 day." in resp_one.text
+
+    # Custom plural (30 days), including on failed POST /login
+    env.setenv("TRIVET_SESSION_DAYS", "30")
+    resp_custom = client.post("/login", data={"password": "wrong"})
+    assert resp_custom.status_code == 401
+    assert "Stays signed in on this browser for 30 days." in resp_custom.text
+

@@ -89,6 +89,8 @@ header.top .inner{display:flex;gap:18px;align-items:center}
 header.top form.search{flex:1}
 header.top .nav{display:flex;gap:14px;font-size:13px;color:var(--muted);white-space:nowrap}
 header.top .nav a{color:var(--muted)}
+header.top .nav a:hover{color:var(--fg);text-decoration:none}
+header.top .nav a.on{color:var(--accent);font-weight:600}
 .tabs{display:flex;gap:22px;margin-top:10px;font-size:13.5px}
 .tabs a{padding:4px 2px 9px;color:var(--muted);border-bottom:2px solid transparent;
   margin-bottom:-1px;font-weight:500;text-decoration:none}
@@ -100,6 +102,15 @@ header.top .nav a{color:var(--muted)}
 .home form.search{max-width:560px;margin:0 auto}
 .home .engines{margin-top:26px;display:flex;gap:7px;flex-wrap:wrap;
   align-items:center;justify-content:center}
+.setup-banner{max-width:560px;margin:18px auto 0;padding:10px 14px;
+  border-left:2px solid #f59e0b;border-radius:0 8px 8px 0;
+  background:color-mix(in srgb,#f59e0b 8%,var(--bg));
+  font-size:12.5px;line-height:1.45;color:var(--muted);text-align:left}
+.setup-banner a{margin-left:4px;color:var(--link);font-weight:500;white-space:nowrap}
+html[data-theme="dark"] .setup-banner{background:color-mix(in srgb,#f59e0b 12%,var(--bg))}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="light"]) .setup-banner{background:color-mix(in srgb,#f59e0b 12%,var(--bg))}
+}
 .pill{display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:99px;
   font-size:11.5px;font-weight:600;letter-spacing:.01em;white-space:nowrap;
   color:hsl(var(--h) 62% 34%);background:hsl(var(--h) 68% 50% / .13);
@@ -267,8 +278,9 @@ footer a{color:var(--muted)}
   .tabs{margin-top:8px;gap:22px}
   .tabs a{padding:6px 2px 9px;min-height:34px;display:inline-flex;align-items:center}
   header.top .brand{order:1;font-size:18px}
-  header.top .nav{order:2;margin-left:auto;gap:18px;font-size:13px}
-  header.top .nav a{padding:6px 0}
+  header.top .nav{order:2;margin-left:auto;gap:4px 12px;font-size:13px;
+    flex-wrap:wrap;justify-content:flex-end;white-space:normal}
+  header.top .nav a{padding:4px 0;white-space:nowrap}
   header.top form.search{order:3;flex:1 1 100%;width:100%}
   form.search input[type=search]{flex:1 1 100%;min-width:0;font-size:16px;
     padding:11px 44px 11px 16px;border-radius:22px}
@@ -585,22 +597,48 @@ def _tabs(q: str, time_range: str, ss: str, mode: str = "web") -> str:
             f'</nav>')
 
 
+NAV_ITEMS: tuple[tuple[str, str], ...] = (
+    ("/settings/keys", "API keys"),
+    ("/preferences", "Preferences"),
+    ("/stats", "Engine stats"),
+    ("/about", "About"),
+)
+
+
+def _nav(current: str = "", auth_enabled: bool = False) -> str:
+    links = []
+    for href, label in NAV_ITEMS:
+        cur = ' class="on" aria-current="page"' if current == href else ""
+        links.append(f'<a{cur} href="{href}">{label}</a>')
+    if auth_enabled:
+        links.append('<a href="/logout">Log out</a>')
+    return f'<nav class="nav" aria-label="Primary">{"".join(links)}</nav>'
+
+
 def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
-         suggest: bool = False) -> str:
+         suggest: bool = False, has_keys: bool = True) -> str:
     off = len(configured) - len(enabled)
     pills = " ".join(_engine_pill(s) for s in enabled)
     more = (f'<a class="more" href="/preferences" title="{off} more available"'
             f' aria-label="{off} more engines available">+</a>' if off > 0 else "")
     engines_block = (f'<span class="pills">{pills}</span>{more}' if enabled else
                      '<a href="/settings/keys">No engines yet. Add an API key</a>')
+    setup_banner = (
+        '<aside class="setup-banner" aria-label="API key setup">'
+        'Firecrawl works without a key but rate-limits back-to-back searches. '
+        '<a href="/settings/keys">Add API keys →</a>'
+        '</aside>'
+        if enabled and not has_keys else ""
+    )
     body = f"""<div class="wrap"><div class="home">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   <div class="tag">A search engine over agentic indexes.</div>
   {_search_form("", suggest=suggest)}
   <div class="engines">{engines_block}</div>
+  {setup_banner}
   <footer style="justify-content:center;border:0;margin-top:26px">
-    <a href="/preferences">Preferences</a><a href="/stats">Engine stats</a>
-    <a href="/about">About</a>
+    <a href="/settings/keys">API keys</a><a href="/preferences">Preferences</a>
+    <a href="/stats">Engine stats</a><a href="/about">About</a>
   </footer>
 </div></div>"""
     return layout("trivet", body, theme)
@@ -810,7 +848,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  reps: dict | None = None,
                  new_tab: bool = False,
                  mode: str = "web", suggest: bool = False,
-                 quick_answer=None) -> str:
+                 quick_answer=None, auth_enabled: bool = False) -> str:
     by_name = {s.name: s for s in all_engines}
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
@@ -891,7 +929,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     body = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, mode, suggest=suggest)}
-  <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
+  {_nav("/search", auth_enabled=auth_enabled)}
 </div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
 <div class="wrap">
   {_quick_answer(quick_answer, new_tab)}
@@ -969,8 +1007,10 @@ def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web") -> st
     return "/search?" + urlencode({k: v for k, v in params.items() if v})
 
 
-def login(next_path: str = "/", error: str = "") -> str:
+def login(next_path: str = "/", error: str = "", session_days: int = 14) -> str:
     err = (f'<p class="err">{escape(error)}</p>' if error else "")
+    days = max(1, int(session_days))
+    day_label = "1 day" if days == 1 else f"{days} days"
     body = f"""<div class="wrap"><div class="home" style="padding-top:14vh">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   <div class="tag">Sign in to search.</div>
@@ -983,7 +1023,7 @@ def login(next_path: str = "/", error: str = "") -> str:
     <button type="submit" class="solid">Sign in</button>
   </form>
   {err}
-  <p class="hint">Stays signed in on this browser for 90 days.</p>
+  <p class="hint">Stays signed in on this browser for {day_label}.</p>
 </div></div>"""
     extra = """
 .login .sb{flex:1}
@@ -1116,7 +1156,7 @@ def _timings_line(results: list, cached_age: float | None,
 
 
 def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = None,
-               suggest: bool = False) -> str:
+               suggest: bool = False, auth_enabled: bool = False) -> str:
     window = "last 24 hours" if hours <= 24 else "last 7 days"
     if not rows:
         body_rows = ('<tr><td colspan="7" style="color:var(--muted)">'
@@ -1140,8 +1180,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a>
-    <a href="/logout">Log out</a></div>
+  {_nav("/stats", auth_enabled=auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:820px">
   <h1>Engine speed · {window}</h1>
@@ -1230,7 +1269,8 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
                 per: int, q: str = "", new_tab: bool = False,
                 deep: str = "auto", serper_available: bool = False,
                 suggest: bool = False, answer_engines: list[Spec] | None = None,
-                answer: bool = False, answer_engine: str = "") -> str:
+                answer: bool = False, answer_engine: str = "",
+                auth_enabled: bool = False) -> str:
     def _group(specs: list[Spec]) -> str:
         out = []
         for spec in specs:
@@ -1270,7 +1310,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, suggest=suggest and serper_available)}
-  <div class="nav"><a href="/about">About</a></div>
+  {_nav("/preferences", auth_enabled=auth_enabled)}
 </div></header>
 <div class="wrap"><form class="prefs" action="/preferences" method="get">
   <h1>Preferences</h1>
@@ -1356,7 +1396,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 
 def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
               csrf: str, message: str = "", theme: str = "",
-              suggest: bool = False) -> str:
+              suggest: bool = False, auth_enabled: bool = False) -> str:
     """API keys: write-only in the UI, encrypted at rest by secrets_store."""
     def row(spec: Spec) -> str:
         key_name = spec.env[0] if spec.env else ""
@@ -1394,8 +1434,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a>
-    <a href="/logout">Log out</a></div>
+  {_nav("/settings/keys", auth_enabled=auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:760px">
   <h1>API keys</h1>
@@ -1438,7 +1477,8 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
     return layout("API keys · trivet", body, theme).replace("</style>", extra + "</style>")
 
 
-def about(engines: list[Spec], theme: str = "", suggest: bool = False) -> str:
+def about(engines: list[Spec], theme: str = "", suggest: bool = False,
+          auth_enabled: bool = False) -> str:
     def caps(s: Spec) -> str:
         bits = []
         if s.image_fn is not None:
@@ -1458,7 +1498,7 @@ def about(engines: list[Spec], theme: str = "", suggest: bool = False) -> str:
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  <div class="nav"><a href="/preferences">Preferences</a></div>
+  {_nav("/about", auth_enabled=auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs">
   <h1>About <span class="sub" style="font-size:12px">{escape(VERSION)}</span></h1>

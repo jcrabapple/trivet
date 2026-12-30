@@ -41,7 +41,7 @@ import secrets_store
 import thumb_proxy
 from merge import MergedHit, engine_consensus, merge
 from providers import (BY_NAME, DEFAULT_ENGINES, SPECS, EngineResult, QueryOpts,
-                       available, load_env, parse_age_hours, run_engine)
+                       available, key_for, load_env, parse_age_hours, run_engine)
 
 PER_CHOICES = (10, 20, 30)
 IMAGE_PER_DEFAULT = 24
@@ -60,6 +60,14 @@ PUBLIC_PATHS = {"/healthz", "/favicon.svg", "/login", "/logout"}
 # apart from one exposed on an interface. Localhost is the only place where
 # running without credentials is defensible.
 BIND_HOST = os.environ.get("TRIVET_BIND_HOST", "127.0.0.1")
+
+
+def _auth_enabled() -> bool:
+    return bool(AUTH_USER and AUTH_PASS)
+
+
+def _has_keyed_engine() -> bool:
+    return any(key_for(s, ENV) for s in SPECS)
 
 
 def _loopback(host: str) -> bool:
@@ -475,7 +483,7 @@ def _safe_next(raw: str) -> str:
 async def login_page(request: Request, next: str = Query("/")) -> HTMLResponse:
     if auth.verify_token(_session(request)):
         return RedirectResponse(_safe_next(next), status_code=303)
-    return HTMLResponse(render.login(_safe_next(next)))
+    return HTMLResponse(render.login(_safe_next(next), session_days=auth.session_days()))
 
 
 @app.post("/login", response_class=HTMLResponse)
@@ -485,23 +493,27 @@ async def login_submit(request: Request) -> Response:
     password = str(form.get("password", ""))
     user = str(form.get("user", AUTH_USER)) or AUTH_USER
     ip = _client_ip(request)
+    days = auth.session_days()
 
     if auth.blocked(ip):
-        return HTMLResponse(render.login(nxt, "Too many attempts. Wait 15 minutes."),
+        return HTMLResponse(render.login(nxt, "Too many attempts. Wait 15 minutes.",
+                                         session_days=days),
                             status_code=429)
     if not (hmac.compare_digest(user, AUTH_USER) and hmac.compare_digest(password, AUTH_PASS)):
         auth.record_failure(ip)
-        return HTMLResponse(render.login(nxt, "Wrong password."), status_code=401)
+        return HTMLResponse(render.login(nxt, "Wrong password.", session_days=days),
+                            status_code=401)
 
     auth.clear_failures(ip)
     token = auth.issue_token(AUTH_USER)
     if not token:
         return HTMLResponse(
-            render.login(nxt, "Cannot sign a session: no session secret is configured."),
+            render.login(nxt, "Cannot sign a session: no session secret is configured.",
+                         session_days=days),
             status_code=500)
     resp = RedirectResponse(nxt, status_code=303)
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    resp.set_cookie(auth.COOKIE_NAME, token, max_age=auth.session_days() * 86400,
+    resp.set_cookie(auth.COOKIE_NAME, token, max_age=days * 86400,
                     httponly=True, samesite="lax", secure=(proto == "https"),
                     path="/")
     return resp
@@ -509,7 +521,8 @@ async def login_submit(request: Request) -> Response:
 
 @app.get("/logout")
 async def logout() -> Response:
-    resp = RedirectResponse("/login", status_code=303)
+    target = "/login" if _auth_enabled() else "/"
+    resp = RedirectResponse(target, status_code=303)
     resp.delete_cookie(auth.COOKIE_NAME, path="/")
     resp.delete_cookie("ms_session", path="/")
     return resp
@@ -520,7 +533,8 @@ async def index(request: Request) -> HTMLResponse:
     chosen = set(_pick_engines(request, None))
     return HTMLResponse(render.home([s for s in ENGINES if s.name in chosen],
                                     ENGINES, _cookie(request, "theme"),
-                                    suggest=_suggest_enabled(request)))
+                                    suggest=_suggest_enabled(request),
+                                    has_keys=_has_keyed_engine()))
 
 
 @app.get("/search", response_class=HTMLResponse)
@@ -552,7 +566,8 @@ async def search_page(
         web_chosen = set(_pick_engines(request, None, pool=ENGINES))
         return HTMLResponse(render.home([s for s in ENGINES if s.name in web_chosen],
                                         ENGINES, theme,
-                                        suggest=_suggest_enabled(request)))
+                                        suggest=_suggest_enabled(request),
+                                        has_keys=_has_keyed_engine()))
 
     bang = bangs.resolve(q)
     if bang:
@@ -581,7 +596,8 @@ async def search_page(
         time_range=time_range, ss=ss_cur, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
-        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer))
+        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
+        auth_enabled=_auth_enabled()))
 
 
 @app.get("/img")
@@ -667,7 +683,8 @@ async def preferences(request: Request) -> Response:
                                            suggest=_suggest_enabled(request),
                                            answer_engines=_answer_specs(),
                                            answer=_answer_enabled(request),
-                                           answer_engine=_answer_engine(request)))
+                                           answer_engine=_answer_engine(request),
+                                           auth_enabled=_auth_enabled()))
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
@@ -683,7 +700,7 @@ async def keys_get(request: Request, saved: str | None = Query(None),
     return HTMLResponse(render.keys_page(
         SPECS, secrets_store.status(), secrets_store.available(),
         _csrf(request), message, _cookie(request, "theme"),
-        suggest=_suggest_enabled(request)))
+        suggest=_suggest_enabled(request), auth_enabled=_auth_enabled()))
 
 
 @app.post("/settings/keys")
@@ -727,13 +744,14 @@ async def stats_page(request: Request, hours: int = Query(24)) -> HTMLResponse:
     hours = 168 if hours > 24 else 24
     return HTMLResponse(render.stats_page(
         stats.summary(hours), hours, {s.name: s.label for s in ENGINES},
-        suggest=_suggest_enabled(request)))
+        suggest=_suggest_enabled(request), auth_enabled=_auth_enabled()))
 
 
 @app.get("/about", response_class=HTMLResponse)
 async def about(request: Request) -> HTMLResponse:
     return HTMLResponse(render.about(ENGINES, _cookie(request, "theme"),
-                                     suggest=_suggest_enabled(request)))
+                                     suggest=_suggest_enabled(request),
+                                     auth_enabled=_auth_enabled()))
 
 
 @app.get("/opensearch.xml")
