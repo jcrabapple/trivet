@@ -17,28 +17,17 @@ import sqlite3
 import time
 from typing import Any
 
-CACHE_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
+
+CACHE_PATH = db.db_path()
 CACHE_DIR = os.path.dirname(CACHE_PATH)
 TTL_SECONDS = int(os.environ.get("TRIVET_CACHE_TTL", "900"))        # 15 min
 NEWS_TTL_SECONDS = int(os.environ.get("TRIVET_NEWS_CACHE_TTL", "300"))  # 5 min
 MAX_ROWS = 1000
+_PUT_COUNT = 0
 
 
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
-
-def _connect() -> sqlite3.Connection:
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    conn = sqlite3.connect(CACHE_PATH, timeout=5)
-    _harden(conn, CACHE_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=3000")
+def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS queries (
             key        TEXT PRIMARY KEY,
@@ -47,20 +36,25 @@ def _connect() -> sqlite3.Connection:
             created_at REAL NOT NULL
         )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_created ON queries(created_at)")
-    return conn
+
+
+def _connect():
+    return db.open_db("queries", _init_schema, busy_ms=3000)
 
 
 def normalize_query(query: str) -> str:
-    """Fold case and whitespace so 'Fedora  44' and 'fedora 44' share an entry."""
-    return " ".join(query.lower().split()).strip(" ?!.,;:\"'")
+    """Fold case and whitespace while preserving quotes, leading dots (.env), and colons (::1)."""
+    return " ".join(query.lower().split()).rstrip(" ?!.,;")
 
 
 def make_key(query: str, engines: list[str], time_range: str, safesearch: str,
-             depth: int, deep_policy: str = "auto", mode: str = "web") -> str:
-    # deep_policy and mode change what actually ran, so both belong in the key:
-    # otherwise switching tabs or policies replays the wrong result shape
+             depth: int, deep_policy: str = "auto", mode: str = "web",
+             capsule_sig: str = "") -> str:
+    # deep_policy, mode, and capsule_sig change what actually ran upstream, so all
+    # belong in the key: otherwise switching tabs, policies, or capsules replays
+    # the wrong candidate pool.
     raw = json.dumps([normalize_query(query), sorted(engines), time_range, safesearch,
-                      depth, deep_policy, mode])
+                      depth, deep_policy, mode, capsule_sig])
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -88,19 +82,41 @@ def get(key: str, ttl: int | None = None) -> dict[str, Any] | None:
 
 
 def put(key: str, query: str, payload: dict[str, Any]) -> None:
+    global _PUT_COUNT
     now = time.time()
+    _PUT_COUNT += 1
     try:
         with _connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO queries (key, query, payload, created_at) "
                 "VALUES (?, ?, ?, ?)",
                 (key, query, json.dumps(payload), now))
-            conn.execute("DELETE FROM queries WHERE created_at < ?", (now - 7 * 86400,))
-            conn.execute(
-                "DELETE FROM queries WHERE key NOT IN "
-                "(SELECT key FROM queries ORDER BY created_at DESC LIMIT ?)", (MAX_ROWS,))
+            if _PUT_COUNT % 25 == 0:
+                conn.execute("DELETE FROM queries WHERE created_at < ?", (now - 7 * 86400,))
+                conn.execute(
+                    "DELETE FROM queries WHERE key NOT IN "
+                    "(SELECT key FROM queries ORDER BY created_at DESC LIMIT ?)", (MAX_ROWS,))
     except sqlite3.Error:
         pass  # a dead cache must never fail the search
+
+
+def recent_prefixes(prefix: str, limit: int = 5) -> list[str]:
+    """Return distinct recent cached queries starting with prefix (zero API cost)."""
+    norm = normalize_query(prefix)
+    if len(norm) < 2:
+        return []
+    escaped = norm.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    try:
+        with _connect() as conn:
+            rows = conn.execute(
+                "SELECT query, MAX(created_at) AS ts FROM queries "
+                "WHERE query LIKE ? ESCAPE '\\' AND query != ? "
+                "GROUP BY query ORDER BY ts DESC LIMIT ?",
+                (escaped + "%", norm, max(1, min(10, limit))),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [r[0] for r in rows if isinstance(r[0], str) and r[0]]
 
 
 def stats() -> dict[str, Any]:
