@@ -20,44 +20,68 @@ import os
 import secrets
 import time
 
+import db
+
 COOKIE_NAME = "tv_session"
-DEFAULT_DAYS = 14
+DEFAULT_DAYS = 90
 MAX_FAILURES = 10
 FAILURE_WINDOW = 15 * 60
 
 
 SECRET_FILE = os.path.expanduser(
     os.environ.get("TRIVET_SESSION_SECRET_FILE", "~/.config/trivet/session-secret"))
+_MEM_SECRET: str = ""
+
+
+def _secret_candidates() -> list[str]:
+    primary = os.path.expanduser(
+        os.environ.get("TRIVET_SESSION_SECRET_FILE", SECRET_FILE)
+    )
+    out = [primary]
+    db_file = db.db_path()
+    cache_secret = os.path.join(os.path.dirname(os.path.abspath(db_file)), "session-secret")
+    if cache_secret not in out:
+        out.append(cache_secret)
+    return out
 
 
 def session_secret() -> str:
     """The cookie signing secret.
 
     Explicit configuration wins. Otherwise a secret is generated once and kept at
-    `~/.config/trivet/session-secret` (0600) so a first install works and sessions
-    survive a restart. The previous behaviour — empty secret, empty token, empty
-    cookie — produced a login that redirected in a loop with no error anywhere.
+    `~/.config/trivet/session-secret` (0600) — falling back to `~/.cache/trivet/session-secret`
+    under read-only home directories, and memoized in memory if neither path is writable.
     """
+    global _MEM_SECRET
     configured = os.environ.get("TRIVET_SESSION_SECRET", "").strip()
     if configured:
         return configured
-    try:
-        with open(SECRET_FILE) as fh:
-            existing = fh.read().strip()
-            if existing:
-                return existing
-    except OSError:
-        pass
+    candidates = _secret_candidates()
+    for path in candidates:
+        try:
+            with open(path) as fh:
+                existing = fh.read().strip()
+                if existing:
+                    return existing
+        except OSError:
+            continue
+    if _MEM_SECRET:
+        return _MEM_SECRET
     generated = secrets.token_urlsafe(48)
-    try:
-        os.makedirs(os.path.dirname(SECRET_FILE), exist_ok=True)
-        fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(generated)
-        print(f"WARNING: no TRIVET_SESSION_SECRET set; generated one at {SECRET_FILE}",
-              file=__import__("sys").stderr, flush=True)
-    except OSError:
-        pass
+    for path in candidates:
+        try:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(generated)
+            print(f"WARNING: no TRIVET_SESSION_SECRET set; generated one at {path}",
+                  file=__import__("sys").stderr, flush=True)
+            return generated
+        except OSError:
+            continue
+    _MEM_SECRET = generated
     return generated
 
 
@@ -101,7 +125,11 @@ def verify_token(token: str) -> str | None:
             return None
         # TRIVET_SESSION_EPOCH: bump it to evict every existing session without
         # touching the secret that also protects stored API keys
-        if int(issued) < int(os.environ.get("TRIVET_SESSION_EPOCH", "0") or 0):
+        try:
+            epoch = int(os.environ.get("TRIVET_SESSION_EPOCH", "0") or 0)
+        except ValueError:
+            epoch = 0
+        if int(issued) < epoch:
             return None
     except (ValueError, UnicodeDecodeError):
         return None
@@ -112,6 +140,26 @@ def new_secret() -> str:
     return secrets.token_urlsafe(32)
 
 
+def suggest_token() -> str:
+    """Scoped, revocable HMAC token for browser search-bar suggestions (OpenSearch)."""
+    secret = session_secret()
+    if not secret:
+        return ""
+    try:
+        epoch = str(int(os.environ.get("TRIVET_SESSION_EPOCH", "0") or 0))
+    except ValueError:
+        epoch = "0"
+    key = b"trivet-suggest-v1:" + secret.encode()
+    return hmac.new(key, f"opensearch:{epoch}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def verify_suggest_token(token: str) -> bool:
+    if not token:
+        return False
+    expected = suggest_token()
+    return bool(expected) and hmac.compare_digest(token, expected)
+
+
 # ---------------------------------------------------------- login throttling
 _failures: dict[str, list[float]] = {}
 MAX_TRACKED_IPS = 4096
@@ -119,8 +167,14 @@ MAX_TRACKED_IPS = 4096
 
 def failures_for(ip: str) -> int:
     now = time.time()
-    recent = [t for t in _failures.get(ip, []) if now - t < FAILURE_WINDOW]
-    _failures[ip] = recent
+    prev = _failures.get(ip)
+    if not prev:
+        return 0
+    recent = [t for t in prev if now - t < FAILURE_WINDOW]
+    if recent:
+        _failures[ip] = recent
+    else:
+        _failures.pop(ip, None)
     return len(recent)
 
 
@@ -130,13 +184,18 @@ def blocked(ip: str) -> bool:
 
 def record_failure(ip: str) -> None:
     now = time.time()
-    _failures.setdefault(ip, []).append(now)
+    recent = [t for t in _failures.get(ip, []) if now - t < FAILURE_WINDOW]
+    recent.append(now)
+    _failures[ip] = recent
     if len(_failures) > MAX_TRACKED_IPS:
-        # a spoofable client key must not be able to grow this dict forever
+        # Prune expired entries first, then evict lowest-severity / oldest-activity IPs
+        # so an attacker flooding spoofed IPs cannot evict actively blocked ones.
         for key in [k for k, v in _failures.items() if not v or now - v[-1] > FAILURE_WINDOW]:
             _failures.pop(key, None)
         if len(_failures) > MAX_TRACKED_IPS:
-            for key in list(_failures)[: len(_failures) - MAX_TRACKED_IPS]:
+            overflow = len(_failures) - MAX_TRACKED_IPS
+            victims = sorted(_failures.items(), key=lambda kv: (len(kv[1]), kv[1][-1]))[:overflow]
+            for key, _ in victims:
                 _failures.pop(key, None)
 
 

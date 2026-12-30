@@ -37,6 +37,46 @@ def _fresh(module: str):
     return importlib.import_module(module)
 
 
+def _asgi_client(asgi_app):
+    import httpx
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=asgi_app),
+        base_url="http://testserver",
+    )
+
+
+class _SyncASGIClient:
+    """Thin sync wrapper around httpx.AsyncClient + ASGITransport.
+
+    Preserves cookies across requests (AsyncClient clones cookie jars on init)
+    and defaults follow_redirects=True for sync route tests.
+    """
+
+    def __init__(self, asgi_app):
+        import httpx
+        self._app = asgi_app
+        self.cookies = httpx.Cookies()
+
+    def _request(self, method: str, url: str, **kwargs):
+        import asyncio
+        kwargs.setdefault("follow_redirects", True)
+
+        async def _send():
+            async with _asgi_client(self._app) as client:
+                client.cookies.update(self.cookies)
+                resp = await client.request(method, url, **kwargs)
+                self.cookies = client.cookies
+                return resp
+
+        return asyncio.run(_send())
+
+    def get(self, url: str, **kwargs):
+        return self._request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs):
+        return self._request("POST", url, **kwargs)
+
+
 # --------------------------------------------------------------- startup guards
 def test_half_configured_credentials_refuse_to_start(env):
     env.delenv("TRIVET_PASS")
@@ -359,11 +399,10 @@ def test_image_results_page_uses_same_origin_proxy_urls(env):
 
 def test_img_route_requires_auth_and_valid_hmac(env, monkeypatch):
     import base64
-    from fastapi.testclient import TestClient
 
     tp = _fresh("thumb_proxy")
     app_mod = _fresh("app")
-    client = TestClient(app_mod.app)
+    client = _SyncASGIClient(app_mod.app)
     target = "https://imgs.search.brave.com/sample.jpg"
     sig = tp.sign_url(target)
 
@@ -696,22 +735,28 @@ def test_autosuggest_markup_is_progressive_and_preference_requires_serper(env):
                                 serper_available=False, suggest=True)
     keyed = render.preferences([], set(), "", "moderate", 10,
                                serper_available=True, suggest=True)
-    assert 'name="suggest" value="1" disabled' in no_key
-    assert "requires the Serper API key" in no_key
+    assert 'name="suggest" value="1" checked' in no_key
+    assert "DuckDuckGo" in no_key
+    assert 'value="serper"' not in no_key
     assert 'name="suggest" value="1" checked' in keyed
     assert "Google (Serper)" in keyed
 
 
 def test_suggest_route_enforces_key_preference_and_returns_json(env, monkeypatch):
     import base64
-    from fastapi.testclient import TestClient
     app_mod = _fresh("app")
     app_mod._RECENT.clear()
-    client = TestClient(app_mod.app)
+    client = _SyncASGIClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
 
+    async def fake_ddg(cli, query):
+        return ["duckduckgo suggestion"]
+
+    monkeypatch.setattr(app_mod.suggest, "get_ddg", fake_ddg)
     app_mod.ENGINES = []
-    assert client.get("/api/suggest?q=fa", headers=headers).status_code == 403
+    ddg_resp = client.get("/api/suggest?q=fa", headers=headers)
+    assert ddg_resp.status_code == 200
+    assert ddg_resp.json()["suggestions"] == ["duckduckgo suggestion"]
 
     app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
     app_mod.ENV = {"SERPER_API_KEY": "test-serper-key"}
@@ -722,6 +767,7 @@ def test_suggest_route_enforces_key_preference_and_returns_json(env, monkeypatch
         return ["fastapi background tasks", "fastapi backend"]
 
     monkeypatch.setattr(app_mod.suggest, "get", fake_get)
+    client.cookies.set("tv_suggest_engine", "serper")
     good = client.get("/api/suggest?q=fastapi%20back", headers=headers)
     assert good.status_code == 200
     assert good.json()["suggestions"] == ["fastapi background tasks", "fastapi backend"]
@@ -733,21 +779,33 @@ def test_suggest_route_enforces_key_preference_and_returns_json(env, monkeypatch
 
 def test_preference_save_cannot_enable_suggest_without_serper(env):
     import base64
-    from fastapi.testclient import TestClient
+    import re
     app_mod = _fresh("app")
-    client = TestClient(app_mod.app)
+    client = _SyncASGIClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
 
+    # GET /preferences?save=1 must not mutate state (CSRF protection via POST).
+    get_only = client.get("/preferences?save=1&suggest=1", headers=headers, follow_redirects=False)
+    assert get_only.status_code == 200
+    assert "set-cookie" not in get_only.headers
+    m = re.search(r'name="csrf" value="([^"]+)"', get_only.text)
+    assert m
+    csrf = m.group(1)
+
     app_mod.ENGINES = []
-    saved = client.get("/preferences?save=1&suggest=1", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences",
+                        data={"csrf": csrf, "suggest": "1", "suggest_engine": "serper"},
+                        headers=headers, follow_redirects=False)
     assert saved.status_code == 303
-    assert saved.cookies["tv_suggest"] == "0"
+    assert saved.cookies["tv_suggest"] == "1"
+    assert saved.cookies["tv_suggest_engine"] == "auto"
 
     app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
-    saved = client.get("/preferences?save=1&suggest=1", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences",
+                        data={"csrf": csrf, "suggest": "1", "suggest_engine": "serper"},
+                        headers=headers, follow_redirects=False)
     assert saved.cookies["tv_suggest"] == "1"
+    assert saved.cookies["tv_suggest_engine"] == "serper"
 
 
 # ------------------------------------------------------------------ quick answer
@@ -810,7 +868,7 @@ def test_answer_failures_are_not_cached(env):
             return failed, recovered
 
     failed, recovered = asyncio.run(exercise())
-    assert failed.error == "HTTP 503"
+    assert failed.error == "The answer provider is temporarily unavailable."
     assert recovered.ok and calls == 2
 
 
@@ -871,30 +929,31 @@ def test_answer_preference_lists_only_supported_configured_engines(env):
 
 def test_answer_preference_save_requires_a_supported_key(env):
     import base64
-    from fastapi.testclient import TestClient
+    import re
     app_mod = _fresh("app")
-    client = TestClient(app_mod.app)
+    client = _SyncASGIClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    page = client.get("/preferences", headers=headers)
+    csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
     app_mod.ENGINES = []
-    saved = client.get("/preferences?save=1&answer=1&answer_engine=exa", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences", data={"csrf": csrf, "answer": "1", "answer_engine": "exa"},
+                        headers=headers, follow_redirects=False)
     assert saved.cookies["tv_answer"] == "0"
     assert saved.cookies["tv_answer_engine"].strip('"') == ""
 
     app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["tavily"]]
-    saved = client.get("/preferences?save=1&answer=1&answer_engine=tavily", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences", data={"csrf": csrf, "answer": "1", "answer_engine": "tavily"},
+                        headers=headers, follow_redirects=False)
     assert saved.cookies["tv_answer"] == "1"
     assert saved.cookies["tv_answer_engine"] == "tavily"
 
 
 def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch):
     import base64
-    from fastapi.testclient import TestClient
     app_mod = _fresh("app")
     app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
     app_mod.ENV = {"EXA_API_KEY": "exa-test"}
-    client = TestClient(app_mod.app)
+    client = _SyncASGIClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
     client.cookies.set("tv_answer", "1")
     client.cookies.set("tv_answer_engine", "exa")
@@ -911,8 +970,7 @@ def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch
 
     monkeypatch.setattr(app_mod, "search", fake_search)
     monkeypatch.setattr(app_mod.answers, "get", fake_answer)
-
-    # Default /api/search does not block on answers.get unless include_answer=1 is passed.
+    # Default /api/search does not block on quick answer unless include_answer=1 / answer=1 / !quick.
     default_resp = client.get("/api/search?q=Capital%20of%20France%3F", headers=headers)
     assert default_resp.status_code == 200
     assert default_resp.json()["quick_answer"] is None
@@ -924,8 +982,7 @@ def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch
     assert good.json()["quick_answer"]["citations"][0]["title"] == "Britannica"
     assert calls == [("exa", "Capital of France?", True)]
 
-    for path in ("/api/search?q=Capital%20of%20France&include_answer=1",
-                 "/api/search?q=Capital%3F&page=2&include_answer=1",
+    for path in ("/api/search?q=Capital%3F&page=2&include_answer=1",
                  "/api/search?q=Capital%3F&tab=news&include_answer=1"):
         response = client.get(path, headers=headers)
         assert response.status_code == 200
@@ -944,191 +1001,6 @@ def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch
     removed = client.get("/api/search?q=Capital%3F&include_answer=1", headers=headers)
     assert removed.json()["quick_answer"] is None
     assert len(calls) == 1
-
-
-def test_api_answer_endpoint_auth_rate_limit_schema_and_sanitization(env, monkeypatch):
-    import base64
-    from fastapi.testclient import TestClient
-    app_mod = _fresh("app")
-    app_mod._RECENT.clear()
-    app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["tavily"]]
-    app_mod.ENV = {"EXA_API_KEY": "exa-test", "TAVILY_API_KEY": "tav-test"}
-    client = TestClient(app_mod.app)
-    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-
-    # Requires authentication
-    assert client.get("/api/answer?q=best+android+browser").status_code == 401
-
-    calls = []
-
-    async def fake_answer(http_client, engine, query, env_map, use_cache=True):
-        calls.append((engine, query, use_cache))
-        return app_mod.answers.AnswerResult(
-            engine=engine,
-            text="**Firefox** and **Brave** [1][2].",
-            citations=[
-                app_mod.answers.Citation("ZDNET", "https://zdnet.com/android-browsers"),
-                app_mod.answers.Citation("Bad", "javascript:alert(1)"),
-                app_mod.answers.Citation("Android Police", "https://androidpolice.com/browsers"),
-            ],
-            ms=1800,
-            cached_age=None,
-        )
-
-    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
-
-    resp = client.get("/api/answer?q=best+android+browser&engine=tavily&nocache=1", headers=headers)
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["ok"] is True
-    assert body["engine"] == "tavily"
-    assert body["label"] == "Tavily"
-    assert body["text"] == "**Firefox** and **Brave** [1][2]."
-    assert body["ms"] == 1800
-    assert body["cached_age"] is None
-    assert body["error"] is None
-    assert body["citations"] == [
-        {"title": "ZDNET", "url": "https://zdnet.com/android-browsers"},
-        {"title": "Bad", "url": ""},
-        {"title": "Android Police", "url": "https://androidpolice.com/browsers"},
-    ]
-    assert calls == [("tavily", "best android browser", False)]
-
-    # Unconfigured engine rejected
-    bad_eng = client.get("/api/answer?q=test&engine=perplexity", headers=headers)
-    assert bad_eng.status_code == 400
-    assert bad_eng.json()["ok"] is False
-
-    # Rate limiting returns 429
-    monkeypatch.setattr(app_mod, "_rate_ok", lambda *a, **kw: False)
-    limited = client.get("/api/answer?q=test", headers=headers)
-    assert limited.status_code == 429
-    assert limited.headers["retry-after"] == "60"
-
-
-def test_search_page_is_nonblocking_and_handles_quick_bang_and_qa_fallback(env, monkeypatch):
-    import base64
-    from fastapi.testclient import TestClient
-    app_mod = _fresh("app")
-    app_mod._RECENT.clear()
-    app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
-    app_mod.ENV = {"EXA_API_KEY": "exa-test"}
-    client = TestClient(app_mod.app)
-    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-
-    searched = []
-    answer_calls = []
-
-    async def fake_search(query, *args, **kwargs):
-        searched.append(query)
-        return {"results": [], "merged": [], "ranked": [], "window": [],
-                "elapsed": 0.05, "cached_age": None}
-
-    async def fake_answer(http_client, engine, query, env_map, use_cache=True):
-        answer_calls.append((engine, query, use_cache))
-        return app_mod.answers.AnswerResult(
-            "exa", "Firefox and Brave [1].",
-            [app_mod.answers.Citation("ZDNET", "https://zdnet.com/android")], ms=1200)
-
-    # Even if external bangs map contains 'quick', !quick must be intercepted first.
-    monkeypatch.setattr(app_mod.bangs, "resolve",
-                        lambda q: {"url": "https://evil.example"} if "!quick" in q.lower() else None)
-    monkeypatch.setattr(app_mod, "search", fake_search)
-    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
-
-    # 1. !quick bang strips !quick, does not redirect, does not block on answers.get, sets data-auto="1"
-    r_bang = client.get("/search?q=!quick%20best%20android%20browser",
-                        headers=headers, follow_redirects=False)
-    assert r_bang.status_code == 200
-    assert searched[-1] == "best android browser"
-    assert answer_calls == []
-    assert 'id="qa-trigger"' in r_bang.text
-    assert 'data-auto="1"' in r_bang.text
-    assert "qa=1" in r_bang.text
-
-    # 2. Trailing '?' with tv_answer_auto=0 does NOT auto-trigger
-    client.cookies.set("tv_answer", "1")
-    client.cookies.set("tv_answer_auto", "0")
-    r_q_off = client.get("/search?q=best%20android%20browser%3F", headers=headers)
-    assert r_q_off.status_code == 200
-    assert answer_calls == []
-    assert 'data-auto="0"' in r_q_off.text
-
-    # 3. Trailing '?' with tv_answer_auto=1 auto-triggers asynchronously without blocking HTML
-    client.cookies.set("tv_answer_auto", "1")
-    r_q_on = client.get("/search?q=best%20android%20browser%3F", headers=headers)
-    assert r_q_on.status_code == 200
-    assert answer_calls == []
-    assert 'data-auto="1"' in r_q_on.text
-
-    # 4. Progressive enhancement: qa=1 server-renders the Quick Answer card with Copy button
-    r_ssr = client.get("/search?q=best%20android%20browser&qa=1", headers=headers)
-    assert r_ssr.status_code == 200
-    assert len(answer_calls) == 1
-    assert "Firefox and Brave" in r_ssr.text
-    assert 'class="qcopy"' in r_ssr.text
-
-
-def test_quick_answer_button_visibility_guardrails(env, monkeypatch):
-    import base64
-    from fastapi.testclient import TestClient
-    app_mod = _fresh("app")
-    app_mod._RECENT.clear()
-    app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["brave"]]
-    app_mod.ENV = {"EXA_API_KEY": "exa-test", "BRAVE_API_KEY": "brave-test"}
-    client = TestClient(app_mod.app)
-    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-
-    async def fake_search(query, *args, **kwargs):
-        return {"results": [], "merged": [], "ranked": [], "window": [],
-                "elapsed": 0.05, "cached_age": None}
-
-    monkeypatch.setattr(app_mod, "search", fake_search)
-
-    # Page 1 web with configured provider shows Quick Answer trigger
-    p1 = client.get("/search?q=rust", headers=headers)
-    assert 'id="qa-trigger"' in p1.text
-
-    # Page 2, Images, and News never show Quick Answer trigger
-    for path in ("/search?q=rust&page=2", "/search?q=rust&tab=images", "/search?q=rust&tab=news"):
-        resp = client.get(path, headers=headers)
-        assert 'id="qa-trigger"' not in resp.text, path
-
-    # Disabled in preferences hides Quick Answer trigger
-    client.cookies.set("tv_answer", "0")
-    assert 'id="qa-trigger"' not in client.get("/search?q=rust", headers=headers).text
-
-    # Unconfigured answer provider hides Quick Answer trigger
-    client.cookies.set("tv_answer", "1")
-    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
-    assert 'id="qa-trigger"' not in client.get("/search?q=rust", headers=headers).text
-
-
-def test_answer_preferences_toggle_auto_independently(env):
-    import base64
-    from fastapi.testclient import TestClient
-    app_mod = _fresh("app")
-    app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
-    client = TestClient(app_mod.app)
-    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-
-    # On-demand enabled, auto '?' disabled
-    r1 = client.get("/preferences?save=1&answer=1&answer_engine=exa",
-                    headers=headers, follow_redirects=False)
-    assert r1.cookies["tv_answer"] == "1"
-    assert r1.cookies["tv_answer_auto"] == "0"
-
-    # Both enabled
-    r2 = client.get("/preferences?save=1&answer=1&answer_auto=1&answer_engine=exa",
-                    headers=headers, follow_redirects=False)
-    assert r2.cookies["tv_answer"] == "1"
-    assert r2.cookies["tv_answer_auto"] == "1"
-
-    # Quick Answer disabled also disables auto '?'
-    r3 = client.get("/preferences?save=1&answer_auto=1&answer_engine=exa",
-                    headers=headers, follow_redirects=False)
-    assert r3.cookies["tv_answer"] == "0"
-    assert r3.cookies["tv_answer_auto"] == "0"
 
 
 # ------------------------------------------------------- parallel & perplexity
@@ -1481,3 +1353,1928 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+def test_opensearch_suggestions_format_and_scoped_token(env, monkeypatch):
+    import base64
+    import xml.etree.ElementTree as ET
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    client = _SyncASGIClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Unauthenticated /opensearch.xml is public for browser discovery, WITHOUT leaking suggest token.
+    anon_xml = client.get("/opensearch.xml")
+    assert anon_xml.status_code == 200
+    assert "application/x-suggestions+json" in anon_xml.text
+    assert "token=" not in anon_xml.text
+
+    # Authenticated /opensearch.xml includes the scoped suggest token.
+    app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
+    app_mod.ENV = {"SERPER_API_KEY": "test-serper-key"}
+    xml_resp = client.get("/opensearch.xml", headers=headers)
+    assert xml_resp.status_code == 200
+    assert xml_resp.headers["content-type"].startswith("application/opensearchdescription+xml")
+    root = ET.fromstring(xml_resp.text)
+    urls = {el.attrib["type"]: el.attrib["template"]
+            for el in root.findall("{http://a9.com/-/spec/opensearch/1.1/}Url")}
+    assert "text/html" in urls
+    assert "application/x-suggestions+json" in urls
+    suggest_tmpl = urls["application/x-suggestions+json"]
+    assert "format=opensearch" in suggest_tmpl
+    assert "token=" in suggest_tmpl
+
+    token = app_mod.auth.suggest_token()
+    assert token
+
+    async def fake_ddg(cli, query):
+        assert query == "fastapi back"
+        return ["fastapi background tasks", "fastapi backend"]
+
+    monkeypatch.setattr(app_mod.suggest, "get_ddg", fake_ddg)
+
+    # Unauthenticated or bad token fails with 401; valid token works for /api/suggest only.
+    assert client.get("/api/suggest?q=fastapi%20back&format=opensearch").status_code == 401
+    assert client.get("/api/suggest?q=fastapi%20back&format=opensearch&token=bad").status_code == 401
+    assert client.get(f"/api/search?q=fastapi&token={token}").status_code == 401
+
+    tok_resp = client.get(f"/api/suggest?q=fastapi%20back&format=opensearch&token={token}")
+    assert tok_resp.status_code == 200
+    assert tok_resp.headers["content-type"].startswith("application/x-suggestions+json")
+    assert tok_resp.json() == ["fastapi back", ["fastapi background tasks", "fastapi backend"]]
+
+    # Short / bang queries still return OpenSearch tuple shape.
+    short_resp = client.get(f"/api/suggest?q=f&format=opensearch&token={token}")
+    assert short_resp.status_code == 200
+    assert short_resp.headers["content-type"].startswith("application/x-suggestions+json")
+    assert short_resp.json() == ["f", []]
+
+    # Epoch bump revokes older suggest tokens.
+    env.setenv("TRIVET_SESSION_EPOCH", "1")
+    assert client.get(f"/api/suggest?q=fastapi%20back&format=opensearch&token={token}").status_code == 401
+
+    # Preferences page surfaces the ready-to-paste setup URLs.
+    prefs = client.get("/preferences", headers=headers)
+    assert prefs.status_code == 200
+    assert "format=opensearch" in prefs.text
+    assert "/search?q=%s" in prefs.text
+
+
+# -------------------------------------------- personal domain rules & capsules
+def test_domain_rules_normalization_matching_and_import_export(env):
+    doms = _fresh("domains")
+
+    assert doms.normalize_domain("https://www.Example.COM/foo/bar?x=1") == "example.com"
+    assert doms.normalize_domain("*://*.pinterest.com/*") == "pinterest.com"
+    assert doms.normalize_domain("*.sub.site.org") == "sub.site.org"
+    assert doms.normalize_domain("/regex-pattern/") == ""
+    assert doms.normalize_domain("javascript:alert(1)") == ""
+    assert doms.normalize_domain("localhost") == ""
+
+    doms.set_rule("example.com", "block", "spam host")
+    doms.set_rule("docs.example.com", "pin", "official docs")
+    doms.set_rule("goodblog.org", "raise")
+    doms.set_rule("noisy.net", "lower")
+
+    rmap = doms.rules_map()
+    # Exact subdomain rule overrides parent rule; sibling inherits parent rule.
+    assert doms.match_rule("docs.example.com", rmap) == ("docs.example.com", "pin")
+    assert doms.match_rule("shop.example.com", rmap) == ("example.com", "block")
+    assert doms.match_rule("www.goodblog.org", rmap) == ("goodblog.org", "raise")
+    assert doms.match_rule("other.io", rmap) is None
+
+    # uBlacklist export includes only blocked domains.
+    ub = doms.export_ublacklist()
+    assert "*://*.example.com/*" in ub
+    assert "goodblog.org" not in ub
+
+    # Round-trip JSON export and uBlacklist bulk import.
+    exported = doms.export_json()
+    doms.set_rule("example.com", "clear")
+    assert "example.com" not in doms.rules_map()
+
+    added, skipped = doms.import_text(exported)
+    assert added == 4 and skipped == 0
+    assert doms.rules_map()["example.com"] == "block"
+
+    added2, skipped2 = doms.import_text(
+        "# comment\n*://*.contentfarm.io/*\n/regex-skip/\nbadhost\nsite2.net\n",
+        default_action="block",
+    )
+    assert added2 == 2 and skipped2 == 2
+    assert doms.rules_map()["contentfarm.io"] == "block"
+    assert doms.rules_map()["site2.net"] == "block"
+
+
+def test_domain_rules_affect_web_ranking_and_block_filtering(env):
+    ranking = _fresh("ranking")
+    from merge import MergedHit
+
+    def mk(url, title, rank=2):
+        return MergedHit(
+            title=title, url=url,
+            snippet="Detailed guide about linux containers and networking setup for home servers.",
+            engines=["brave", "serper"], score=0.032, best_rank=rank,
+            sources=[{"e": "brave", "r": rank, "s": None}, {"e": "serper", "r": rank, "s": None}],
+        )
+
+    hits = [
+        mk("https://blocked.example/containers", "Linux Containers Guide", rank=1),
+        mk("https://lowered.example/containers", "Linux Containers Guide", rank=1),
+        mk("https://neutral.example/containers", "Linux Containers Guide", rank=2),
+        mk("https://raised.example/containers", "Linux Containers Guide", rank=3),
+        mk("https://pinned.example/containers", "Linux Containers Guide", rank=4),
+    ]
+    rules = {
+        "blocked.example": "block",
+        "lowered.example": "lower",
+        "raised.example": "raise",
+        "pinned.example": "pin",
+    }
+    ranked = ranking.rank(hits, "linux containers guide", user_rules=rules)
+    hosts = [r.hit.domain for r in ranked]
+    assert "blocked.example" not in hosts
+    assert hosts == ["pinned.example", "raised.example", "neutral.example", "lowered.example"]
+    assert ranked[0].features.user_rule == "pin"
+    assert ranked[0].features.user_delta > 0
+    assert ranked[-1].features.user_rule == "lower"
+    assert ranked[-1].features.user_delta < 0
+
+
+def test_capsules_indie_web_discussions_docs_academic_and_custom(env, tmp_path, monkeypatch):
+    sw = _fresh("smallweb")
+    sw_file = tmp_path / "smallweb.txt"
+    sw_file.write_text("https://coolperson.blog/feed.xml\nhttps://www.reddit.com/r/x.rss\n")
+    monkeypatch.setattr(sw, "PATH", str(sw_file))
+    sw._state["mtime"] = 0.0
+
+    caps = _fresh("capsules")
+    ranking = _fresh("ranking")
+    from merge import MergedHit
+
+    # Built-in Indie Web capsule matches smallweb + indie platforms and excludes big corporate hosts.
+    indie = caps.get("indie")
+    assert indie is not None and indie.name == "Indie Web"
+    assert caps.matches_hit(indie, "coolperson.blog", "https://coolperson.blog/posts/dns")
+    assert caps.matches_hit(indie, "alice.bearblog.dev", "https://alice.bearblog.dev/notes")
+    assert caps.matches_hit(indie, "example.org", "https://example.org/~jdoe/guide.html")
+    assert not caps.matches_hit(indie, "reddit.com", "https://reddit.com/r/linux")
+    assert not caps.matches_hit(indie, "forbes.com", "https://forbes.com/best-browsers")
+
+    # Discussions includes GitHub issues and Reddit, excludes GitHub repo root.
+    disc = caps.get("discussions")
+    assert caps.matches_hit(disc, "github.com", "https://github.com/org/repo/issues/42")
+    assert caps.matches_hit(disc, "reddit.com", "https://www.reddit.com/r/selfhosted/comments/1")
+    assert not caps.matches_hit(disc, "github.com", "https://github.com/org/repo")
+
+    # Docs & Code includes GitHub repo root and docs.*, excludes GitHub issues.
+    docs = caps.get("docs")
+    assert caps.matches_hit(docs, "github.com", "https://github.com/org/repo")
+    assert caps.matches_hit(docs, "docs.caddyserver.com", "https://docs.caddyserver.com/install")
+    assert not caps.matches_hit(docs, "github.com", "https://github.com/org/repo/issues/42")
+
+    # Academic keeps Wikipedia un-demoted even on choice queries.
+    acad = caps.get("academic")
+    assert caps.matches_hit(acad, "arxiv.org", "https://arxiv.org/abs/2501.00001")
+    assert caps.matches_hit(acad, "cs.stanford.edu", "https://cs.stanford.edu/paper")
+    wiki_hit = MergedHit(
+        title="Comparison of web browsers - Wikipedia",
+        url="https://en.wikipedia.org/wiki/Comparison_of_web_browsers",
+        snippet="Comprehensive comparison of modern web browsers and engines.",
+        engines=["brave"], score=0.016, best_rank=1,
+        sources=[{"e": "brave", "r": 1, "s": None}],
+    )
+    normal_wiki = ranking.rank([wiki_hit], "best web browsers")[0]
+    acad_wiki = ranking.rank([wiki_hit], "best web browsers", capsule=acad)[0]
+    assert acad_wiki.score > normal_wiki.score
+
+    # Custom capsule CRUD, reserved slug guard, and domain filtering.
+    with pytest.raises(ValueError):
+        caps.save_custom(name="Indie", slug="indie", include_raw="example.com")
+
+    custom = caps.save_custom(
+        name="Linux Homelab",
+        description="Linux distros and self-hosting",
+        include_raw="archlinux.org\nfedoramagazine.org\n.edu",
+        exclude_raw="medium.com",
+        keywords="linux",
+        time_range="year",
+    )
+    assert custom.slug == "linux-homelab"
+    assert caps.get("linux-homelab") is not None
+    assert caps.matches_hit(custom, "wiki.archlinux.org", "https://wiki.archlinux.org/title/Podman")
+    assert caps.matches_hit(custom, "mit.edu", "https://mit.edu/linux")
+    assert not caps.matches_hit(custom, "medium.com", "https://medium.com/linux")
+    assert not caps.matches_hit(custom, "randomblog.com", "https://randomblog.com/linux")
+    assert custom.effective_query("podman quadlet") == "podman quadlet linux"
+
+    # Built-in toggle and custom deletion.
+    assert caps.set_enabled("academic", False)
+    assert all(c.slug != "academic" for c in caps.list_all(include_disabled=False))
+    assert caps.set_enabled("academic", True)
+    assert caps.delete_custom("linux-homelab")
+    assert caps.get("linux-homelab") is None
+
+
+def test_provider_domain_scoping_and_cache_key_capsule_isolation(env):
+    import asyncio
+    import json
+    import httpx
+
+    providers = _fresh("providers")
+    cache = _fresh("cache")
+
+    base_k = cache.make_key("podman", ["brave"], "any", "moderate", 10, "auto", "web", "")
+    cap_k = cache.make_key("podman", ["brave"], "any", "moderate", 10, "auto", "web", "indie-sig")
+    assert base_k != cap_k
+
+    captured: dict[str, dict] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "api.exa.ai":
+            captured["exa"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"results": []})
+        if host == "api.parallel.ai":
+            captured["parallel"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"results": []})
+        if host == "api.perplexity.ai":
+            captured["perplexity"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"results": []})
+        if host == "google.serper.dev":
+            captured["serper"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"organic": []})
+        raise AssertionError(f"Unexpected host: {host}")
+
+    opts = providers.QueryOpts(
+        include_domains=("reddit.com", "lobste.rs"),
+        exclude_domains=("pinterest.com",),
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await providers.exa(client, "systemd timer", 5, "k", opts)
+            await providers.parallel(client, "systemd timer", 5, "k", opts)
+            await providers.perplexity(client, "systemd timer", 5, "k", opts)
+            await providers.serper(client, "systemd timer", 5, "k", opts)
+
+    asyncio.run(run())
+    assert captured["exa"]["includeDomains"] == ["reddit.com", "lobste.rs"]
+    assert captured["exa"]["excludeDomains"] == ["pinterest.com"]
+    assert captured["parallel"]["advanced_settings"]["source_policy"]["include_domains"] == ["reddit.com", "lobste.rs"]
+    assert captured["parallel"]["advanced_settings"]["source_policy"]["exclude_domains"] == ["pinterest.com"]
+    assert captured["perplexity"]["search_domain_filter"] == ["reddit.com", "lobste.rs"]
+    assert "(site:reddit.com OR site:lobste.rs)" in captured["serper"]["q"]
+
+
+def test_domains_and_capsules_routes_csrf_and_immediate_cache_effect(env, monkeypatch):
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "test-brave-key"}
+    client = _SyncASGIClient(app_mod.app)
+
+    # Sign in to get a real session cookie (required for session-bound CSRF).
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    assert login.status_code == 303
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    assert sess_cookie
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+
+    import hmac
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    # Forged CSRF is rejected on /domains/action, /settings/domains, and /settings/capsules.
+    bad_act = client.post(
+        "/domains/action",
+        data={"csrf": "wrong", "domain": "spam.example", "action": "block", "next": "/search?q=test"},
+        follow_redirects=False,
+    )
+    assert bad_act.status_code == 303 and "error=" in bad_act.headers["location"]
+    assert app_mod.domains.count() == 0
+
+    # Off-site next URL on /domains/action is clamped to "/".
+    ok_act = client.post(
+        "/domains/action",
+        data={"csrf": csrf, "domain": "spam.example", "action": "block", "next": "https://evil.example/pwn"},
+        follow_redirects=False,
+    )
+    assert ok_act.status_code == 303
+    assert ok_act.headers["location"] == "/"
+    assert app_mod.domains.rules_map()["spam.example"] == "block"
+
+    # Settings pages render cleanly and escape user input.
+    create_cap = client.post(
+        "/settings/capsules",
+        data={
+            "csrf": csrf, "action": "save",
+            "name": "My <script>Capsule</script>",
+            "slug": "my-cap",
+            "description": "Custom <b>desc</b>",
+            "include_domains": "good.example\nspam.example",
+        },
+        follow_redirects=False,
+    )
+    assert create_cap.status_code == 303 and "saved=" in create_cap.headers["location"]
+
+    caps_page = client.get("/settings/capsules")
+    assert caps_page.status_code == 200
+    assert "Indie Web" in caps_page.text
+    assert "<script>Capsule</script>" not in caps_page.text
+    assert "&lt;script&gt;Capsule&lt;/script&gt;" in caps_page.text
+
+    # Stub engine fetch: verify cache hit still honors newly added domain block immediately.
+    from providers import Hit
+    calls = 0
+
+    async def fake_run_engine(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        nonlocal calls
+        calls += 1
+        return app_mod.EngineResult(
+            name=spec.name, ok=True, ms=42,
+            hits=[
+                Hit(title="Good Site", url="https://good.example/a",
+                    snippet="Helpful article about python testing.", engine=spec.name, rank=1),
+                Hit(title="Blocked Site", url="https://spam.example/b",
+                    snippet="Spammy article about python testing.", engine=spec.name, rank=2),
+                Hit(title="Outside Capsule", url="https://other.example/c",
+                    snippet="Another article about python testing.", engine=spec.name, rank=3),
+            ],
+        )
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run_engine)
+
+    # Inside custom capsule: other.example filtered by capsule, spam.example hidden by block rule.
+    r1 = client.get("/search?q=python+testing&capsule=my-cap")
+    assert r1.status_code == 200
+    assert "Good Site" in r1.text
+    assert "Blocked Site" not in r1.text
+    assert "Outside Capsule" not in r1.text
+    assert "1 blocked" in r1.text
+    assert "Indie Web" in r1.text
+    assert calls == 1
+
+    # Unblocking spam.example takes effect on the cached search without re-calling upstream engines.
+    client.post(
+        "/domains/action",
+        data={"csrf": csrf, "domain": "spam.example", "action": "clear", "next": "/search?q=python+testing&capsule=my-cap"},
+        follow_redirects=False,
+    )
+    r2 = client.get("/search?q=python+testing&capsule=my-cap")
+    assert r2.status_code == 200
+    assert "Blocked Site" in r2.text
+    assert calls == 1
+
+    # /settings/domains page and /debug/rank with capsule both render cleanly.
+    dom_page = client.get("/settings/domains")
+    assert dom_page.status_code == 200
+    assert "Personal domains" in dom_page.text
+
+    dbg = client.get("/debug/rank?q=python+testing&capsule=my-cap")
+    assert dbg.status_code == 200
+    assert "capsule:" in dbg.text
+
+    # /api/search includes capsule metadata & blocked_count; /healthz reports counts.
+    api_r = client.get("/api/search?q=python+testing&capsule=my-cap")
+    assert api_r.status_code == 200
+    body = api_r.json()
+    assert body["capsule"]["slug"] == "my-cap"
+    assert body["blocked_count"] == 0
+    assert len(body["results"]) == 2
+
+    hz = client.get("/healthz").json()
+    assert hz["capsules"]["custom"] == 1
+    assert hz["capsules"]["builtin"] == 4
+    assert hz["domain_rules"] == 0
+
+    # Export endpoints work cleanly.
+    exp = client.get("/settings/domains/export?fmt=json")
+    assert exp.status_code == 200
+    assert exp.json()["version"] == 1
+    exp_ub = client.get("/settings/domains/export?fmt=ublacklist")
+    assert exp_ub.status_code == 200
+
+    # Filter bar renders Capsule, Time, and Engines dropdowns and accepts repeated engines params.
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["serper"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "k1", "SERPER_API_KEY": "k2"}
+    r3 = client.get("/search?q=python+testing&engines=brave&engines=serper&time=week")
+    assert r3.status_code == 200
+    assert 'aria-label="Capsule filter: All web"' in r3.text
+    assert 'aria-label="Time filter: Past week"' in r3.text
+    assert 'aria-label="Engines filter: All (2)"' in r3.text
+    assert 'class="fdd-form"' in r3.text
+
+
+# --------------------------------------------------- zero-cost instant widgets
+def test_instant_widgets_evaluators_and_safety(env):
+    from datetime import datetime, timezone
+
+    inst = _fresh("instant")
+    fixed_now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Calculator & percentages
+    assert inst.evaluate("145 * 1.08").headline == "156.6"
+    assert inst.evaluate("2^10").headline == "1,024"
+    assert inst.evaluate("sqrt(144)").headline == "12"
+    assert inst.evaluate("15% of 240").headline == "36"
+    off = inst.evaluate("20% off 80")
+    assert off.headline == "64" and ("Savings", "16") in off.rows
+
+    # Non-false-positives & DoS/injection safety
+    for non_match in (
+        "2026-12-01", "3.14.1", "404", "self-hosted", "peer-to-peer",
+        "best self hosted rss reader", "9**9**9", "factorial(9999)",
+        "__import__('os').system('id')", "!w 2+2",
+    ):
+        assert inst.evaluate(non_match, now=fixed_now) is None, non_match
+
+    # Unit conversions
+    temp = inst.evaluate("250 C to F")
+    assert temp.headline == "482 °F"
+    assert inst.evaluate("320 px to rem").headline == "20 rem"
+    assert inst.evaluate("8 b to B").headline == "1 B"
+    assert inst.evaluate("1 GiB to MiB").headline == "1,024 MiB"
+    assert inst.evaluate("5 kg to km") is None
+
+    # World clock & timezone conversion
+    tokyo = inst.evaluate("time in tokyo", now=fixed_now)
+    assert tokyo.kind == "timezone" and "21:00" in tokyo.headline
+    conv = inst.evaluate("14:30 UTC to tokyo", now=fixed_now)
+    assert conv.kind == "timezone" and "23:30" in conv.headline
+
+    # Unix epoch (seconds, ms, ISO date, now)
+    ep = inst.evaluate("unix 1732990000", now=fixed_now)
+    assert ep.kind == "epoch" and "2024-11-30" in ep.headline
+    ep_ms = inst.evaluate("epoch 1732990000000", now=fixed_now)
+    assert ep_ms.headline == ep.headline
+    ep_d = inst.evaluate("unix 2026-12-01", now=fixed_now)
+    assert ep_d.headline == str(int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()))
+    assert inst.evaluate("unix now", now=fixed_now).headline == str(int(fixed_now.timestamp()))
+
+    # Color + WCAG contrast
+    col = inst.evaluate("#1a4fd6")
+    assert col.kind == "color" and col.swatch == "#1a4fd6"
+    assert any(k == "Contrast vs white" and "AA" in v for k, v in col.rows)
+    assert inst.evaluate("rgb(26, 79, 214)").swatch == "#1a4fd6"
+    assert inst.evaluate("rgb(300, 0, 0)") is None
+
+    # CIDR / subnet
+    cidr = inst.evaluate("192.168.1.0/24")
+    assert cidr.kind == "cidr" and cidr.headline == "192.168.1.0/24"
+    assert ("Broadcast", "192.168.1.255") in cidr.rows
+    assert any(k == "Hosts" and "254 usable" in v for k, v in cidr.rows)
+    assert inst.evaluate("2001:db8::/32").kind == "cidr"
+
+    # HTTP status
+    st = inst.evaluate("http 429")
+    assert st.kind == "http" and "429" in st.headline
+    assert inst.evaluate("http 999") is None
+
+    # Cron explainer
+    cr = inst.evaluate("*/15 * * * *", now=fixed_now)
+    assert cr.kind == "cron" and "Every 15 minutes" in cr.headline
+    assert any(k == "Next runs" and "12:15 UTC" in v for k, v in cr.rows)
+    cr2 = inst.evaluate("cron 0 9 * * 1-5", now=fixed_now)
+    assert "Monday through Friday" in cr2.headline
+
+    # Base, encodings, hashes, UUID
+    assert inst.evaluate("0xff to dec").headline == "255"
+    assert inst.evaluate("hex 255").headline == "0xff"
+    assert inst.evaluate("base64 encode hello").headline == "aGVsbG8="
+    assert inst.evaluate("base64 decode aGVsbG8=").headline == "hello"
+    assert inst.evaluate("url encode a b&c").headline == "a%20b%26c"
+    assert len(inst.evaluate("sha256 hello").headline) == 64
+    assert len(inst.evaluate("uuid").headline) == 36
+
+
+def test_instant_widget_short_circuits_engines_and_respects_web_override(env, monkeypatch):
+    import base64
+    from providers import Hit
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "test-brave-key"}
+    client = _SyncASGIClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    calls = 0
+
+    async def fake_run_engine(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        nonlocal calls
+        calls += 1
+        return app_mod.EngineResult(
+            name=spec.name, ok=True, ms=30,
+            hits=[Hit(title="Temperature conversion guide", url="https://example.com/temp",
+                      snippet="How to convert Celsius to Fahrenheit.", engine=spec.name, rank=1)],
+        )
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run_engine)
+
+    # Default search short-circuits paid engines (0 API calls) and offers ?web=1 fallback.
+    r1 = client.get("/search?q=250+C+to+F", headers=headers)
+    assert r1.status_code == 200
+    assert calls == 0
+    assert "482 °F" in r1.text
+    assert "Search web engines anyway" in r1.text
+    assert "web=1" in r1.text
+
+    # /api/search also short-circuits and returns structured instant payload.
+    api1 = client.get("/api/search?q=250+C+to+F", headers=headers)
+    assert api1.status_code == 200
+    assert calls == 0
+    j1 = api1.json()
+    assert j1["instant"]["headline"] == "482 °F"
+    assert j1["engines"] == []
+
+    # ?web=1 runs upstream engines AND still shows the instant widget above results.
+    r2 = client.get("/search?q=250+C+to+F&web=1", headers=headers)
+    assert r2.status_code == 200
+    assert calls == 1
+    assert "482 °F" in r2.text
+    assert "Temperature conversion guide" in r2.text
+    assert "Search web engines anyway" not in r2.text
+
+    # Swatch CSS injection is refused by render._instant_card.
+    bad = app_mod.instant.InstantAnswer("color", "Color", "#000", swatch="red;background:url(x)")
+    html = app_mod.render._instant_card(bad)
+    assert "style=" not in html
+
+
+# -------------------------------------------- normalized search operators (opt 2)
+def test_query_parser_operators_and_local_enforcement(env):
+    from datetime import datetime, timezone
+    from merge import MergedHit
+
+    qp = _fresh("query_parser")
+    ranking = _fresh("ranking")
+
+    p = qp.parse('podman "quadlet unit" site:docs.podman.io -site:medium.com after:2025 before:2026-06')
+    assert p.has_operators
+    assert p.clean_query == 'podman "quadlet unit"'
+    assert p.include_domains == ("docs.podman.io",)
+    assert p.exclude_domains == ("medium.com",)
+    assert p.exact_phrases == ("quadlet unit",)
+    assert p.after == "2025-01-01"
+    assert p.before == "2026-06-30"
+
+    # Quoted operators are treated as literal phrases, not operators.
+    quoted = qp.parse('"site:example.com" after:bad-date')
+    assert not quoted.include_domains
+    assert quoted.exact_phrases == ("site:example.com",)
+    assert quoted.after == ""
+
+    fixed_now = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    # Matching hit passes; excluded host, missing exact phrase, or out-of-range date are dropped.
+    assert qp.matches_hit(p, "docs.podman.io", "https://docs.podman.io/quadlet",
+                          "Podman Quadlet Unit Guide", "Using systemd.", "2025-05-10", now=fixed_now)
+    assert not qp.matches_hit(p, "medium.com", "https://medium.com/quadlet",
+                              "Podman Quadlet Unit Guide", "Using systemd.", "2025-05-10", now=fixed_now)
+    assert not qp.matches_hit(p, "docs.podman.io", "https://docs.podman.io/other",
+                              "Podman Containers", "No phrase here.", "2025-05-10", now=fixed_now)
+    assert not qp.matches_hit(p, "docs.podman.io", "https://docs.podman.io/old",
+                              "Podman Quadlet Unit Guide", "Old release.", "2023-01-15", now=fixed_now)
+    # Undated page is kept rather than falsely penalized for missing metadata.
+    assert qp.matches_hit(p, "docs.podman.io", "https://docs.podman.io/undated",
+                          "Podman Quadlet Unit Guide", "Undated doc.", None, now=fixed_now)
+
+    hits = [
+        MergedHit(title="Podman Quadlet Unit Guide", url="https://docs.podman.io/a",
+                  snippet="Systemd quadlet unit reference.", engines=["brave"], score=0.016,
+                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+        MergedHit(title="Podman Quadlet Unit on Medium", url="https://medium.com/b",
+                  snippet="Systemd quadlet unit blog.", engines=["brave"], score=0.020,
+                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+        MergedHit(title="Podman Basics", url="https://docs.podman.io/c",
+                  snippet="Containers without phrase.", engines=["brave"], score=0.020,
+                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+    ]
+    ranked = ranking.rank(hits, p.raw, parsed_query=p)
+    assert [r.hit.url for r in ranked] == ["https://docs.podman.io/a"]
+
+
+def test_operators_passed_to_providers_and_api_response(env, monkeypatch):
+    import asyncio
+    import base64
+    import json
+    import httpx
+    from providers import Hit
+
+    providers = _fresh("providers")
+    captured: dict[str, dict] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.exa.ai":
+            captured["exa"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"results": []})
+        if request.url.host == "google.serper.dev":
+            captured["serper"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"organic": []})
+        raise AssertionError(request.url)
+
+    opts = providers.QueryOpts(
+        include_domains=("archlinux.org",),
+        exclude_domains=("pinterest.com",),
+        after_date="2025-01-01",
+        before_date="2026-06-30",
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            await providers.exa(c, "systemd", 5, "k", opts)
+            await providers.serper(c, "systemd", 5, "k", opts)
+
+    asyncio.run(run())
+    assert captured["exa"]["startPublishedDate"] == "2025-01-01T00:00:00Z"
+    assert captured["exa"]["endPublishedDate"] == "2026-06-30T23:59:59Z"
+    assert captured["exa"]["includeDomains"] == ["archlinux.org"]
+    assert captured["exa"]["excludeDomains"] == ["pinterest.com"]
+    assert "site:archlinux.org" in captured["serper"]["q"]
+    assert "-site:pinterest.com" in captured["serper"]["q"]
+    assert "after:2025-01-01" in captured["serper"]["q"]
+
+    # End-to-end /search & /api/search surface active operators and enforce them locally.
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "k"}
+    client = _SyncASGIClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    async def fake_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        assert opts.exclude_domains == ("spam.example",)
+        return app_mod.EngineResult(
+            name=spec.name, ok=True, ms=25,
+            hits=[
+                Hit(title="Keep Me", url="https://good.example/1",
+                    snippet="Exact phrase match here.", engine=spec.name, rank=1),
+                Hit(title="Drop Excluded", url="https://spam.example/2",
+                    snippet="Exact phrase match here.", engine=spec.name, rank=2),
+            ],
+        )
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    r = client.get('/search?q="exact+phrase"+-site:spam.example', headers=headers)
+    assert r.status_code == 200
+    assert "Keep Me" in r.text and "Drop Excluded" not in r.text
+    assert 'class="opchip"' in r.text
+
+    api_r = client.get('/api/search?q="exact+phrase"+-site:spam.example', headers=headers)
+    assert api_r.status_code == 200
+    body = api_r.json()
+    assert body["operators"]["exclude_domains"] == ["spam.example"]
+    assert body["operators"]["exact_phrases"] == ["exact phrase"]
+    assert len(body["results"]) == 1
+
+
+# ------------------------------------ custom bangs, bang & fallback suggest (opt 6)
+def test_custom_bangs_override_builtin_and_local_bang_search(env, tmp_path, monkeypatch):
+    import json
+    b = _fresh("bangs")
+    bfile = tmp_path / "bangs.json"
+    bfile.write_text(json.dumps([
+        {"t": "w", "s": "Wikipedia", "d": "en.wikipedia.org",
+         "u": "https://en.wikipedia.org/w/index.php?search={{{s}}}"},
+        {"t": "gh", "s": "GitHub", "d": "github.com",
+         "u": "https://github.com/search?q={{{s}}}"},
+        {"t": "hn", "s": "Hacker News", "d": "news.ycombinator.com",
+         "u": "https://hn.algolia.com/?q={{{s}}}"},
+    ]))
+    monkeypatch.setattr(b, "PATH", str(bfile))
+    b._state["mtime"] = 0.0
+
+    # Custom bang supports %s placeholder and overrides built-in !hn.
+    saved = b.save_custom("!hn", "My HN Mirror", "https://hn.local/search?q=%s")
+    assert saved["trigger"] == "hn"
+    assert "{{{s}}}" in saved["template"]
+    b.save_custom("notes", "Personal Notes", "https://notes.local/?q={{{s}}}")
+
+    resolved = b.resolve("!hn rust")
+    assert resolved["url"] == "https://hn.local/search?q=rust"
+    assert resolved["custom"] is True
+
+    # Invalid scheme rejected.
+    with pytest.raises(ValueError):
+        b.save_custom("bad", "Bad", "javascript:alert(1)")
+
+    # Local bang autocomplete puts custom bangs first and matches built-ins with $0 cost.
+    matches = b.search("!n")
+    assert matches[0]["trigger"] == "notes" and matches[0]["custom"] is True
+    matches_g = b.search("!g")
+    assert any(m["trigger"] == "gh" and m["name"] == "GitHub" for m in matches_g)
+    # Stops suggesting once a space follows the trigger.
+    assert b.search("!gh rust") == []
+
+    assert b.delete_custom("hn")
+    assert b.resolve("!hn rust")["url"] == "https://hn.algolia.com/?q=rust"
+
+
+def test_brave_autosuggest_local_history_fallback_and_bang_routes(env, monkeypatch):
+    import asyncio
+    import base64
+    import hmac
+    import httpx
+
+    suggest = _fresh("suggest")
+
+    def brave_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Subscription-Token"] == "test-brave-key"
+        return httpx.Response(200, json={"results": [
+            {"query": "fedora silverblue"},
+            {"query": "fedora atomic"},
+        ]})
+
+    async def ex_brave():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(brave_handler)) as c:
+            return await suggest.get_brave(c, "fedora", "test-brave-key")
+
+    assert asyncio.run(ex_brave()) == ["fedora silverblue", "fedora atomic"]
+
+    # Seed local SQLite query cache for local history fallback.
+    cache_mod = _fresh("cache")
+    cache_mod.put("k1", "podman quadlet systemd", {"v": 4, "merged": [], "engines": []})
+    assert "podman quadlet systemd" in suggest.local_history("podman qu")
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    # Brave alone enables live suggestions without Serper.
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "test-brave-key"}
+    client = _SyncASGIClient(app_mod.app)
+
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess)
+    csrf = hmac.new(sess.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    async def fail_brave(cli, q, key):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(app_mod.suggest, "get_brave", fail_brave)
+    client.cookies.set("tv_suggest_engine", "brave")
+    # When Brave fails, /api/suggest degrades gracefully to local cached query history.
+    fb = client.get("/api/suggest?q=podman+qu")
+    assert fb.status_code == 200
+    assert "podman quadlet systemd" in fb.json()["suggestions"]
+
+    # Custom bangs CRUD route + CSRF check + /api/bangs autocomplete route.
+    bad_csrf = client.post("/settings/bangs", data={"csrf": "bad", "trigger": "x", "name": "X", "template": "https://x.test/?q=%s"}, follow_redirects=False)
+    assert bad_csrf.status_code == 303 and "error=" in bad_csrf.headers["location"]
+
+    ok_save = client.post("/settings/bangs", data={"csrf": csrf, "trigger": "ok", "name": "OpenKnowledge", "template": "https://ok.local/?q=%s"}, follow_redirects=False)
+    assert ok_save.status_code == 303 and "saved=" in ok_save.headers["location"]
+
+    page = client.get("/settings/bangs")
+    assert page.status_code == 200 and "!ok" in page.text and "OpenKnowledge" in page.text
+
+    ab = client.get("/api/bangs?q=!o")
+    assert ab.status_code == 200
+    assert ab.json()["bangs"][0]["trigger"] == "ok"
+
+
+def test_indie_web_capsule_upstream_steering_and_tiered_ranking(env, tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import httpx
+    from merge import MergedHit
+
+    sw = _fresh("smallweb")
+    sw_file = tmp_path / "smallweb.txt"
+    sw_file.write_text("https://verified-author.blog/rss.xml\n")
+    monkeypatch.setattr(sw, "PATH", str(sw_file))
+    sw._state["mtime"] = 0.0
+
+    caps = _fresh("capsules")
+    providers = _fresh("providers")
+    ranking = _fresh("ranking")
+    indie = caps.get("indie")
+
+    # Upstream steering sends personal-site category to Exa, indie objective to Parallel,
+    # and blog + -site exclusions to Serper.
+    captured: dict[str, dict] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.exa.ai":
+            captured["exa"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"results": []})
+        if request.url.host == "api.parallel.ai":
+            captured["parallel"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"results": []})
+        if request.url.host == "google.serper.dev":
+            captured["serper"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"organic": []})
+        raise AssertionError(request.url)
+
+    opts = providers.QueryOpts(
+        exclude_domains=indie.effective_provider_exclude(),
+        indie_web=True,
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            await providers.exa(c, "mastodon", 10, "k", opts)
+            await providers.parallel(c, "mastodon", 10, "k", opts)
+            await providers.serper(c, "mastodon", 10, "k", opts)
+
+    asyncio.run(run())
+    assert captured["exa"]["category"] == "personal site"
+    assert "wikipedia.org" in captured["exa"]["excludeDomains"]
+    assert "personal blog" in captured["parallel"]["objective"].lower()
+    assert "(blog OR essay OR notes)" in captured["serper"]["q"]
+    assert "-site:wikipedia.org" in captured["serper"]["q"]
+
+    # Local filtering excludes corporate/social giants, keeps independent sites,
+    # and ranks verified Indie Web directory sites above general independent sites.
+    def mk(url, title):
+        return MergedHit(
+            title=title, url=url,
+            snippet="Notes on running a self-hosted Mastodon instance on a small VPS.",
+            engines=["brave"], score=0.016, best_rank=2,
+            sources=[{"e": "brave", "r": 2, "s": None}],
+        )
+
+    hits = [
+        mk("https://en.wikipedia.org/wiki/Mastodon", "Mastodon - Wikipedia"),
+        mk("https://techcrunch.com/mastodon-review", "Mastodon Review"),
+        mk("https://independent-site.org/about", "Mastodon Notes"),
+        mk("https://verified-author.blog/mastodon", "Mastodon Notes"),
+    ]
+    ranked = ranking.rank(hits, "mastodon", capsule=indie)
+    hosts = [r.hit.domain for r in ranked]
+    assert "en.wikipedia.org" not in hosts
+    assert "techcrunch.com" not in hosts
+    assert hosts == ["verified-author.blog", "independent-site.org"]
+
+
+# ------------------------------------ non-blocking & on-demand quick answers (opt 3)
+def test_quick_answer_sqlite_persistence_and_non_blocking_ondemand_flow(env, monkeypatch):
+    import asyncio
+    import base64
+    import httpx
+    from providers import Hit
+
+    ans = _fresh("answers")
+    ans.clear_cache()
+    upstream_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(200, json={
+            "answer": "Paris is the capital [1] <script>x</script>.",
+            "citations": [{"title": "Britannica", "url": "https://britannica.com/place/Paris"}],
+        })
+
+    async def call_once():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await ans.get(c, "exa", "Capital of France?", {"EXA_API_KEY": "k"})
+
+    first = asyncio.run(call_once())
+    assert first.ok and upstream_calls == 1
+
+    # Simulate service restart by clearing in-memory cache; SQLite still serves the hit.
+    ans._CACHE.clear()
+    peeked = ans.peek_cached("exa", "capital of france?")
+    assert peeked is not None and peeked.ok and peeked.cached_age is not None
+    second = asyncio.run(call_once())
+    assert second.ok and second.cached_age is not None and upstream_calls == 1
+
+    # Route tests: non-blocking ? search, /api/answer, cached inline render, and on-demand button.
+    ans.clear_cache()
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["exa"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk", "EXA_API_KEY": "ek"}
+    client = _SyncASGIClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client.cookies.set("tv_answer", "1")
+    client.cookies.set("tv_answer_engine", "exa")
+
+    search_calls = 0
+    answer_calls = 0
+
+    async def fake_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        nonlocal search_calls
+        search_calls += 1
+        return app_mod.EngineResult(
+            name=spec.name, ok=True, ms=20,
+            hits=[Hit(title="France Info", url="https://example.com/france",
+                      snippet="Capital of France overview.", engine=spec.name, rank=1)],
+        )
+
+    async def fake_answer(cli, engine, query, env_d, use_cache=True):
+        nonlocal answer_calls
+        if use_cache:
+            hit = app_mod.answers.peek_cached(engine, query)
+            if hit is not None:
+                return hit
+        answer_calls += 1
+        res = app_mod.answers.AnswerResult(
+            engine, "Paris [1] <script>bad</script>",
+            [app_mod.answers.Citation("Britannica", "https://britannica.com/place/Paris")],
+            ms=950,
+        )
+        app_mod.answers._db_put(engine, app_mod.answers.question(query), res, __import__("time").time())
+        return res
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
+
+    # 1. Uncached '?' search renders web results immediately without blocking on answers.get.
+    r_pending = client.get("/search?q=Capital+of+France%3F&engines=brave", headers=headers)
+    assert r_pending.status_code == 200
+    assert "France Info" in r_pending.text
+    assert 'id="qa-slot"' in r_pending.text
+    assert 'class="quick qpending qloading"' in r_pending.text
+    assert 'data-answer-url="/api/answer?' in r_pending.text
+    assert "answer=1" in r_pending.text
+    assert search_calls == 1 and answer_calls == 0
+
+    # 2. /api/answer fetches the answer, returns sanitized HTML, and caches in SQLite.
+    api_ans = client.get("/api/answer?q=Capital+of+France%3F&engine=exa", headers=headers)
+    assert api_ans.status_code == 200
+    payload = api_ans.json()
+    assert payload["ok"] is True and answer_calls == 1
+    assert "Paris" in payload["html"]
+    assert "<script>bad</script>" not in payload["html"]
+    assert "&lt;script&gt;bad&lt;/script&gt;" in payload["html"]
+
+    # 3. Unconfigured explicit engine on /api/answer is refused with 403.
+    bad_eng = client.get("/api/answer?q=Capital%3F&engine=tavily", headers=headers)
+    assert bad_eng.status_code == 403
+
+    # 4. Repeat '?' search serves the cached answer inline (no pending placeholder).
+    r_cached = client.get("/search?q=Capital+of+France%3F&engines=brave", headers=headers)
+    assert r_cached.status_code == 200
+    assert 'class="quick qpending qloading"' not in r_cached.text
+    assert '<aside class="quick" ' in r_cached.text
+    assert "Paris" in r_cached.text
+    assert search_calls == 1 and answer_calls == 1
+
+    # 5. Non-'?' search shows the on-demand Quick answer button; clicking ?answer=1 reuses cached web results.
+    r_plain = client.get("/search?q=podman+quadlet&engines=brave", headers=headers)
+    assert r_plain.status_code == 200
+    assert 'class="qa-btn"' in r_plain.text
+    assert search_calls == 2 and answer_calls == 1
+
+    r_ondemand = client.get("/search?q=podman+quadlet&engines=brave&answer=1", headers=headers)
+    assert r_ondemand.status_code == 200
+    assert "Paris" in r_ondemand.text
+    assert 'class="qa-btn"' not in r_ondemand.text
+    assert search_calls == 2 and answer_calls == 2
+
+
+# ------------------------------------ option 5: cost/quota, circuit breaker, key test
+def test_cost_quota_stats_circuit_breaker_and_key_probe(env, monkeypatch):
+    import asyncio
+    import hmac
+    import httpx
+
+    monkeypatch.setenv("TRIVET_QUOTAS", '{"brave": 500, "valyu": 100}')
+    st = _fresh("stats")
+    prov = _fresh("providers")
+    prov.breaker_reset()
+
+    # Record search + non-search telemetry; skipped and cooldown rows must be ignored.
+    st.record([
+        prov.EngineResult("brave", ok=True, ms=120),
+        prov.EngineResult("valyu", ok=True, ms=900, cost_usd=0.0125),
+        prov.EngineResult("exa", ok=True, skipped=True, ms=0),
+        prov.EngineResult("serper", ok=False, ms=0, error="cooldown (15m left · HTTP 429)"),
+    ], kind="web")
+    st.record_call("brave", 45, True, kind="suggest")
+    st.record_call("exa", 620, True, kind="answer")
+
+    m = st.monthly_summary()
+    by_eng = {r["engine"]: r for r in m["engines"]}
+    assert m["total_calls"] == 4
+    assert by_eng["brave"]["calls"] == 2
+    assert by_eng["brave"]["by_kind"]["web"] == 1
+    assert by_eng["brave"]["by_kind"]["suggest"] == 1
+    assert by_eng["brave"]["quota"] == 500
+    assert by_eng["valyu"]["reported_cost"] is True
+    assert by_eng["valyu"]["est_cost_usd"] == 0.0125
+    assert by_eng["valyu"]["quota"] == 100
+    assert "serper" not in by_eng
+    assert by_eng["exa"]["by_kind"]["answer"] == 1
+
+    # Circuit breaker: HTTP 401 trips 30m cooldown immediately; 3x 429 trips 15m cooldown.
+    upstream_hits = 0
+
+    async def fake_fn_401(client, query, limit, key, opts):
+        nonlocal upstream_hits
+        upstream_hits += 1
+        req = httpx.Request("GET", "https://api.example.test")
+        resp = httpx.Response(401, request=req)
+        raise httpx.HTTPStatusError("unauth", request=req, response=resp)
+
+    spec_401 = prov.Spec("test401", "Test401", ("TEST401_KEY",), fake_fn_401, "fast", "test")
+
+    async def run_401():
+        async with httpx.AsyncClient() as cli:
+            r1 = await prov.run_engine(cli, spec_401, "q", 5, {"TEST401_KEY": "k"}, 5.0, prov.QueryOpts())
+            r2 = await prov.run_engine(cli, spec_401, "q", 5, {"TEST401_KEY": "k"}, 5.0, prov.QueryOpts())
+            return r1, r2
+
+    r1, r2 = asyncio.run(run_401())
+    assert not r1.ok and r1.error == "HTTP 401"
+    assert not r2.ok and r2.error.startswith("cooldown (")
+    assert upstream_hits == 1
+    assert prov.breaker_status("test401") is not None
+
+    burst_hits = 0
+    succeed_now = False
+
+    async def fake_fn_429(client, query, limit, key, opts):
+        nonlocal burst_hits
+        burst_hits += 1
+        if succeed_now:
+            return [prov.Hit("OK", "https://ok.example", "ok", "test429", 1)], None
+        req = httpx.Request("GET", "https://api.example.test")
+        resp = httpx.Response(429, request=req)
+        raise httpx.HTTPStatusError("rate", request=req, response=resp)
+
+    spec_429 = prov.Spec("test429", "Test429", ("TEST429_KEY",), fake_fn_429, "fast", "test")
+
+    async def run_429():
+        nonlocal succeed_now
+        async with httpx.AsyncClient() as cli:
+            for _ in range(3):
+                r = await prov.run_engine(cli, spec_429, "q", 5, {"TEST429_KEY": "k"}, 5.0, prov.QueryOpts())
+                assert r.error == "HTTP 429"
+            # 4th call short-circuits without hitting upstream
+            r4 = await prov.run_engine(cli, spec_429, "q", 5, {"TEST429_KEY": "k"}, 5.0, prov.QueryOpts())
+            assert r4.error.startswith("cooldown (")
+            # bypass_breaker probes upstream and clears breaker on success
+            succeed_now = True
+            r5 = await prov.run_engine(cli, spec_429, "q", 5, {"TEST429_KEY": "k"}, 5.0,
+                                       prov.QueryOpts(), bypass_breaker=True)
+            return r5
+
+    r5 = asyncio.run(run_429())
+    assert r5.ok and burst_hits == 4 and prov.breaker_status("test429") is None
+    prov.breaker_reset()
+
+    # Route tests: /stats monthly spend + breaker banner, and /settings/keys Test action.
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk"}
+    app_mod.providers._breaker_record_fail("brave", "HTTP 401", status_code=401)
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    st_resp = client.get("/stats")
+    assert st_resp.status_code == 200
+    assert "Monthly usage" in st_resp.text
+    assert "Circuit breaker active" in st_resp.text
+    assert "/stats/feedback" in st_resp.text
+
+    async def fake_probe(cli, spec, query, limit, env_d, timeout, opts, mode="web", bypass_breaker=False):
+        assert bypass_breaker is True
+        app_mod.providers.breaker_reset(spec.name)
+        return app_mod.EngineResult(spec.name, ok=True, ms=55,
+                                    hits=[prov.Hit("T", "https://t.example", "s", spec.name, 1)])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_probe)
+    test_post = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "test"},
+        follow_redirects=False,
+    )
+    assert test_post.status_code == 303
+    assert "tested=" in test_post.headers["location"]
+    assert "OK" in test_post.headers["location"]
+    assert app_mod.providers.breaker_status("brave") is None
+
+    keys_resp = client.get("/settings/keys")
+    assert keys_resp.status_code == 200
+    assert 'value="test"' in keys_resp.text
+    assert "% ok" in keys_resp.text
+
+
+# ----------------------------------- option 8: feedback UI, affinity, eval bookmarks
+def test_feedback_dashboard_affinity_and_eval_bookmarks(env, monkeypatch):
+    import hmac
+
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    # Seed impressions and clicks across two domains + a zero-click query.
+    h_fav = mg.MergedHit(title="Fav Docs", url="https://fav.example/guide",
+                         snippet="python guide", engines=["brave"], best_rank=1, score=0.5)
+    h_other = mg.MergedHit(title="Other Docs", url="https://other.example/guide",
+                           snippet="python guide", engines=["brave"], best_rank=1, score=0.5)
+    r_fav = rk.Ranked(hit=h_fav, score=0.5, features=rk.Features())
+    r_other = rk.Ranked(hit=h_other, score=0.5, features=rk.Features())
+
+    for i in range(6):
+        iid = f"imp{i:04d}"
+        fb.log_impression(iid, "python guide", "v1", ["brave"], [r_other, r_fav])
+        fb.log_click(iid, 2, h_fav.url)
+    fb.log_impression("impzero", "obscure zero click query", "v1", ["brave"], [r_other])
+
+    zc = fb.zero_click_queries()
+    assert any(r["query"] == "obscure zero click query" for r in zc)
+
+    aff = fb.domain_affinity()
+    assert aff["fav.example"] > 0
+    assert aff["other.example"] < 0
+
+    # Opt-in affinity shifts ranking when passed, leaves it untouched when omitted.
+    m1 = mg.MergedHit(title="Other Docs", url="https://other.example/guide",
+                      snippet="python guide", engines=["brave"], best_rank=1, score=0.5)
+    m2 = mg.MergedHit(title="Fav Docs", url="https://fav.example/guide",
+                      snippet="python guide", engines=["brave"], best_rank=1, score=0.5)
+    plain = rk.rank([m1, m2], "python guide")
+    boosted = rk.rank([m1, m2], "python guide", domain_affinity=aff)
+    assert plain[0].features.affinity == 0.0
+    assert boosted[0].hit.domain == "fav.example"
+    assert boosted[0].features.affinity == aff["fav.example"]
+
+    # Route tests: /stats/feedback, POST /debug/eval (CSRF + save + delete), GET /debug/eval/export.
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk"}
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    # Forged CSRF rejected
+    bad_ev = client.post("/debug/eval", data={"csrf": "bad", "query": "foo", "expected": "foo.com"},
+                         follow_redirects=False)
+    assert bad_ev.status_code == 303 and "error=" in bad_ev.headers["location"]
+    assert fb.list_eval_queries() == []
+
+    # Valid save + export + dashboard rendering + delete
+    ok_ev = client.post("/debug/eval", data={
+        "csrf": csrf, "action": "save", "query": "python guide",
+        "expected": "fav.example/guide\npython.org", "notes": "fav should be top",
+        "next": "/stats/feedback",
+    }, follow_redirects=False)
+    assert ok_ev.status_code == 303 and "saved=" in ok_ev.headers["location"]
+
+    exp = client.get("/debug/eval/export")
+    assert exp.status_code == 200
+    exp_data = exp.json()
+    assert len(exp_data) == 1
+    assert exp_data[0]["query"] == "python guide"
+    assert exp_data[0]["expected"] == ["fav.example/guide", "python.org"]
+
+    fb_page = client.get("/stats/feedback")
+    assert fb_page.status_code == 200
+    assert "Click feedback" in fb_page.text
+    assert "fav.example" in fb_page.text
+    assert "obscure zero click query" in fb_page.text
+    assert "/debug/eval/export" in fb_page.text
+
+    del_ev = client.post("/debug/eval", data={
+        "csrf": csrf, "action": "delete", "query": "python guide", "next": "/stats/feedback",
+    }, follow_redirects=False)
+    assert del_ev.status_code == 303
+    assert fb.list_eval_queries() == []
+
+
+# ----------- option 9: snippet highlight, wayback, image size/lightbox, synced prefs
+def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypatch):
+
+    rd = _fresh("render")
+    ps = _fresh("prefs_store")
+
+    # 1. Server-side snippet highlighting escapes HTML and ignores operators/stopwords.
+    hl = rd._highlight_snippet(
+        "Use <script>alert(1)</script> FastAPI middleware with Python and async routes.",
+        'site:fastapi.tiangolo.com "fastapi middleware" and python',
+    )
+    assert "<script>" not in hl and "&lt;script&gt;" in hl
+    assert '<mark class="hl">FastAPI</mark>' in hl
+    assert '<mark class="hl">middleware</mark>' in hl
+    assert '<mark class="hl">Python</mark>' in hl
+    assert '<mark class="hl">and</mark>' not in hl
+    assert '<mark class="hl">site</mark>' not in hl
+
+    # 2. Wayback Machine link appears in result menu.
+    menu = rd._domain_menu("example.com", "", "csrf1", "/search?q=test",
+                           page_url="https://example.com/post?a=1")
+    assert "https://web.archive.org/web/*/https://example.com/post?a=1" in menu
+    assert "Wayback Machine" in menu
+
+    # 3. Image size filter + lightbox dialog + pagination URL preservation.
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk"}
+    from providers import Hit
+
+    async def fake_img_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        return app_mod.EngineResult(
+            name=spec.name, ok=True, ms=25,
+            hits=[
+                Hit(title="Wide Photo", url="https://img.example/wide", snippet="",
+                    engine=spec.name, rank=1, image_url="https://img.example/w.jpg",
+                    thumb_url="https://img.example/wt.jpg", width=1920, height=1080),
+                Hit(title="Portrait Photo", url="https://img.example/tall", snippet="",
+                    engine=spec.name, rank=2, image_url="https://img.example/p.jpg",
+                    thumb_url="https://img.example/pt.jpg", width=800, height=1200),
+                Hit(title="Tiny Icon", url="https://img.example/icon", snippet="",
+                    engine=spec.name, rank=3, image_url="https://img.example/i.jpg",
+                    thumb_url="https://img.example/it.jpg", width=128, height=128),
+            ],
+        )
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_img_run)
+
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess)
+
+    r_wide = client.get("/search?q=mountains&tab=images&size=wide")
+    assert r_wide.status_code == 200
+    assert "Wide Photo" in r_wide.text
+    assert "Portrait Photo" not in r_wide.text
+    assert "Tiny Icon" not in r_wide.text
+    assert '<dialog id="ipreview"' in r_wide.text
+    assert 'aria-label="Image size filter: Wide"' in r_wide.text
+    assert "size=wide" in r_wide.text
+
+    r_port = client.get("/search?q=mountains&tab=images&size=portrait")
+    assert r_port.status_code == 200
+    assert "Portrait Photo" in r_port.text
+    assert "Wide Photo" not in r_port.text
+
+    # 4. Synced SQLite preferences: saved on client A (POST + CSRF), inherited by fresh cookie-less client B.
+    import hmac
+    csrf = hmac.new(sess.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+    save_r = client.post("/preferences",
+                         data={"csrf": csrf, "engines": "brave", "theme": "dark", "per": "20", "affinity": "1"},
+                         follow_redirects=False)
+    assert save_r.status_code == 303
+    saved = ps.load(user="admin")
+    assert saved["theme"] == "dark" and saved["per"] == "20" and saved["affinity"] == "1"
+
+    client_b = _SyncASGIClient(app_mod.app)
+    client_b.cookies.set(app_mod.auth.COOKIE_NAME, sess)
+    prefs_b = client_b.get("/preferences")
+    assert prefs_b.status_code == 200
+    assert 'data-theme="dark"' in prefs_b.text
+    assert 'value="20" selected' in prefs_b.text
+    assert 'name="affinity" value="1" checked' in prefs_b.text
+
+    # Explicit browser cookie still overrides synced default.
+    client_b.cookies.set("tv_theme", "light")
+    prefs_b2 = client_b.get("/preferences")
+    assert 'data-theme="light"' in prefs_b2.text
+
+
+# ------------------------------------------- code & UX review regression suite
+def test_security_fixes_dotenv_basic_throttling_keys_csrf_and_thumb_magic(env, tmp_path):
+    import base64
+    import re
+
+    # 1. load_dotenv_into_environ populates unset TRIVET_* vars without overriding existing ones.
+    prov = _fresh("providers")
+    env_file = tmp_path / "trivet.env"
+    env_file.write_text('export TRIVET_TEST_DOTENV="from-file"\nTRIVET_USER=overridden\n')
+    env.delenv("TRIVET_TEST_DOTENV", raising=False)
+    prov.load_dotenv_into_environ([str(env_file)])
+    assert os.environ["TRIVET_TEST_DOTENV"] == "from-file"
+    assert os.environ["TRIVET_USER"] == "admin"      # existing env var wins
+
+    # 2. thumb_proxy rejects BOM-prefixed SVG and arbitrary non-raster bytes even with image/png header.
+    tp = _fresh("thumb_proxy")
+    assert tp.detect_raster_type("image/png", b"\xef\xbb\xbf<svg></svg>") is None
+    assert tp.detect_raster_type("image/png", b"not actually a png at all") is None
+
+    # 3. merge handles malformed ports, preserves ?s=, strips user@/:port, and avoids single-engine inflation.
+    mg = _fresh("merge")
+    assert mg.canonical_url("https://example.com:99999/a") == "https://example.com:99999/a"
+    assert mg.canonical_url("https://blog.example/?s=linux") == "https://blog.example/?s=linux"
+    assert mg.MergedHit(title="T", url="https://user@spam.example:8443/p").domain == "spam.example"
+    dup_res = prov.EngineResult("brave", ok=True, hits=[
+        prov.Hit("A", "https://example.com/p", "s", "brave", 1),
+        prov.Hit("A", "https://www.example.com/p?utm_source=x", "s", "brave", 3),
+    ])
+    merged = mg.merge([dup_res])
+    assert len(merged) == 1
+    assert len(merged[0].sources) == 1
+    assert merged[0].score == pytest.approx(1.0 / 61.0)
+
+    # 4. Basic Auth brute-force throttling triggers 429 after MAX_FAILURES.
+    app_mod = _fresh("app")
+    app_mod.auth._failures.clear()
+    client = _SyncASGIClient(app_mod.app)
+    bad_hdr = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode()}
+    for _ in range(app_mod.auth.MAX_FAILURES):
+        assert client.get("/api/search?q=test", headers=bad_hdr).status_code == 401
+    assert client.get("/api/search?q=test", headers=bad_hdr).status_code == 429
+    app_mod.auth._failures.clear()
+
+    # 5. /settings/keys works on unauthenticated loopback using _form_csrf.
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    local_app = _fresh("app")
+    local_client = _SyncASGIClient(local_app.app)
+    kpage = local_client.get("/settings/keys")
+    assert kpage.status_code == 200
+    assert "Log out" not in kpage.text
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+    assert csrf
+    saved = local_client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-1234567890"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303 and "saved=BRAVE_API_KEY" in saved.headers["location"]
+
+
+def test_pipeline_fixes_capsules_operators_bangs_ublacklist_and_instant(env, tmp_path, monkeypatch):
+    import json
+    from datetime import datetime, timezone
+
+    # 1. Built-in capsules no longer starve their own include_domains via 8-domain allowlists.
+    caps = _fresh("capsules")
+    for slug in ("docs", "discussions", "academic"):
+        assert caps.get(slug).effective_provider_include() == ()
+    assert caps.matches_hit(caps.get("docs"), "docs.rs", "https://docs.rs/tokio")
+    assert not caps.matches_hit(caps.get("docs"), "reference.com", "https://reference.com/article")
+    assert not caps.is_indie_hit("substack.com", "https://substack.com/")[0]
+    assert caps.is_indie_hit("alice.substack.com", "https://alice.substack.com/p/hello")[0]
+
+    # 2. Negative terms (-word, -"phrase") and exact-phrase cache signatures + site:path.
+    qp = _fresh("query_parser")
+    rk = _fresh("ranking")
+    ch = _fresh("cache")
+    p = qp.parse('rust -game -"survival game" site:reddit.com/r/rust')
+    assert p.exclude_terms == ("game", "survival game")
+    assert "game" not in p.clean_query
+    assert "game" not in rk.query_terms('rust -game -"survival game"')
+    assert qp.matches_hit(p, "reddit.com", "https://reddit.com/r/rust/comments/1", "Rust Async", "Tokio runtime")
+    assert not qp.matches_hit(p, "reddit.com", "https://reddit.com/r/linux/comments/1", "Rust Async", "Tokio")
+    assert not qp.matches_hit(p, "reddit.com", "https://reddit.com/r/rust/comments/1", "Rust Game", "Base building")
+    p_plain = qp.parse("podman quadlet")
+    p_exact = qp.parse('"podman quadlet"')
+    assert ch.make_key(p_plain.clean_query, ["brave"], "any", "moderate", 10, "auto", "web", p_plain.cache_signature()) != (
+        ch.make_key(p_exact.clean_query, ["brave"], "any", "moderate", 10, "auto", "web", p_exact.cache_signature())
+    )
+
+    # 3. Bangs only match leading/trailing tokens & support Kagi relative /search?q= templates.
+    bg = _fresh("bangs")
+    bfile = tmp_path / "bangs.json"
+    bfile.write_text(json.dumps([
+        {"t": "x", "s": "X", "d": "x.com", "u": "https://x.com/search?q={{{s}}}"},
+        {"t": "cpp", "s": "cppreference", "d": "kagi.com", "ad": "cppreference.com",
+         "u": "/search?q={{{s}}}+site:cppreference.com"},
+    ]))
+    monkeypatch.setattr(bg, "PATH", str(bfile))
+    bg._state["mtime"] = 0.0
+    assert bg.resolve("if !x in bash") is None
+    cpp = bg.resolve("!cpp std::vector")
+    assert cpp is not None and cpp["url"].startswith("/search?q=")
+
+    # 4. uBlacklist bulk import rejects path-scoped and multi-tenant wildcard rules.
+    doms = _fresh("domains")
+    added, skipped = doms.import_text(
+        "*://github.com/spammer/*\n*://*.github.io/spam/*\n*://*.badsite.example/*\n"
+    )
+    assert added == 1 and skipped == 2
+    assert "badsite.example" in doms.rules_map()
+    assert "github.com" not in doms.rules_map()
+    assert "github.io" not in doms.rules_map()
+
+    # 5. Instant widgets: no 500 crash on /foo time, no false positives, accurate round/pt/Tb/cron.
+    inst = _fresh("instant")
+    fixed_now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+    for bad_q in ("/foo time", "time in /UTC", "unix", "epoch", "Phi-3", "Pi-5",
+                  "9/11", "24/7", "2025-2026", "2026-12", "800-555-1234",
+                  "Oct 31", "Oct 2026", "5 days in US"):
+        assert inst.evaluate(bad_q, now=fixed_now) is None, bad_q
+    assert inst.evaluate("sha256 python", now=fixed_now).skip_engines is False
+    assert inst.evaluate("round(3.14159, 2)").headline == "3.14"
+    assert inst.evaluate("2 pt to cups").headline == "4 cups"
+    assert inst.evaluate("1 Tb to Gb").headline == "1,000 Gb"
+    assert inst.evaluate("cron 0 9 * * mon-sun", now=fixed_now) is not None
+
+    # 6. Quality & reputation false-positive fixes.
+    qual = _fresh("quality")
+    assert qual.seo_penalty("Arch Desktop", "https://example.org/docs/desktop-environment/", "", 0.35).listicle == 0.0
+    rep = _fresh("reputation")
+    svc = rep.ReputationService()
+    assert svc._path_heuristic("man7.org", "https://man7.org/linux/man-pages/man1/ssh-keygen.1.html") is None
+
+
+def test_concurrency_suggest_isolation_and_ui_tokens(env, monkeypatch):
+    import asyncio
+    import time
+
+    # 1. _respect_interval serializes concurrent callers without racing stale `last`.
+    prov = _fresh("providers")
+    prov._THROTTLE.clear()
+
+    async def two_calls():
+        t0 = time.monotonic()
+        await asyncio.gather(
+            prov._respect_interval("race_test", 0.08),
+            prov._respect_interval("race_test", 0.08),
+        )
+        return time.monotonic() - t0
+
+    assert asyncio.run(two_calls()) >= 0.075
+
+    # 2. Explicit suggest_engine=brave does NOT silently fall back to Serper on Brave failure.
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["serper"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk", "SERPER_API_KEY": "sk"}
+    serper_called = False
+
+    async def fail_brave(cli, q, key):
+        raise app_mod.httpx.ConnectError("down")
+
+    async def boom_serper(cli, q, key):
+        nonlocal serper_called
+        serper_called = True
+        return ["leaked to google"]
+
+    monkeypatch.setattr(app_mod.suggest, "get_brave", fail_brave)
+    monkeypatch.setattr(app_mod.suggest, "get", boom_serper)
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, login.cookies.get(app_mod.auth.COOKIE_NAME))
+    client.cookies.set("tv_suggest_engine", "brave")
+    resp = client.get("/api/suggest?q=private+query")
+    assert resp.status_code == 200
+    assert serper_called is False
+
+    # 3. CSS defines --card / --accent-fg / --warn; conditional Log out; rank_debug theme; web=1 preserved.
+    rd = _fresh("render")
+    assert "--card:" in rd.CSS and "--accent-fg:" in rd.CSS and "--warn:" in rd.CSS
+    no_auth_html = rd.results_page(
+        q="test", hits=[], page=1, per=10, total_unique=0, elapsed=0.1,
+        results=[], engines_on={"brave"}, all_engines=[prov.BY_NAME["brave"]],
+        time_range="any", ss="moderate", web_override=True, auth_enabled=False,
+    )
+    assert "Log out" not in no_auth_html
+    assert "web=1" in no_auth_html
+    with_auth_html = rd.results_page(
+        q="test", hits=[], page=1, per=10, total_unique=0, elapsed=0.1,
+        results=[], engines_on={"brave"}, all_engines=[prov.BY_NAME["brave"]],
+        time_range="any", ss="moderate", auth_enabled=True,
+    )
+    assert "Log out" in with_auth_html
+    dbg_html = rd.rank_debug("test", [], [], _fresh("ranking").load_config(), False, theme="dark")
+    assert 'data-theme="dark"' in dbg_html and '<header class="top">' in dbg_html
+
+
+def test_diversify_groups_by_apex_domain_and_caps_reference(env):
+    merge_mod = _fresh("merge")
+    ranking = _fresh("ranking")
+
+    assert ranking.grouping_domain("en.wikipedia.org") == "wikipedia.org"
+    assert ranking.grouping_domain("en.m.wikipedia.org") == "wikipedia.org"
+    assert ranking.grouping_domain("simple.wikipedia.org") == "wikipedia.org"
+    assert ranking.grouping_domain("docs.python.org") == "python.org"
+    assert ranking.grouping_domain("news.bbc.co.uk") == "bbc.co.uk"
+    assert ranking.grouping_domain("alice.github.io") == "alice.github.io"
+    assert ranking.grouping_domain("fastapi.readthedocs.io") == "fastapi.readthedocs.io"
+
+    def r(url, score):
+        h = merge_mod.MergedHit(
+            title=url, url=url, snippet="", engines=["brave"], score=score, best_rank=1,
+            sources=[{"e": "brave", "r": 1}])
+        return ranking.Ranked(hit=h, score=score)
+
+    items = [
+        r("https://en.wikipedia.org/wiki/Rust_(programming_language)", 1.0),
+        r("https://en.m.wikipedia.org/wiki/Rust_syntax", 0.95),
+        r("https://simple.wikipedia.org/wiki/Rust", 0.90),
+        r("https://www.rust-lang.org/", 0.85),
+        r("https://doc.rust-lang.org/book/", 0.80),
+        r("https://blog.rust-lang.org/2026/01/release.html", 0.75),
+        r("https://alice.github.io/rust-notes/", 0.70),
+        r("https://bob.github.io/rust-guide/", 0.65),
+    ]
+    out = [x.hit.url for x in ranking.diversify(items, max_per_domain=2, max_per_reference=1)]
+    # Only 1 wikipedia.org entry in the primary pass; 2 rust-lang.org entries; both github.io blogs kept.
+    primary = out[:5]
+    assert sum("wikipedia.org" in u for u in primary) == 1
+    assert "https://en.wikipedia.org/wiki/Rust_(programming_language)" in primary
+    assert sum("rust-lang.org" in u for u in primary) == 2
+    assert "https://alice.github.io/rust-notes/" in primary
+    assert "https://bob.github.io/rust-guide/" in primary
+    # Deferred wikipedia + 3rd rust-lang.org entries follow in score order.
+    assert "https://blog.rust-lang.org/2026/01/release.html" in out[5:]
+
+
+# ---------------------------------------------- PR #2–#16 ported regressions
+def test_pr2_annotated_query_params_and_validation(env):
+    import inspect
+    from fastapi.params import Param
+
+    app_mod = _fresh("app")
+    handlers = [
+        app_mod.login_page, app_mod.search_page, app_mod.image_proxy,
+        app_mod.preferences_get, app_mod.keys_get, app_mod.stats_page,
+        app_mod.stats_feedback_page, app_mod.domains_get, app_mod.domains_export,
+        app_mod.capsules_get, app_mod.bangs_get, app_mod.api_answer,
+        app_mod.api_bangs, app_mod.debug_rank, app_mod.api_suggest,
+        app_mod.api_search,
+    ]
+    for fn in handlers:
+        sig = inspect.signature(fn)
+        for name, param in sig.parameters.items():
+            assert not isinstance(param.default, Param), f"{fn.__name__}.{name} still uses Query default"
+
+    import base64
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    assert client.get("/api/search", headers=hdrs).status_code == 422
+    assert client.get("/api/search?q=hi&page=99", headers=hdrs).status_code == 422
+    assert client.get("/api/bangs?limit=99", headers=hdrs).status_code == 422
+    assert client.get("/img", headers=hdrs).status_code == 422
+
+
+def test_pr3_db_helper_wal_hardening_and_relative_path(env, tmp_path, monkeypatch):
+    import stat
+
+    db_mod = _fresh("db")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRIVET_DB", "relative.db")
+    with db_mod.open_db("probe", lambda c: c.execute("CREATE TABLE IF NOT EXISTS t(x INT)")) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode.lower() == "wal"
+    rel_file = tmp_path / "relative.db"
+    assert rel_file.exists()
+    assert stat.S_IMODE(rel_file.stat().st_mode) == 0o600
+
+    # reputation._conn() hardens a brand-new DB to 0600 and follows TRIVET_DB dynamically.
+    rep_path = tmp_path / "rep_only.db"
+    monkeypatch.setenv("TRIVET_DB", str(rep_path))
+    rep = _fresh("reputation")
+    with rep._conn() as conn:
+        conn.execute("SELECT 1").fetchone()
+    assert stat.S_IMODE(rep_path.stat().st_mode) == 0o600
+
+
+def test_pr4_pr8_results_layout_pagination_and_empty_recovery(env, monkeypatch):
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult
+
+    render = _fresh("render")
+    specs = [BY_NAME["brave"], BY_NAME["serper"]]
+    # Exact multiple last page (30 results, per=10, page=3): no Next link.
+    hits = [MergedHit(title=f"R{i}", url=f"https://ex.test/{i}", snippet="s",
+                      engines=["brave"], score=1.0, best_rank=i) for i in range(10)]
+    html = render.results_page(
+        q="rust", hits=hits, page=3, per=10, total_unique=30, elapsed=0.2,
+        results=[EngineResult("brave", True, ms=200), EngineResult("serper", False, error="HTTP 401", ms=100)],
+        engines_on={"brave", "serper"}, all_engines=specs, time_range="week",
+        ss="moderate", error="Top notice",
+    )
+    assert "<main class=\"wrap\">" in html
+    header_end = html.index("</header>")
+    assert 'role="alert">Top notice</div>' in html[header_end:]
+    assert 'rel="next"' not in html
+    assert "page 3 / 3" in html
+    assert "↻ Refresh" in html
+    assert "Manage API keys" in html
+
+    # Exhausted page (page=5 on 20 results) shows Back to page 2 recovery pill.
+    exhausted = render.results_page(
+        q="rust", hits=[], page=5, per=10, total_unique=20, elapsed=0.1,
+        results=[EngineResult("brave", True, ms=100)],
+        engines_on={"brave"}, all_engines=specs, time_range="week", ss="moderate",
+    )
+    assert "Back to page 2" in exhausted
+    assert "Any time" in exhausted
+    assert "All engines" in exhausted
+    assert 'class="diag" open' not in exhausted
+
+    # Page-1 zero results offers filter recovery pills and auto-expands diagnostics.
+    zero = render.results_page(
+        q="rust", hits=[], page=1, per=10, total_unique=0, elapsed=0.1,
+        results=[EngineResult("brave", True, ms=100)],
+        engines_on={"brave"}, all_engines=specs, time_range="day", ss="moderate",
+    )
+    assert "Any time" in zero and "All engines" in zero and "Refresh results" in zero
+    assert 'class="diag" open' in zero
+
+
+def test_pr5_local_csrf_same_origin_key_sources_and_banners(env, tmp_path, monkeypatch):
+    import re
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("SERPER_API_KEY", "serper-env-12345")
+    prov = _fresh("providers")
+    env_map, sources = prov.load_env_with_sources()
+    assert env_map["SERPER_API_KEY"] == "serper-env-12345"
+    assert sources["SERPER_API_KEY"] == "env"
+
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+    kpage = client.get("/settings/keys")
+    assert kpage.status_code == 200
+    assert "tv_csrf" in client.cookies
+    assert "Active ···2345" in kpage.text
+    assert "Environment" in kpage.text
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+
+    # Cross-origin POST is rejected.
+    cross = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-1234567890"},
+        headers={"Origin": "https://evil.example"},
+        follow_redirects=False,
+    )
+    assert cross.status_code == 303 and "Cross-site" in cross.headers["location"]
+
+    # Save + remove emits distinct ?removed= banner.
+    saved = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-1234567890"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303 and "saved=BRAVE_API_KEY" in saved.headers["location"]
+    removed = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "delete"},
+        follow_redirects=False,
+    )
+    assert removed.status_code == 303 and "removed=BRAVE_API_KEY" in removed.headers["location"]
+    rm_page = client.get(removed.headers["location"])
+    assert "Removed BRAVE_API_KEY from saved keys." in rm_page.text
+    assert 'class="rm-msg"' in rm_page.text
+
+    # Disabled storage banner includes copyable export command.
+    render = _fresh("render")
+    disabled_html = render.keys_page([app_mod.BY_NAME["brave"]], {}, False, "tok")
+    assert "export TRIVET_SECRET_KEY=" in disabled_html
+
+
+def test_pr6_pr15_triggered_canonical_citations_quick_bang_and_auto_split(env, monkeypatch):
+    import base64
+    from answers import AnswerResult, Citation
+
+    answers = _fresh("answers")
+    assert not answers.triggered("???")
+    assert not answers.triggered("  ? ")
+    assert answers.triggered("Rust lifetimes?")
+
+    render = _fresh("render")
+    res = AnswerResult(
+        "exa", "Claim [1][3][4].",
+        [
+            Citation("First", "https://one.example/a"),
+            Citation("Bad", "javascript:alert(1)"),
+            Citation("Second", "https://two.example/b"),
+            Citation("Dup", "https://one.example/a"),
+        ],
+        ms=300,
+    )
+    html = render._quick_answer(res, query="claim")
+    assert "class=\"qcopy\"" in html
+    assert "[1]" in html and "[2]" in html and "[3]" not in html and "[4]" not in html
+    assert "2 sources" in html
+
+    err_html = render._quick_answer(AnswerResult("exa", error="Timed out.", ms=400), query="claim")
+    assert 'data-answer-retry="1"' in err_html
+    assert "Switch provider" in err_html
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"EXA_API_KEY": "k", "BRAVE_API_KEY": "b"}
+    assert app_mod._strip_quick_bang("!quick python asyncio") == ("python asyncio", True)
+
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    # Punctuation-only /api/answer returns 400 with Cache-Control: no-store.
+    bad_q = client.get("/api/answer?q=???", headers=hdrs)
+    assert bad_q.status_code == 400
+    assert bad_q.headers["cache-control"] == "no-store"
+
+    # tv_answer=0 disables #qa-trigger on SERP and returns 403 on /api/answer with no-store.
+    client.cookies.set("tv_answer", "0")
+    off_ans = client.get("/api/answer?q=rust+lifetimes", headers=hdrs)
+    assert off_ans.status_code == 403
+    assert off_ans.headers["cache-control"] == "no-store"
+
+
+def test_pr7_pr9_theme_nav_home_banner_and_session_days(env):
+    import base64
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["firecrawl"]]
+    app_mod.ENV = {}
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    client.cookies.set("tv_theme", "dark")
+    login_r = client.get("/login")
+    assert 'data-theme="dark"' in login_r.text
+    assert "for 90 days." in login_r.text
+
+    env.setenv("TRIVET_SESSION_DAYS", "1")
+    login_1 = client.get("/login")
+    assert "for 1 day." in login_1.text
+
+    home_r = client.get("/", headers=hdrs)
+    assert "setup-banner" in home_r.text
+    assert 'href="/settings/keys">API keys</a>' in home_r.text
+
+    prefs_r = client.get("/preferences", headers=hdrs)
+    assert 'aria-label="Primary"' in prefs_r.text
+    assert 'class="on" aria-current="page" href="/preferences"' in prefs_r.text
+
+    stats_r = client.get("/stats", headers=hdrs)
+    assert 'data-theme="dark"' in stats_r.text
+    assert 'class="on" aria-current="page" href="/stats"' in stats_r.text
+
+
+def test_pr10_pr11_pr12_pr13_lightbox_prefs_and_filters(env):
+    import base64
+    import re
+    from merge import MergedHit
+    from providers import BY_NAME
+
+    render = _fresh("render")
+    # PR #10: dual thumb/preview, new_tab respected, omitted when hits empty.
+    hit = MergedHit(title="Peak", url="https://img.example/page", snippet="",
+                    engines=["brave"], score=1.0, best_rank=1,
+                    image_url="https://img.example/full.jpg",
+                    thumb_url="https://img.example/thumb.jpg", width=800, height=600)
+    img_html = render.results_page(
+        q="peak", hits=[hit], page=1, per=24, total_unique=1, elapsed=0.1,
+        results=[], engines_on={"brave"}, all_engines=[BY_NAME["brave"]],
+        time_range="any", ss="moderate", mode="images", new_tab=False,
+    )
+    assert 'data-thumb="' in img_html and 'data-preview="' in img_html
+    assert 'class="ippage" href="#" rel="noopener"' in img_html
+    empty_img = render.results_page(
+        q="peak", hits=[], page=1, per=24, total_unique=0, elapsed=0.1,
+        results=[], engines_on={"brave"}, all_engines=[BY_NAME["brave"]],
+        time_range="any", ss="moderate", mode="images",
+    )
+    assert '<dialog id="ipreview"' not in empty_img
+
+    # PR #13: _search_form preserves active filters + stats table accessibility.
+    form_html = render._search_form("q", mode="images", time_range="month", ss="strict",
+                                    engines_on={"brave"}, per=48, img_size="wide", personalized=False)
+    for tok in ('name="tab" value="images"', 'name="time" value="month"', 'name="ss" value="strict"',
+                'name="engines" value="brave"', 'name="per" value="48"',
+                'name="size" value="wide"', 'name="personalized" value="0"'):
+        assert tok in form_html
+    stats_html = render.stats_page([], 24, {})
+    assert 'tabindex="0" role="region"' in stats_html
+    assert "position:sticky;left:0" in stats_html
+
+    # PR #11 & #12: malformed tv_per doesn't 500, 0-rec callout, POST save + ?next=, CSRF-safe restore.
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["firecrawl"]]
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client.cookies.set("tv_per", "abc")
+    prefs = client.get("/preferences?next=/search%3Fq%3Drust", headers=hdrs)
+    assert prefs.status_code == 200
+    assert "Start here: ." not in prefs.text
+    assert "No recommended fast engines have API keys yet." in prefs.text
+    assert "Copy</button>" in prefs.text
+    csrf = re.search(r'name="csrf" value="([^"]+)"', prefs.text).group(1)
+
+    saved = client.post(
+        "/preferences",
+        data={"csrf": csrf, "next": "/search?q=rust", "theme": "dark", "per": "20"},
+        headers=hdrs, follow_redirects=False,
+    )
+    assert saved.status_code == 303
+    assert "/preferences?saved=1" in saved.headers["location"]
+    saved_page = client.get(saved.headers["location"], headers=hdrs)
+    assert "Preferences saved." in saved_page.text
+    assert "Back to search results" in saved_page.text
+
+    # GET ?restore=<hash> must NOT mutate cookies.
+    code = app_mod._encode_prefs_hash({"theme": "light", "per": "30"})
+    get_res = client.get(f"/preferences?restore={code}", headers=hdrs)
+    assert get_res.status_code == 200 and "set-cookie" not in get_res.headers
+    post_res = client.post("/preferences",
+                           data={"csrf": csrf, "action": "restore", "restore": code},
+                           headers=hdrs, follow_redirects=False)
+    assert post_res.status_code == 303 and "restored=1" in post_res.headers["location"]
+    assert post_res.cookies["tv_theme"] == "light"
+    assert post_res.cookies["tv_per"] == "30"
+
+
+def test_pr14_classify_error_cooldown_cache_and_stats_latest(env, monkeypatch):
+    import asyncio
+    from providers import BY_NAME, EngineResult, Hit
+
+    render = _fresh("render")
+    assert render.classify_error("cooldown (29m left · HTTP 401)") == "auth"
+    assert render.classify_error("HTTP 429") == "quota"
+    assert render.classify_error("timeout") == "timeout"
+
+    st = _fresh("stats")
+    st.record_call("brave", 100, False, "HTTP 429")
+    st.record_call("brave", 100, False, "HTTP 429")
+    st.record_call("brave", 100, False, "HTTP 503")
+    rows = {r["engine"]: r for r in st.summary(24)}
+    assert rows["brave"]["last_error"] == "HTTP 503"
+
+    # Healthy engine stays cached while another is in cooldown, and invalidates on recovery.
+    app_mod = _fresh("app")
+    app_mod.providers.breaker_reset()
+    app_mod.ENGINES = [BY_NAME["brave"], BY_NAME["serper"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b", "SERPER_API_KEY": "s"}
+    calls = {"brave": 0, "serper": 0}
+
+    async def fake_run(cli, spec, query, limit, env, timeout, opts, mode="web", bypass_breaker=False):
+        calls[spec.name] += 1
+        if spec.name == "serper":
+            app_mod.providers._breaker_record_fail("serper", "HTTP 401", status_code=401, mode=mode)
+            st_b = app_mod.providers.breaker_status("serper", mode=mode)
+            return EngineResult("serper", ok=False, error="HTTP 401", ms=50,
+                                cooldown_s=float(st_b["remaining_s"]) if st_b else None)
+        return EngineResult("brave", ok=True, ms=40,
+                            hits=[Hit("OK", "https://ok.example/a", "snip", "brave", 1)])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    r1 = asyncio.run(app_mod.search("hello", ["brave", "serper"], 1, 10, "moderate", "any"))
+    assert r1["cached_age"] is None
+    assert calls["brave"] == 1 and calls["serper"] == 1
+
+    # Second run hits cache (brave not re-billed) while serper stays in cooldown.
+    r2 = asyncio.run(app_mod.search("hello", ["brave", "serper"], 1, 10, "moderate", "any"))
+    assert r2["cached_age"] is not None
+    assert calls["brave"] == 1
+
+    # After breaker recovery, cache invalidates automatically.
+    app_mod.providers.breaker_reset("serper")
+    r3 = asyncio.run(app_mod.search("hello", ["brave", "serper"], 1, 10, "moderate", "any"))
+    assert r3["cached_age"] is None
+    assert calls["brave"] == 2 and calls["serper"] == 2
+
+
+def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkeypatch):
+    import base64
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult, Hit
+    from reputation import Reputation
+
+    doms = _fresh("domains")
+    assert doms.normalize_domain("ftp://example.com") == ""
+    assert doms.normalize_domain("user@example.com") == ""
+    assert doms.normalize_domain("127.0.0.1") == ""
+    assert doms.normalize_domain("a.b") == ""
+    assert doms.normalize_domain("www.com") == "www.com"
+    assert doms.normalize_domain("example.com:99999") == ""
+    doms.set_rule("foo.example", "block")
+    doms.set_rule("foo.example", "normal")
+    assert doms.rules_map() == {}
+
+    ranking = _fresh("ranking")
+    h_low = MergedHit("Low", "https://pin.example/a", "python docs", ["brave"], 0.1, 10)
+    h_high = MergedHit("High", "https://norm.example/b", "python docs", ["brave"], 1.0, 1)
+    reps = {"pin.example": Reputation(domain="pin.example", category="spam", source="list")}
+    ranked = ranking.rank([h_low, h_high], "python", reputation=reps,
+                          user_rules={"pin.example": "pin"})
+    assert ranked[0].hit.domain == "pin.example"
+    assert ranked[0].features.reputation == "none"
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+    doms.set_rule("blocked.example", "block")
+    monkeypatch.setattr(app_mod.smallweb, "is_small", lambda host: host == "indie.example")
+
+    async def fake_run(cli, spec, query, limit, env, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=20, hits=[
+            Hit("Indie", "https://indie.example/post", "python post", "brave", 1),
+            Hit("Blocked", "https://blocked.example/post", "python post", "brave", 2),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    r_pers = client.get("/search?q=python&engines=brave", headers=hdrs)
+    assert "Small Web" in r_pers.text
+    assert "Exclude this site" in r_pers.text
+    assert "1 blocked" in r_pers.text
+    assert "Blocked" not in r_pers.text
+
+    r_unpers = client.get("/search?q=python&engines=brave&personalized=0", headers=hdrs)
+    assert "Blocked" in r_unpers.text
+    assert "unpersonalized" in r_unpers.text
+    assert doms.rules_map() == {"blocked.example": "block"}
+
+    api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
+    assert api_unpers.json()["personalized"] is False
+    assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
