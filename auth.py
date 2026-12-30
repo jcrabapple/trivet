@@ -20,6 +20,8 @@ import os
 import secrets
 import time
 
+import db
+
 COOKIE_NAME = "tv_session"
 DEFAULT_DAYS = 90
 MAX_FAILURES = 10
@@ -36,7 +38,7 @@ def _secret_candidates() -> list[str]:
         os.environ.get("TRIVET_SESSION_SECRET_FILE", SECRET_FILE)
     )
     out = [primary]
-    db_file = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+    db_file = db.db_path()
     cache_secret = os.path.join(os.path.dirname(os.path.abspath(db_file)), "session-secret")
     if cache_secret not in out:
         out.append(cache_secret)

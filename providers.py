@@ -135,15 +135,19 @@ def load_infisical(envs: tuple[str, ...] = ("prod", "dev"),
     return out
 
 
-def load_env() -> dict[str, str]:
+def load_env_with_sources() -> tuple[dict[str, str], dict[str, str]]:
     """Layer env files, Infisical, keys entered in the web UI, then the process environment.
 
     Precedence is deliberate: a key typed into Settings beats a stale line in a
     dotfile or Infisical cache, and an explicit export beats all of them. Stored
     keys that cannot be decrypted (rotated secret) are skipped, so the remaining
     sources still apply.
+
+    Returns (env, sources) where sources maps each key name to ".env",
+    "infisical", "saved", or "env".
     """
     env: dict[str, str] = {}
+    sources: dict[str, str] = {}
     root_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     env_files = [
         os.path.expanduser("~/.config/trivet/trivet.env"),
@@ -154,16 +158,33 @@ def load_env() -> dict[str, str]:
         env_files.append(cwd_env)
     env_files += sorted(glob.glob(os.path.expanduser("~/.config/environment.d/*.conf")))
     for path in env_files:
+        before = dict(env)
         _read_env_file(env, path)
-    env.update(load_infisical())
+        for k, v in env.items():
+            if v and before.get(k) != v:
+                sources[k] = ".env"
+    for k, v in load_infisical().items():
+        if v:
+            env[k] = v
+            sources[k] = "infisical"
     try:
         import secrets_store
-        env.update({k: v for k, v in secrets_store.load().items() if v})
+        for k, v in secrets_store.load().items():
+            if v:
+                env[k] = v
+                sources[k] = "saved"
     except Exception:  # noqa: BLE001 - no cryptography or no DB is not fatal
         pass
-    env.update({k: v for k, v in os.environ.items()
-                if k.endswith(("_API_KEY", "_API_TOKEN")) and v})
-    return env
+    for k, v in os.environ.items():
+        if k.endswith(("_API_KEY", "_API_TOKEN")) and v:
+            env[k] = v
+            sources[k] = "env"
+    return env, sources
+
+
+def load_env() -> dict[str, str]:
+    """Return effective engine API keys layered from env files, Infisical, DB, and os.environ."""
+    return load_env_with_sources()[0]
 
 
 @dataclass
@@ -258,6 +279,7 @@ class EngineResult:
     # deep engines can be held back when the fast tier already filled the page;
     # "skipped" is not "failed" and must not be counted as one
     skipped: bool = False
+    cooldown_s: float | None = None
 
 
 def _clean(text: Any, limit: int = 240) -> str:
@@ -919,11 +941,11 @@ BY_NAME = {s.name: s for s in SPECS}
 # consensus without diluting Brave/Serper/Parallel precision — lifting the 5-engine
 # set to 0.788 nDCG@10 (0.774 holdout) and 0.756 MRR in ~1.2s mean wall time.
 RECOMMENDED = ("keenable", "brave", "serper", "parallel", "perplexity")
-RECOMMENDED_NOTE = ("0.788 nDCG@10 and 0.756 MRR in ~1.2s mean wall time (26 labelled queries); "
-                    "Brave + Parallel alone hits 0.760 nDCG in ~0.7s.")
-RECOMMENDED_CAVEAT = ("Weighted RRF lets Perplexity (~260ms) and Keenable (~220ms) add recall "
-                      "without drowning out Brave, Serper, and Parallel. Tavily and Linkup add "
-                      "latency without recall; Firecrawl rate-limits on back-to-back calls.")
+RECOMMENDED_NOTE = ("A balanced set for everyday web search—good coverage in about a second. "
+                    "Brave + Parallel alone is a faster two-engine setup.")
+RECOMMENDED_CAVEAT = ("Perplexity and Keenable add extra coverage quickly alongside Brave, "
+                      "Google (Serper), and Parallel. Tavily and Linkup are slower for general "
+                      "search, and Firecrawl can rate-limit back-to-back searches.")
 DEFAULT_ENGINES = RECOMMENDED
 
 
@@ -1056,8 +1078,9 @@ async def run_engine(client: httpx.AsyncClient, spec: Spec, query: str, limit: i
     if not bypass_breaker:
         tripped = breaker_status(spec.name, mode=mode)
         if tripped:
-            mins = max(1, (tripped["remaining_s"] + 59) // 60)
-            return EngineResult(spec.name, ok=False, ms=0,
+            rem = float(tripped["remaining_s"])
+            mins = max(1, (int(rem) + 59) // 60)
+            return EngineResult(spec.name, ok=False, ms=0, skipped=True, cooldown_s=rem,
                                 error=f"cooldown ({mins}m left · {tripped['reason']})")
     t0 = time.perf_counter()
     try:
@@ -1073,13 +1096,18 @@ async def run_engine(client: httpx.AsyncClient, spec: Spec, query: str, limit: i
         code = e.response.status_code
         err = f"HTTP {code}"
         _breaker_record_fail(spec.name, err, status_code=code, mode=mode)
+        st = breaker_status(spec.name, mode=mode)
         return EngineResult(spec.name, ok=False,
                             ms=int((time.perf_counter() - t0) * 1000),
-                            error=err)
+                            error=err,
+                            cooldown_s=float(st["remaining_s"]) if st else None)
     except (httpx.TimeoutException, asyncio.TimeoutError):
         _breaker_record_fail(spec.name, "timeout", mode=mode)
+        st = breaker_status(spec.name, mode=mode)
         return EngineResult(spec.name, ok=False,
-                            ms=int((time.perf_counter() - t0) * 1000), error="timeout")
+                            ms=int((time.perf_counter() - t0) * 1000),
+                            error="timeout",
+                            cooldown_s=float(st["remaining_s"]) if st else None)
     except Exception as e:  # noqa: BLE001 - one dead engine must not kill the search
         return EngineResult(spec.name, ok=False,
                             ms=int((time.perf_counter() - t0) * 1000),

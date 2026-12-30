@@ -55,6 +55,8 @@ def normalize_domain(raw: str, *, allow_paths: bool = True) -> str:
     text = (raw or "").strip().lower()
     if not text or len(text) > 512:
         return ""
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in text):
+        return ""
     # Skip regex rules, exceptions, and comment lines from uBlacklist files.
     if text.startswith(("/", "@", "#", "!")):
         return ""
@@ -64,25 +66,43 @@ def normalize_domain(raw: str, *, allow_paths: bool = True) -> str:
     if "://" in text:
         try:
             parts = urlsplit(text)
+            _ = parts.port
         except ValueError:
+            return ""
+        if parts.scheme not in ("http", "https"):
+            return ""
+        if parts.username or parts.password or "@" in (parts.netloc or ""):
             return ""
         if not allow_paths and parts.path not in ("", "/", "/*"):
             return ""
-        host = (parts.netloc or "").split("@")[-1].split(":")[0]
+        host = (parts.netloc or "").split(":")[0]
     else:
+        if "@" in text.split("/")[0].split("?")[0].split("#")[0]:
+            return ""
         if not allow_paths and "/" in text:
             _, _, rest = text.partition("/")
             if rest not in ("", "*"):
                 return ""
-        host = text.split("/")[0].split("?")[0].split("#")[0].split("@")[-1].split(":")[0]
+        host_port = text.split("/")[0].split("?")[0].split("#")[0]
+        if ":" in host_port:
+            try:
+                _ = urlsplit(f"https://{host_port}").port
+            except ValueError:
+                return ""
+            host = host_port.split(":")[0]
+        else:
+            host = host_port
 
     host = host.strip().rstrip(".")
     while host.startswith("*."):
         had_wildcard = True
         host = host[2:]
-    if host.startswith("www."):
+    if host.startswith("www.") and host.count(".") >= 2:
         host = host[4:]
     if not host or len(host) > 253 or not _HOST_RE.match(host):
+        return ""
+    labels = host.split(".")
+    if len(labels[-1]) < 2 or labels[-1].isdigit():
         return ""
     if not allow_paths and had_wildcard and host in _WILDCARD_FORBIDDEN_ROOTS:
         return ""
@@ -140,7 +160,7 @@ def set_rule(raw_domain: str, action: str, note: str = "") -> str:
     if not domain:
         raise ValueError("Enter a valid domain name (for example, example.com).")
     act = (action or "").strip().lower()
-    if act in ("", "clear", "reset", "delete", "remove"):
+    if act in ("", "normal", "clear", "reset", "delete", "remove"):
         delete_rule(domain)
         return domain
     if act not in VALID_ACTIONS:

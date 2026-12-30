@@ -13,7 +13,7 @@ import db
 
 ALLOWED_KEYS = frozenset({
     "engines", "theme", "ss", "per", "newtab", "suggest", "suggest_engine",
-    "answer", "answer_engine", "deep", "affinity",
+    "answer", "answer_engine", "answer_auto", "deep", "affinity",
 })
 MAX_VALUE_LEN = 256
 

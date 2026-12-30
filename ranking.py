@@ -735,10 +735,6 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
         f.seo = seo.penalty
         seo_mult = 1.5 if cap_kind == "indie" else 1.0
         f.penalties += pen.get("seo_listicle", 0.0) * seo.penalty * seo_mult
-    if rep is not None and getattr(rep, "category", "none") in pen:
-        f.penalties += pen[rep.category]
-        f.reputation = rep.category
-
     if user_rules:
         matched = domains.match_rule(host, user_rules)
         if matched:
@@ -746,6 +742,12 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
             f.user_rule = action
             deltas = cfg.get("user_deltas") or DEFAULT_CONFIG["user_deltas"]
             f.user_delta = float(deltas.get(action, 0.0))
+    if rep is not None and getattr(rep, "category", "none") in pen:
+        # Let explicit user Pin/Raise rules override local domains.json list
+        # penalties while keeping AdGuard and heuristic malware warnings active.
+        if not (f.user_rule in ("pin", "raise") and getattr(rep, "source", "") == "list"):
+            f.penalties += pen[rep.category]
+            f.reputation = rep.category
     if domain_affinity and host in domain_affinity:
         f.affinity = float(domain_affinity[host])
 
@@ -892,7 +894,7 @@ def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
                         user_rules=user_rules,
                         capsule=capsule,
                         domain_affinity=domain_affinity) for h, rrf in zip(filtered, rrfs)]
-    scored.sort(key=lambda r: -r.score)
+    scored.sort(key=lambda r: (0 if r.features.user_rule == "pin" else 1, -r.score))
     single_domain_capsule = (
         capsule is not None
         and len(getattr(capsule, "include_domains", ()) or ()) == 1
@@ -905,9 +907,9 @@ def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
         and not getattr(parsed_query, "include_domains")[0].startswith(".")
     )
     if diversify_results and not single_domain_capsule and not single_site_op:
-        scored = diversify(
-            scored,
-            int(cfg["diversify_max_per_domain"]),
-            int(cfg.get("diversify_max_per_reference", 1)),
-        )
+        max_per = int(cfg["diversify_max_per_domain"])
+        max_ref = int(cfg.get("diversify_max_per_reference", 1))
+        pinned = [r for r in scored if r.features.user_rule == "pin"]
+        rest = [r for r in scored if r.features.user_rule != "pin"]
+        scored = diversify(pinned, max_per, max_ref) + diversify(rest, max_per, max_ref)
     return scored

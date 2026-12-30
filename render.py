@@ -6,6 +6,7 @@ URL you can bookmark or share, and there is no build step.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -19,6 +20,7 @@ import domains
 from merge import MergedHit
 from providers import (BY_NAME, EngineResult, RECOMMENDED, RECOMMENDED_CAVEAT,
                        RECOMMENDED_NOTE, Spec, fmt_news_age)
+import smallweb
 import thumb_proxy
 
 TIME_LABELS = (("any", "Any time"), ("day", "Past day"), ("week", "Past week"),
@@ -104,6 +106,8 @@ header.top .inner{display:flex;gap:18px;align-items:center}
 header.top form.search{flex:1}
 header.top .nav{display:flex;gap:14px;font-size:13px;color:var(--muted);white-space:nowrap}
 header.top .nav a{color:var(--muted)}
+header.top .nav a:hover{color:var(--fg);text-decoration:none}
+header.top .nav a.on{color:var(--accent);font-weight:600}
 .tabs{display:flex;gap:22px;margin-top:10px;font-size:13.5px}
 .tabs a{padding:4px 2px 9px;color:var(--muted);border-bottom:2px solid transparent;
   margin-bottom:-1px;font-weight:500;text-decoration:none}
@@ -129,25 +133,43 @@ header.top .nav a{color:var(--muted)}
 }
 html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   background:hsl(var(--h) 60% 60% / .16);border-color:hsl(var(--h) 60% 60% / .28)}
-.status{display:flex;justify-content:space-between;align-items:baseline;gap:12px;
-  color:var(--muted);font-size:12.5px;margin:14px 0 2px;flex-wrap:wrap}
+.setup-banner{max-width:520px;margin:18px auto 0;padding:10px 14px;border-radius:10px;
+  border:1px solid color-mix(in srgb,var(--warn) 38%,var(--line));
+  border-left:3px solid var(--warn);
+  background:color-mix(in srgb,var(--warn) 8%,var(--bg));
+  font-size:13px;line-height:1.45;color:var(--fg)}
+.setup-banner a{color:var(--accent);font-weight:600;white-space:nowrap}
+.status{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
+  gap:4px 12px;color:var(--muted);font-size:12.5px;margin:14px 0 6px}
 .status .count{color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;
   text-overflow:ellipsis}
-.diag{margin:0;flex:0 0 auto}
+.status .count span{white-space:nowrap}
+.status .hit{color:var(--ok)}
+.status .refresh{color:var(--muted);text-decoration:none;font-size:12px;white-space:nowrap;
+  display:inline-flex;align-items:center;min-height:28px;padding:2px 6px;border-radius:6px}
+.status .refresh:hover{color:var(--fg);background:var(--chip);text-decoration:none}
+.status-meta{display:inline-flex;align-items:center;justify-content:flex-end;gap:10px;
+  flex-wrap:wrap;margin-left:auto}
+.status .hidden-note{color:var(--muted)}
+.status .hidden-note a{color:var(--link);text-decoration:underline;text-underline-offset:2px}
+.diag{display:contents}
 .diag summary{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
   color:var(--muted);font-size:12.5px;list-style:none;white-space:nowrap;
-  min-height:26px;padding:0 2px;border-radius:6px}
+  min-height:30px;padding:3px 10px;border:1px solid var(--line);border-radius:99px;
+  background:color-mix(in srgb,var(--chip) 65%,transparent)}
 .diag summary:hover .dtxt,.diag summary:hover .plus{color:var(--fg)}
-.diag .dtxt{font-size:11.5px;letter-spacing:.01em}
+.diag .dtxt{font-size:12px;font-weight:500;color:var(--fg);opacity:.85;letter-spacing:.01em}
 .diag summary::-webkit-details-marker{display:none}
-.diag summary:hover{color:var(--fg)}
+.diag summary:hover{color:var(--fg);border-color:color-mix(in srgb,var(--fg) 24%,var(--line))}
 .diag .plus{display:inline-flex;align-items:center;justify-content:center;
-  width:17px;height:17px;border:1px solid color-mix(in srgb,var(--fg) 22%,transparent);
+  width:16px;height:16px;border:1px solid color-mix(in srgb,var(--fg) 22%,transparent);
   border-radius:50%;font-size:12px;line-height:1;color:var(--muted)}
+.diag .plus::before{content:"+"}
+.diag[open] .plus::before{content:"\2212"}
 .diag summary:hover .plus{border-color:var(--accent)}
 .diag[open] .plus{background:var(--chip)}
-.diagbody{margin-top:8px;padding:9px 11px;border:1px solid var(--line);border-radius:9px;
-  background:color-mix(in srgb,var(--chip) 60%,transparent);max-width:420px}
+.diagbody{grid-column:1 / -1;margin-top:6px;padding:10px 12px;border:1px solid var(--line);
+  border-radius:9px;background:color-mix(in srgb,var(--chip) 60%,transparent);width:100%}
 .diagline{color:var(--muted);font-size:11.5px;margin-bottom:6px}
 .tgrid{display:grid;grid-template-columns:1fr auto;gap:3px 14px;font-size:12px;
   font-variant-numeric:tabular-nums}
@@ -159,13 +181,6 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .diaglinks{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px}
 .diaglinks a{color:var(--muted)}
 .diaglinks a:hover{color:var(--fg)}
-/* only the phrases inside the count line are unbreakable; the count line itself
-   must wrap, or a 320px viewport overflows by its width */
-.meta .count span{white-space:nowrap}
-.meta .hit{color:var(--ok)}
-.meta .refresh{color:var(--muted);text-decoration:underline;
-  text-decoration-color:color-mix(in srgb,var(--muted) 55%,transparent);
-  text-underline-offset:2px;font-size:12px}
 /* compact dropdown filters: Capsule, Time, and Engines */
 .filters{position:relative;display:flex;gap:8px;align-items:center;
   flex-wrap:wrap;margin:8px 0 14px;padding-bottom:11px;
@@ -218,25 +233,57 @@ dialog.ipreview{border:1px solid var(--line);border-radius:14px;padding:14px;max
 dialog.ipreview::backdrop{background:rgba(10,12,16,.66)}
 dialog.ipreview .ipimg{display:block;max-width:100%;max-height:66vh;margin:0 auto;border-radius:8px;
   object-fit:contain;background:var(--chip)}
-dialog.ipreview .iphead{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+dialog.ipreview .iphead{display:flex;align-items:center;gap:8px;margin-bottom:10px}
 dialog.ipreview .iptitle{font-size:14px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-dialog.ipreview .ipclose{border:1px solid var(--line);background:var(--chip);color:var(--fg);
+dialog.ipreview .ipnav,dialog.ipreview .ipclose{border:1px solid var(--line);background:var(--chip);color:var(--fg);
   border-radius:7px;padding:4px 10px;font:inherit;font-size:12.5px;cursor:pointer}
-dialog.ipreview .ipfoot{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:10px;
+dialog.ipreview .ipnav:disabled{opacity:.45;cursor:default}
+dialog.ipreview .ipnote{margin:8px 0 0;font-size:12px;color:var(--muted);text-align:center}
+dialog.ipreview .ipfoot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;
   font-size:12.5px;color:var(--muted)}
+dialog.ipreview .ipprov{font-size:11.5px;color:var(--muted)}
 dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
+.pers-toggle{display:inline-flex;align-items:center;gap:6px;min-height:30px;
+  padding:4px 11px;border-radius:16px;font-size:12.5px;line-height:1.25;
+  border:1px solid var(--line);background:var(--field);color:var(--muted);
+  text-decoration:none;white-space:nowrap}
+.pers-toggle:hover{border-color:color-mix(in srgb,var(--fg) 28%,var(--line));
+  background:var(--chip);color:var(--fg);text-decoration:none}
+.pers-toggle.on{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+  background:color-mix(in srgb,var(--accent) 8%,var(--bg));color:var(--accent);font-weight:600}
+.sw-badge{font-size:10.5px;border-radius:9px;padding:0 6px;line-height:1.6;white-space:nowrap;
+  border:1px solid color-mix(in srgb,var(--ok) 38%,transparent);
+  color:var(--ok);background:color-mix(in srgb,var(--ok) 8%,transparent)}
 .quick{border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));
   background:color-mix(in srgb,var(--accent) 4%,var(--bg));border-radius:12px;
   padding:15px 17px;margin:18px 0 8px;overflow-wrap:anywhere}
+.quick.qloading,.quick.qpending{min-height:156px;display:flex;flex-direction:column}
 .quick.qpending .qload{font-size:13.5px;color:var(--muted);margin:2px 0 0;display:flex;align-items:center;gap:8px}
+.qskel{display:flex;flex-direction:column;gap:9px;margin-top:10px}
+.qskel-line{height:12px;border-radius:6px;background:color-mix(in srgb,var(--fg) 10%,transparent);
+  animation:qpulse 1.3s ease-in-out infinite}
+.qskel-line.short{width:62%}
+.qskel-line.mid{width:84%}
 .qdot{width:8px;height:8px;border-radius:50%;background:var(--accent);opacity:.65;flex:0 0 auto;
   animation:qpulse 1.2s ease-in-out infinite}
-@keyframes qpulse{0%,100%{opacity:.25;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
-@media (prefers-reduced-motion:reduce){.qdot{animation:none;opacity:.7}}
-.qa-btn{margin-left:auto;display:inline-flex;align-items:center;gap:5px;min-height:30px;
+@keyframes qpulse{0%,100%{opacity:.25}50%{opacity:.9}}
+@media (prefers-reduced-motion:reduce){.qdot,.qskel-line{animation:none;opacity:.65}}
+.qfoot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  margin-top:auto;padding-top:10px;font-size:12px;color:var(--muted)}
+.qactions{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.qretry,.qcopy,.qaction{border:1px solid var(--line);background:var(--field);color:var(--fg);
+  border-radius:7px;padding:4px 10px;font:inherit;font-size:12px;font-weight:500;
+  cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;min-height:28px}
+.qretry:hover,.qcopy:hover,.qaction:hover{background:var(--chip);text-decoration:none}
+.qcopy{margin-left:auto}
+.qerror-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.qnoscript{margin:8px 0 0;font-size:12px;color:var(--muted)}
+.qa-btn{margin-left:auto;display:inline-flex;align-items:center;gap:6px;min-height:30px;
   padding:4px 11px;border-radius:16px;font-size:12.5px;font-weight:500;white-space:nowrap;
   color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,var(--bg));
   border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line));text-decoration:none;cursor:pointer}
+.qa-btn kbd{font:inherit;font-size:10.5px;line-height:1.2;padding:1px 5px;border-radius:4px;
+  border:1px solid color-mix(in srgb,var(--accent) 35%,transparent);color:var(--accent);opacity:.85}
 .qa-btn:hover{background:color-mix(in srgb,var(--accent) 13%,var(--bg));
   border-color:var(--accent);text-decoration:none}
 .qa-btn[hidden]{display:none}
@@ -264,7 +311,8 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
   color:var(--accent);margin:0}
 .qengine{font-size:12px;color:var(--fg);font-weight:600}
 .qsep{color:var(--muted);font-size:12px}
-.qmeta{margin-left:auto;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.qmeta{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.qhead .qmeta:last-child{margin-left:auto}
 .qbody{font-size:15px;line-height:1.62}
 .qbody p{margin:0 0 10px}.qbody p:last-child{margin-bottom:0}
 .qbody a{text-decoration:underline;text-underline-offset:2px}
@@ -273,7 +321,11 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
 .qcite a{text-decoration:none;padding:0 1px;color:var(--link)}
 .qerror{font-size:13px;color:var(--muted);margin:0}
 .qsources{margin-top:11px;border-top:1px solid var(--line);padding-top:8px;font-size:12px}
-.qsources summary{cursor:pointer;color:var(--muted);min-height:28px;padding:4px 0;font-weight:500}
+.qsources summary{cursor:pointer;color:var(--muted);min-height:28px;padding:4px 0;font-weight:500;
+  list-style:none;display:inline-flex;align-items:center;gap:5px}
+.qsources summary::-webkit-details-marker{display:none}
+.qsources summary::after{content:"\25be";font-size:11px;transition:transform .12s}
+.qsources[open] summary::after{transform:rotate(180deg)}
 .qsources summary:hover{color:var(--fg);text-decoration:underline;text-underline-offset:3px}
 .qsources ol{margin:6px 0 0;padding-left:22px}
 .qsources li{margin:4px 0;padding-left:2px}
@@ -293,12 +345,24 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
   letter-spacing:.06em;user-select:none}
 .dact summary::-webkit-details-marker{display:none}
 .dact summary:hover,.dact[open] summary{background:var(--chip);color:var(--fg)}
-.dmenu{position:absolute;right:0;top:calc(100% + 4px);z-index:40;min-width:196px;
-  background:var(--field);border:1px solid var(--line);border-radius:10px;padding:6px;
-  box-shadow:0 10px 28px rgba(0,0,0,.18);display:flex;flex-direction:column;gap:2px}
-.dmenu-head{font-size:11px;color:var(--muted);padding:4px 8px 5px;border-bottom:1px solid var(--line);
-  margin-bottom:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dmenu form{margin:0;display:flex;flex-direction:column;gap:2px}
+.dmenu{position:absolute;right:0;top:calc(100% + 4px);z-index:40;min-width:248px;
+  background:var(--field);border:1px solid var(--line);border-radius:10px;padding:8px;
+  box-shadow:0 10px 28px rgba(0,0,0,.18);display:flex;flex-direction:column;gap:4px}
+.dmenu-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-size:11.5px;color:var(--fg);font-weight:600;padding:2px 4px 5px;
+  border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dmenu-rep{font-size:10.5px;font-weight:500;color:var(--ok)}
+.dmenu-rep.bad{color:var(--danger)}
+.dmenu-meta{font-size:11px;color:var(--muted);padding:0 4px 4px;line-height:1.4}
+.dmenu-tiers{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:3px;margin:2px 0}
+.dmenu form{margin:0}
+.dmenu .dmenu-tiers button{display:flex;align-items:center;justify-content:center;
+  padding:5px 2px;border:1px solid var(--line);border-radius:6px;font-size:11px;
+  color:var(--fg);background:var(--chip)}
+.dmenu .dmenu-tiers button:hover{border-color:var(--accent);text-decoration:none}
+.dmenu .dmenu-tiers button.is-on{background:var(--accent);border-color:var(--accent);
+  color:var(--accent-fg);font-weight:600}
+.dmenu .dmenu-tiers button.danger.is-on{background:var(--danger);border-color:var(--danger);color:#fff}
 .dmenu button,.dmenu a{display:flex;align-items:center;justify-content:space-between;width:100%;
   text-align:left;background:transparent;border:0;border-radius:7px;padding:6px 8px;
   font:inherit;font-size:12.5px;color:var(--fg);cursor:pointer;text-decoration:none}
@@ -340,30 +404,51 @@ article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1
 .ititle{font-size:13px;font-weight:500;line-height:1.35;color:var(--fg);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ititle:hover{color:var(--link)}
-.imeta{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);min-width:0}
-.imeta .dom{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.imeta{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);min-width:0;position:relative}
+.imeta .dom{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+.imeta .dact summary{width:20px;height:20px;font-size:12px}
 .iagree{color:var(--ok);font-weight:600;font-size:11px;flex:0 0 auto}
-.ifull{margin-left:auto;flex:0 0 auto;color:var(--muted);font-size:11px;
+.ifull{flex:0 0 auto;color:var(--muted);font-size:11px;
   padding:1px 6px;border:1px solid var(--line);border-radius:6px;text-decoration:none}
 .ifull:hover{color:var(--fg);border-color:var(--accent);text-decoration:none}
 .pages{display:flex;gap:10px;justify-content:space-between;align-items:center;
   margin:26px 0 12px;font-size:14px}
 .pages a,.pages span{padding:8px 14px;border-radius:8px;border:1px solid var(--line)}
 .pages .cur{background:var(--chip);font-weight:600;border-color:transparent}
-.pages .nums{display:flex;gap:6px;flex:1;justify-content:center}
-.pages .pos{display:none;flex:1;text-align:center;color:var(--muted)}
+.pages .nums{display:flex;gap:6px;flex:1;justify-content:center;border:0;padding:0}
+.pages .pos{display:none;flex:1;text-align:center;color:var(--muted);border:0;padding:0}
 .pages .side.gap{visibility:hidden}
 @media (max-width:480px){
   .pages .nums{display:none}
-  .pages .pos{display:block}
+  .pages .pos{display:flex;align-items:center;justify-content:center}
   .pages a.side,.pages span.side{min-height:44px;min-width:44px}
 }
 .pages .side{display:inline-flex;align-items:center;min-height:40px;min-width:40px;
   justify-content:center}
-.errbox{border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin:14px 0;
-  font-size:12.5px;color:var(--muted)}
+.errbox{border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin:12px 0;
+  font-size:13px;color:var(--fg);background:color-mix(in srgb,var(--danger) 5%,var(--bg))}
 .errbox b{color:var(--danger);font-weight:600}
+.errbox a{color:var(--link);text-decoration:underline;text-underline-offset:2px}
+.errbox .sep{color:var(--muted);margin:0 4px}
+.errbox.categorized{display:flex;flex-direction:column;gap:6px;padding:10px 12px}
+.errrow{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.err-main{min-width:0;line-height:1.4}
+.err-auth b{color:var(--danger)}
+.err-warn b{color:var(--warn)}
+.err-fail b{color:var(--danger)}
+.err-action{white-space:nowrap;font-size:12.5px;font-weight:600}
+.err-hint{color:var(--muted);font-size:12px}
 .none{padding:40px 0;color:var(--muted)}
+.none-title{font-size:16px;color:var(--fg);margin:0 0 6px}
+.none-hint{font-size:13.5px;color:var(--muted);margin:0 0 14px}
+.none-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.none-actions a{display:inline-flex;align-items:center;min-height:34px;padding:5px 12px;
+  border-radius:8px;border:1px solid var(--line);background:var(--field);
+  color:var(--fg);font-size:13px;text-decoration:none}
+.none-actions a:hover{background:var(--chip);text-decoration:none}
+.none-actions a.primary{background:var(--accent);border-color:var(--accent);
+  color:var(--accent-fg);font-weight:600}
+.none-actions a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
   color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
 footer a{color:var(--muted)}
@@ -380,22 +465,24 @@ footer a{color:var(--muted)}
   .tabs{margin-top:8px;gap:22px}
   .tabs a{padding:6px 2px 9px;min-height:34px;display:inline-flex;align-items:center}
   header.top .brand{order:1;font-size:18px}
-  header.top .nav{order:2;margin-left:auto;gap:18px;font-size:13px}
-  header.top .nav a{padding:6px 0}
+  header.top .nav{order:2;margin-left:auto;gap:4px 12px;font-size:12.5px;
+    flex-wrap:wrap;justify-content:flex-end;white-space:normal}
+  header.top .nav a{padding:4px 0;white-space:nowrap}
   header.top form.search{order:3;flex:1 1 100%;width:100%}
   form.search input[type=search]{flex:1 1 100%;min-width:0;font-size:16px;
     padding:11px 44px 11px 16px;border-radius:22px}
   header.top form.search button{width:38px;height:38px}
-  .status{margin:10px 0 0;font-size:12px;gap:8px;flex-wrap:nowrap}
-  .diag summary{font-size:12px;gap:5px}
-  /* the word costs the count its space on a phone; the + still opens the panel */
-  .diag .dtxt{display:none}
+  .status{margin:10px 0 6px;font-size:12.5px;gap:6px 8px}
+  .status-meta{gap:6px}
+  .diag summary{font-size:12px;gap:6px;min-height:44px;min-width:44px;padding:8px 12px}
   /* compact dropdown bar wraps cleanly on phones; open menus span full width so
      they never clip past a 320-390px viewport edge */
   .filters{gap:7px;margin:6px 0 12px;padding-bottom:10px}
   .fdd{position:static}
   .fdd summary{min-height:34px;padding:5px 11px;font-size:13px}
+  .pers-toggle{min-height:34px;padding:5px 11px;font-size:13px}
   .qa-btn{margin-left:0;min-height:34px;padding:5px 11px;font-size:13px}
+  .qa-btn kbd{display:none}
   .fdd-menu{left:0;right:0;min-width:0;max-width:none;top:calc(100% - 2px)}
   .fdd-menu a,.fdd-check{min-height:38px}
   article.res{padding:15px 0 16px}
@@ -741,6 +828,11 @@ addEventListener('keydown',e=>{{
     const tabs=document.querySelectorAll('.tabs a');
     const t=tabs[Number(e.key)-1];
     if(t){{ e.preventDefault(); window.location.href=t.href; }}
+  }} else if(e.key==='q'){{
+    const qa=document.getElementById('qa-trigger');
+    if(qa&&!qa.hidden){{ e.preventDefault(); qa.click(); return; }}
+    const card=document.querySelector('#qa-slot .quick');
+    if(card){{ e.preventDefault(); card.scrollIntoView({{behavior:'smooth',block:'nearest'}}); }}
   }}
 }});
 // Progressive inline lightbox for image search thumbnails
@@ -748,67 +840,311 @@ addEventListener('keydown',e=>{{
   const dlg=document.getElementById('ipreview');
   if(!dlg||!dlg.showModal) return;
   const img=dlg.querySelector('.ipimg'), title=dlg.querySelector('.iptitle'),
-        meta=dlg.querySelector('.ipmeta'), pageA=dlg.querySelector('.ippage'),
-        fullA=dlg.querySelector('.ipfull');
-  document.addEventListener('click',e=>{{
-    const a=e.target.closest&&e.target.closest('a.ithumb[data-preview-src]');
-    if(!a||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0) return;
-    e.preventDefault();
-    img.src=a.dataset.previewSrc; img.alt=a.dataset.title||'';
+        meta=dlg.querySelector('.ipmeta'), provEl=dlg.querySelector('.ipprov'),
+        flagEl=dlg.querySelector('.ipflag'), noteEl=dlg.querySelector('.ipnote'),
+        pageA=dlg.querySelector('.ippage'), fullA=dlg.querySelector('.ipfull'),
+        prevBtn=dlg.querySelector('.ipprev'), nextBtn=dlg.querySelector('.ipnext');
+  const getTiles=()=>[...document.querySelectorAll('.igrid a.ithumb[data-thumb]')];
+  let curIdx=-1, lastTrigger=null, loadToken=0, touchX=null;
+  const showTile=(idx)=>{{
+    const tiles=getTiles();
+    if(!tiles.length) return;
+    curIdx=(idx+tiles.length)%tiles.length;
+    const a=tiles[curIdx];
+    lastTrigger=a;
+    const tok=++loadToken;
+    const thumb=a.dataset.thumb||a.dataset.previewSrc||'';
+    const preview=a.dataset.preview||thumb;
+    img.src=thumb;
+    img.alt=a.dataset.title||'';
+    if(noteEl) noteEl.hidden=true;
+    if(preview&&preview!==thumb){{
+      const pre=new Image();
+      pre.onload=()=>{{ if(tok===loadToken) img.src=preview; }};
+      pre.onerror=()=>{{ if(tok===loadToken&&noteEl) noteEl.hidden=false; }};
+      pre.src=preview;
+    }}
     title.textContent=a.dataset.title||'';
     meta.textContent=[a.dataset.domain,a.dataset.dim].filter(Boolean).join(' · ');
+    if(provEl){{
+      const eng=a.dataset.engines||'';
+      provEl.textContent=eng?('Found by '+eng):'';
+      provEl.hidden=!eng;
+    }}
+    if(flagEl){{
+      const fc=a.dataset.flagCat||'', fl=a.dataset.flagLabel||'';
+      if(fc&&fl){{
+        flagEl.textContent=fl;
+        flagEl.dataset.cat=fc;
+        flagEl.title=a.dataset.flagTitle||fl;
+        flagEl.hidden=false;
+      }}else{{
+        flagEl.hidden=true;
+        flagEl.textContent='';
+        delete flagEl.dataset.cat;
+      }}
+    }}
     pageA.href=a.dataset.pageUrl||a.href;
     fullA.href=a.dataset.fullUrl||a.href;
-    dlg.showModal();
+    const multi=tiles.length>1;
+    if(prevBtn) prevBtn.disabled=!multi;
+    if(nextBtn) nextBtn.disabled=!multi;
+    if(!dlg.open) dlg.showModal();
+  }};
+  document.addEventListener('click',e=>{{
+    const a=e.target.closest&&e.target.closest('.igrid a.ithumb[data-thumb], .igrid a.ititle');
+    if(!a||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0) return;
+    const fig=a.closest('.ires');
+    const thumb=fig&&fig.querySelector('a.ithumb[data-thumb]');
+    if(!thumb) return;
+    const tiles=getTiles();
+    const idx=tiles.indexOf(thumb);
+    if(idx<0) return;
+    e.preventDefault();
+    showTile(idx);
   }});
+  if(prevBtn) prevBtn.addEventListener('click',()=>showTile(curIdx-1));
+  if(nextBtn) nextBtn.addEventListener('click',()=>showTile(curIdx+1));
+  dlg.addEventListener('keydown',e=>{{
+    if(e.key==='ArrowLeft'){{ e.preventDefault(); showTile(curIdx-1); }}
+    else if(e.key==='ArrowRight'){{ e.preventDefault(); showTile(curIdx+1); }}
+  }});
+  dlg.addEventListener('touchstart',e=>{{
+    if(e.touches&&e.touches.length===1) touchX=e.touches[0].clientX;
+  }},{{passive:true}});
+  dlg.addEventListener('touchend',e=>{{
+    if(touchX===null||!e.changedTouches||!e.changedTouches.length) return;
+    const dx=e.changedTouches[0].clientX-touchX;
+    touchX=null;
+    if(Math.abs(dx)>50) showTile(curIdx+(dx<0?1:-1));
+  }},{{passive:true}});
   dlg.addEventListener('click',e=>{{if(e.target===dlg) dlg.close();}});
+  dlg.addEventListener('close',()=>{{ if(lastTrigger&&lastTrigger.focus) lastTrigger.focus(); }});
   const closeBtn=dlg.querySelector('.ipclose');
   if(closeBtn) closeBtn.addEventListener('click',()=>dlg.close());
 }})();
 document.addEventListener('click',e=>{{
+  const copyBtn=e.target.closest&&e.target.closest('[data-copy-target]');
+  if(copyBtn){{
+    const input=document.getElementById(copyBtn.getAttribute('data-copy-target'));
+    if(!input) return;
+    const done=()=>{{
+      const prev=copyBtn.textContent.trim();
+      copyBtn.textContent='Copied';
+      setTimeout(()=>{{ copyBtn.textContent=prev; }},1500);
+    }};
+    if(navigator.clipboard&&navigator.clipboard.writeText){{
+      navigator.clipboard.writeText(input.value).then(done,()=>{{
+        input.focus(); input.select(); document.execCommand('copy'); done();
+      }});
+    }}else{{
+      input.focus(); input.select(); document.execCommand('copy'); done();
+    }}
+    return;
+  }}
   const cur=e.target.closest&&e.target.closest('details.dact,details.fdd');
   document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>{{if(d!==cur) d.open=false;}});
 }});
-// Progressive quick answers: non-blocking load for ? queries and on-demand button
+// Progressive quick answers: non-blocking load, AbortController, Copy, and in-place Retry
 (() => {{
   const slot = document.getElementById('qa-slot');
   if (!slot) return;
-  const loadAnswer = (url, fallbackHref, label) => {{
-    if (!url) return;
-    slot.innerHTML =
-      '<aside class="quick qpending" aria-live="polite">' +
-      '<div class="qhead"><h2>Quick answer</h2>' +
-      (label ? '<span class="qsep" aria-hidden="true">·</span><span class="qengine"></span>' : '') +
-      '<span class="qmeta">generating…</span></div>' +
-      '<p class="qload"><span class="qdot" aria-hidden="true"></span>Fetching cited answer…</p></aside>';
-    if (label) {{ const el = slot.querySelector('.qengine'); if (el) el.textContent = label; }}
-    fetch(url, {{headers: {{'Accept': 'application/json'}}}})
-      .then(r => r.json().then(d => ({{ok: r.ok, d}})))
+  let activeCtrl = null, ticket = 0, inFlight = false, lastApiUrl = '', lastFallback = '', lastLabel = '', lastPrefs = '/preferences';
+  const withNoCache = (url) => {{
+    if (!url) return '';
+    return /[?&]nocache=/.test(url) ? url : (url + (url.includes('?') ? '&' : '?') + 'nocache=1');
+  }};
+  const setTriggerBusy = (busy) => {{
+    const trig = document.getElementById('qa-trigger');
+    if (trig) trig.setAttribute('aria-busy', busy ? 'true' : 'false');
+  }};
+  const renderPending = (label, prefsHref) => {{
+    slot.replaceChildren();
+    const aside = document.createElement('aside');
+    aside.className = 'quick qpending qloading';
+    aside.setAttribute('aria-busy', 'true');
+    const head = document.createElement('div');
+    head.className = 'qhead';
+    const h2 = document.createElement('h2');
+    h2.textContent = 'Quick answer';
+    head.append(h2);
+    if (label) {{
+      const sep = document.createElement('span');
+      sep.className = 'qsep'; sep.setAttribute('aria-hidden', 'true'); sep.textContent = '·';
+      const eng = document.createElement('span');
+      eng.className = 'qengine'; eng.textContent = label;
+      head.append(sep, eng);
+    }}
+    const meta = document.createElement('span');
+    meta.className = 'qmeta'; meta.textContent = 'loading…';
+    head.append(meta);
+    const load = document.createElement('p');
+    load.className = 'qload';
+    const dot = document.createElement('span');
+    dot.className = 'qdot'; dot.setAttribute('aria-hidden', 'true');
+    const txt = document.createElement('span');
+    txt.textContent = 'Loading answer… Web results are ready below.';
+    load.append(dot, txt);
+    const skel = document.createElement('div');
+    skel.className = 'qskel'; skel.setAttribute('aria-hidden', 'true');
+    for (const cls of ['qskel-line', 'qskel-line mid', 'qskel-line short']) {{
+      const bar = document.createElement('div'); bar.className = cls; skel.append(bar);
+    }}
+    const foot = document.createElement('div');
+    foot.className = 'qfoot';
+    const sw = document.createElement('a');
+    sw.className = 'qaction'; sw.href = prefsHref || '/preferences'; sw.textContent = 'Switch provider';
+    foot.append(sw);
+    aside.append(head, load, skel, foot);
+    slot.append(aside);
+  }};
+  const renderError = (msg, retryUrl, fallbackHref, label, prefsHref) => {{
+    slot.replaceChildren();
+    const aside = document.createElement('aside');
+    aside.className = 'quick';
+    aside.setAttribute('aria-labelledby', 'quick-answer-title');
+    aside.dataset.answerUrl = retryUrl || '';
+    aside.dataset.fallbackUrl = fallbackHref || '';
+    aside.dataset.engineLabel = label || '';
+    aside.dataset.prefsUrl = prefsHref || '/preferences';
+    const head = document.createElement('div');
+    head.className = 'qhead';
+    const h2 = document.createElement('h2');
+    h2.id = 'quick-answer-title'; h2.textContent = 'Quick answer';
+    head.append(h2);
+    if (label) {{
+      const sep = document.createElement('span');
+      sep.className = 'qsep'; sep.setAttribute('aria-hidden', 'true'); sep.textContent = '·';
+      const eng = document.createElement('span');
+      eng.className = 'qengine'; eng.textContent = label;
+      head.append(sep, eng);
+    }}
+    const row = document.createElement('div');
+    row.className = 'qerror-row';
+    const p = document.createElement('p');
+    p.className = 'qerror';
+    p.textContent = msg || 'Could not load quick answer. Web results are unaffected.';
+    row.append(p);
+    const foot = document.createElement('div');
+    foot.className = 'qfoot';
+    const acts = document.createElement('div');
+    acts.className = 'qactions';
+    if (retryUrl) {{
+      const retry = document.createElement('button');
+      retry.type = 'button'; retry.className = 'qretry'; retry.dataset.answerRetry = '1';
+      retry.textContent = 'Retry';
+      acts.append(retry);
+    }}
+    const sw = document.createElement('a');
+    sw.className = 'qaction'; sw.href = prefsHref || '/preferences'; sw.textContent = 'Switch provider';
+    acts.append(sw);
+    foot.append(acts);
+    aside.append(head, row, foot);
+    slot.append(aside);
+  }};
+  const copyCardText = (card) => {{
+    const paras = [...card.querySelectorAll('.qbody p')].map(p => p.textContent.trim()).filter(Boolean);
+    const seen = new Set(), urls = [];
+    for (const a of card.querySelectorAll('.qsources ol a[href]')) {{
+      const u = a.href;
+      if (u && !seen.has(u)) {{ seen.add(u); urls.push(u); }}
+    }}
+    let text = paras.join('\n\n');
+    if (urls.length) text += (text ? '\n\n' : '') + 'Sources:\n' + urls.join('\n');
+    return text;
+  }};
+  const loadAnswer = (url, fallbackHref, label, prefsHref, force) => {{
+    if (!url || (inFlight && !force)) return;
+    if (activeCtrl) activeCtrl.abort();
+    const myTicket = ++ticket;
+    activeCtrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    inFlight = true;
+    lastApiUrl = url;
+    lastFallback = fallbackHref || '';
+    lastLabel = label || '';
+    lastPrefs = prefsHref || '/preferences';
+    setTriggerBusy(true);
+    renderPending(lastLabel, lastPrefs);
+    const fetchOpts = {{headers: {{'Accept': 'application/json'}}}};
+    if (activeCtrl) fetchOpts.signal = activeCtrl.signal;
+    fetch(url, fetchOpts)
+      .then(async r => {{
+        let d = null;
+        try {{ d = await r.json(); }} catch (_) {{ d = null; }}
+        return {{ok: r.ok, d}};
+      }})
       .then(({{ok, d}}) => {{
+        if (myTicket !== ticket) return;
         if (d && typeof d.html === 'string' && d.html) {{
-          slot.innerHTML = d.html;
+          const tpl = document.createElement('template');
+          tpl.innerHTML = d.html;
+          slot.replaceChildren(tpl.content);
+          const trig = document.getElementById('qa-trigger');
+          if (trig) trig.hidden = true;
         }} else {{
-          throw new Error((d && d.error) || (ok ? 'empty answer' : 'request failed'));
+          throw new Error((d && d.error) || (ok ? 'Empty answer received.' : 'Could not load quick answer.'));
         }}
       }})
-      .catch(() => {{
-        slot.innerHTML =
-          '<aside class="quick"><div class="qhead"><h2>Quick answer</h2></div>' +
-          '<p class="qerror">Could not load quick answer. ' +
-          (fallbackHref ? '<a href="' + fallbackHref.replace(/"/g, '&quot;') + '">Try again →</a>' : '') +
-          '</p></aside>';
+      .catch(err => {{
+        if (err && err.name === 'AbortError') return;
+        if (myTicket !== ticket) return;
+        renderError((err && err.message) || 'Could not load quick answer.',
+                    lastApiUrl, lastFallback, lastLabel, lastPrefs);
+      }})
+      .finally(() => {{
+        if (myTicket === ticket) {{ inFlight = false; setTriggerBusy(false); }}
       }});
   }};
+  window.addEventListener('pagehide', () => {{ if (activeCtrl) activeCtrl.abort(); }});
   const pending = slot.querySelector('.qpending[data-answer-url]');
   if (pending) {{
-    loadAnswer(pending.dataset.answerUrl, pending.dataset.fallbackUrl || '', pending.dataset.engineLabel || '');
+    loadAnswer(pending.dataset.answerUrl, pending.dataset.fallbackUrl || '',
+               pending.dataset.engineLabel || '', pending.dataset.prefsUrl || '/preferences', true);
   }}
   document.addEventListener('click', e => {{
+    const copyBtn = e.target.closest && e.target.closest('.qcopy');
+    if (copyBtn) {{
+      const card = copyBtn.closest('.quick');
+      if (!card) return;
+      const text = copyCardText(card);
+      const setLabel = (lbl) => {{
+        copyBtn.textContent = lbl;
+        setTimeout(() => {{ copyBtn.textContent = 'Copy'; }}, 1500);
+      }};
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        navigator.clipboard.writeText(text).then(() => setLabel('Copied'), () => {{
+          const ta = document.createElement('textarea');
+          ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.append(ta); ta.select();
+          try {{ setLabel(document.execCommand('copy') ? 'Copied' : 'Copy failed'); }}
+          catch (_) {{ setLabel('Copy failed'); }}
+          ta.remove();
+        }});
+      }} else {{
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.append(ta); ta.select();
+        try {{ setLabel(document.execCommand('copy') ? 'Copied' : 'Copy failed'); }}
+        catch (_) {{ setLabel('Copy failed'); }}
+        ta.remove();
+      }}
+      return;
+    }}
+    const retryBtn = e.target.closest && e.target.closest('button[data-answer-retry], .qretry');
+    if (retryBtn) {{
+      const card = retryBtn.closest('.quick');
+      const api = (card && card.dataset.answerUrl) || lastApiUrl;
+      if (!api) return;
+      loadAnswer(withNoCache(api), (card && card.dataset.fallbackUrl) || lastFallback,
+                 (card && card.dataset.engineLabel) || lastLabel,
+                 (card && card.dataset.prefsUrl) || lastPrefs, true);
+      return;
+    }}
     const btn = e.target.closest && e.target.closest('a.qa-btn[data-answer-url]');
     if (!btn || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
-    btn.hidden = true;
-    loadAnswer(btn.dataset.answerUrl, btn.href, btn.dataset.engineLabel || '');
+    loadAnswer(btn.dataset.answerUrl, btn.href,
+               btn.dataset.engineLabel || '', btn.dataset.prefsUrl || '/preferences', false);
   }});
 }})();
 </script></body></html>"""
@@ -829,19 +1165,37 @@ def _engine_pill(spec: Spec) -> str:
 
 
 def _search_form(q: str, mode: str = "web", suggest: bool = False,
-                 capsule: str = "") -> str:
+                 capsule: str = "", *, time_range: str = "any",
+                 ss: str = "moderate", engines_on: set[str] | None = None,
+                 per: int | None = None, img_size: str = "",
+                 personalized: bool = True) -> str:
     # The submit stays a real button so Enter and keyboard users work with JS off;
-    # autocomplete only enhances that form when both the preference and Serper exist.
-    tab_input = (f'<input type="hidden" name="tab" value="{escape(mode)}">'
-                 if mode in ("images", "news") else "")
-    cap_input = (f'<input type="hidden" name="capsule" value="{escape(capsule)}">'
-                 if mode == "web" and capsule else "")
+    # autocomplete only enhances that form when both the preference and provider exist.
+    hidden: list[str] = []
+    if mode in ("images", "news"):
+        hidden.append(f'<input type="hidden" name="tab" value="{escape(mode)}">')
+    if mode == "web" and capsule:
+        hidden.append(f'<input type="hidden" name="capsule" value="{escape(capsule)}">')
+    if mode == "images" and img_size:
+        hidden.append(f'<input type="hidden" name="size" value="{escape(img_size)}">')
+    if time_range and time_range != "any":
+        hidden.append(f'<input type="hidden" name="time" value="{escape(time_range)}">')
+    if ss and ss != "moderate":
+        hidden.append(f'<input type="hidden" name="ss" value="{escape(ss)}">')
+    if engines_on:
+        hidden.append(f'<input type="hidden" name="engines" value="{escape(",".join(sorted(engines_on)))}">')
+    default_per = 24 if mode == "images" else 10
+    if per is not None and per != default_per:
+        hidden.append(f'<input type="hidden" name="per" value="{int(per)}">')
+    if not personalized:
+        hidden.append('<input type="hidden" name="personalized" value="0">')
+    hidden_html = "".join(hidden)
     combo_attrs = (' role="combobox" aria-autocomplete="list" aria-expanded="false"'
                    ' aria-controls="query-suggestions"' if suggest else "")
     popup = ('<div id="query-suggestions" class="suggestions" role="listbox"'
              ' aria-label="Search suggestions" hidden></div>' if suggest else "")
     enabled = ' data-suggest="1"' if suggest else ""
-    return f"""<form class="search" action="/search" method="get" role="search"{enabled}>{tab_input}{cap_input}
+    return f"""<form class="search" action="/search" method="get" role="search"{enabled}>{hidden_html}
   <div class="sb">
     <input type="search" name="q" value="{escape(q)}" placeholder="Search, or !bang a site"
            autocomplete="off" spellcheck="false" aria-label="Search query"{combo_attrs}>
@@ -855,7 +1209,8 @@ def _search_form(q: str, mode: str = "web", suggest: bool = False,
 </form>"""
 
 
-def _tabs(q: str, time_range: str, ss: str, mode: str = "web") -> str:
+def _tabs(q: str, time_range: str, ss: str, mode: str = "web",
+          personalized: bool = True) -> str:
     """Primary Web / Images mode switcher.
 
     Switching tabs intentionally drops per-tab `engines` and `per` overrides so
@@ -869,6 +1224,8 @@ def _tabs(q: str, time_range: str, ss: str, mode: str = "web") -> str:
             params["time"] = time_range
         if ss and ss != "moderate":
             params["ss"] = ss
+        if not personalized:
+            params["personalized"] = "0"
         return "/search?" + urlencode(params)
 
     def link(key: str, label: str) -> str:
@@ -881,22 +1238,29 @@ def _tabs(q: str, time_range: str, ss: str, mode: str = "web") -> str:
 
 
 def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
-         suggest: bool = False) -> str:
+         suggest: bool = False, has_keys: bool = True) -> str:
     off = len(configured) - len(enabled)
     pills = " ".join(_engine_pill(s) for s in enabled)
     more = (f'<a class="more" href="/preferences" title="{off} more available"'
             f' aria-label="{off} more engines available">+</a>' if off > 0 else "")
     engines_block = (f'<span class="pills">{pills}</span>{more}' if enabled else
                      '<a href="/settings/keys">No engines yet. Add an API key</a>')
+    setup_banner = (
+        '<aside class="setup-banner" aria-label="API key setup">'
+        'Firecrawl works without a key but rate-limits back-to-back searches. '
+        '<a href="/settings/keys">Add API keys →</a></aside>'
+        if enabled and not has_keys else ""
+    )
     body = f"""<div class="wrap"><div class="home">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   <div class="tag">A search engine over agentic indexes.</div>
   {_search_form("", suggest=suggest)}
   <div class="engines">{engines_block}</div>
+  {setup_banner}
   <footer style="justify-content:center;border:0;margin-top:26px">
-    <a href="/preferences">Preferences</a><a href="/settings/capsules">Capsules</a>
-    <a href="/settings/domains">Domains</a><a href="/settings/bangs">Bangs</a>
-    <a href="/stats">Engine stats</a><a href="/about">About</a>
+    <a href="/settings/keys">API keys</a><a href="/preferences">Preferences</a>
+    <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
+    <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a><a href="/about">About</a>
   </footer>
 </div></div>"""
     return layout("trivet", body, theme)
@@ -916,17 +1280,24 @@ _HL_STOP = {
 }
 
 
-def _nav(auth_enabled: bool = False, *, skip: str = "") -> str:
+NAV_ITEMS = (
+    ("/settings/keys", "API keys"),
+    ("/preferences", "Preferences"),
+    ("/stats", "Engine stats"),
+    ("/about", "About"),
+)
+
+
+def _nav(current: str = "", auth_enabled: bool = False,
+         prefs_href: str = "/preferences") -> str:
     links: list[str] = []
-    if skip != "preferences":
-        links.append('<a href="/preferences">Preferences</a>')
-    if skip != "stats":
-        links.append('<a href="/stats">Stats</a>')
-    if skip != "about":
-        links.append('<a href="/about">About</a>')
+    for href, label in NAV_ITEMS:
+        target = prefs_href if href == "/preferences" else href
+        cur = ' class="on" aria-current="page"' if current == href else ""
+        links.append(f'<a{cur} href="{escape(target)}">{escape(label)}</a>')
     if auth_enabled:
         links.append('<a href="/logout">Log out</a>')
-    return f'<div class="nav">{"".join(links)}</div>'
+    return f'<nav class="nav" aria-label="Primary">{"".join(links)}</nav>'
 
 
 def _settings_tabs(active: str) -> str:
@@ -986,7 +1357,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
              time_range: str, ss: str, per: int, mode: str = "web",
              capsule=None, all_capsules: list | None = None,
              extra_html: str = "", img_size: str = "",
-             web_override: bool = False) -> str:
+             web_override: bool = False, personalized: bool = True) -> str:
     cap_slug = getattr(capsule, "slug", "") if capsule else ""
     time_map = dict(TIME_LABELS)
 
@@ -1001,6 +1372,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
             "ss": ss,
             "per": per,
             "web": 1 if web_override else "",
+            "personalized": "0" if not personalized else "",
         }
         params.update(over)
         return "/search?" + urlencode({k: v for k, v in params.items() if v})
@@ -1098,6 +1470,8 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         hidden_fields.append(f'<input type="hidden" name="per" value="{per}">')
     if web_override:
         hidden_fields.append('<input type="hidden" name="web" value="1">')
+    if not personalized:
+        hidden_fields.append('<input type="hidden" name="personalized" value="0">')
 
     checks = []
     for spec in all_engines:
@@ -1130,7 +1504,17 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         f'</form></div></details>'
     )
 
-    return f'<div class="filters">{"".join(dropdowns)}{extra_html}</div>'
+    pers_href = base(personalized="" if not personalized else "0")
+    pers_cls = "pers-toggle on" if personalized else "pers-toggle"
+    pers_pressed = "true" if personalized else "false"
+    pers_title = ("Personal domain rules are active — click to show unpersonalized results"
+                  if personalized else "Showing unpersonalized results — click to re-enable domain rules")
+    pers_html = (
+        f'<a class="{pers_cls}" href="{escape(pers_href)}" '
+        f'aria-pressed="{pers_pressed}" title="{escape(pers_title)}">'
+        f'<span>Personalized</span></a>'
+    )
+    return f'<div class="filters">{"".join(dropdowns)}{pers_html}{extra_html}</div>'
 
 
 FLAG_LABELS = {"malware": "malware / phishing", "spam": "spam",
@@ -1158,46 +1542,75 @@ def _user_rule_badge(action: str) -> str:
             f'title="Personal domain rule: {escape(label)}">{escape(label)}</span>')
 
 
+def _smallweb_badge(is_small: bool) -> str:
+    if not is_small:
+        return ""
+    return '<span class="sw-badge" title="Independent site on Kagi\'s Small Web list">Small Web</span>'
+
+
+def _site_query(q: str, host: str, *, exclude: bool = False) -> str:
+    prefix = "-site:" if exclude else "site:"
+    stripped = re.sub(
+        r"(?:^|\s)-?site:" + re.escape(host) + r"(?=\s|$)",
+        " ", q or "", flags=re.I,
+    )
+    base_q = " ".join(stripped.split()).strip()
+    return f"{base_q} {prefix}{host}".strip()
+
+
 def _domain_menu(domain: str, user_rule: str = "", csrf: str = "",
                  next_url: str = "", more_site_url: str = "",
-                 page_url: str = "") -> str:
+                 exclude_site_url: str = "", page_url: str = "",
+                 rep=None, is_small: bool = False,
+                 matched_domain: str = "") -> str:
     if not domain:
         return ""
-    parts: list[str] = [f'<div class="dmenu-head">{escape(domain)}</div>']
+    if rep is not None and getattr(rep, "flagged", False):
+        rep_label = FLAG_LABELS.get(rep.category, rep.category)
+        rep_html = f'<span class="dmenu-rep bad">{escape(rep_label)}</span>'
+    else:
+        rep_html = '<span class="dmenu-rep">No flags</span>'
+    parts: list[str] = [f'<div class="dmenu-head"><span>{escape(domain)}</span>{rep_html}</div>']
+    meta_bits: list[str] = []
+    if rep is not None and getattr(rep, "flagged", False) and (rep.detail or rep.source):
+        meta_bits.append(f'Reputation: {escape(rep.detail or rep.source)}')
+    meta_bits.append("Small Web: Independent site" if is_small else "Small Web: No")
+    if matched_domain and matched_domain != domain:
+        meta_bits.append(f'Rule inherited from {escape(matched_domain)}')
+    parts.append(f'<div class="dmenu-meta">{" · ".join(meta_bits)}</div>')
     if csrf:
         def _btn(act: str, label: str, extra_cls: str = "") -> str:
+            active = (not user_rule) if act == "normal" else (user_rule == act)
             cls_bits = []
-            if user_rule == act:
+            if active:
                 cls_bits.append("is-on")
             if extra_cls:
                 cls_bits.append(extra_cls)
             cls = f' class="{" ".join(cls_bits)}"' if cls_bits else ""
-            mark = "✓" if user_rule == act else ""
-            return (f'<button type="submit" name="action" value="{act}"{cls}>'
-                    f'<span>{label}</span><span>{mark}</span></button>')
+            pressed = "true" if active else "false"
+            return (f'<button type="submit" name="action" value="{act}"{cls} '
+                    f'aria-pressed="{pressed}">{label}</button>')
 
-        reset_btn = (
-            '<button type="submit" name="action" value="clear"><span>Reset rule</span><span></span></button>'
-            if user_rule else ""
-        )
         parts.append(
             f'<form method="post" action="/domains/action">'
             f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
             f'<input type="hidden" name="domain" value="{escape(domain)}">'
             f'<input type="hidden" name="next" value="{escape(next_url or "/settings/domains")}">'
-            f'{_btn("pin", "Pin domain")}'
-            f'{_btn("raise", "Raise domain")}'
-            f'{_btn("lower", "Lower domain")}'
-            f'{_btn("block", "Block domain", "danger")}'
-            f'{reset_btn}</form>'
+            f'<div class="dmenu-tiers" role="group" aria-label="Domain ranking tier">'
+            f'{_btn("block", "Block", "danger")}'
+            f'{_btn("lower", "Lower")}'
+            f'{_btn("normal", "Normal")}'
+            f'{_btn("raise", "Raise")}'
+            f'{_btn("pin", "Pin")}'
+            f'</div></form>'
         )
-    if more_site_url or page_url:
+    if more_site_url or exclude_site_url or page_url:
         if csrf:
             parts.append('<div class="dsep"></div>')
     if more_site_url:
-        parts.append(
-            f'<a href="{escape(more_site_url)}">More from {escape(domain)}</a>'
-        )
+        parts.append(f'<a href="{escape(more_site_url)}">More from this site</a>')
+    if exclude_site_url:
+        parts.append(f'<a href="{escape(exclude_site_url)}">Exclude this site</a>')
     if page_url and _safe_href(page_url) != "#":
         wb_href = f"https://web.archive.org/web/*/{page_url}"
         parts.append(
@@ -1211,9 +1624,10 @@ def _domain_menu(domain: str, user_rule: str = "", csrf: str = "",
 
 def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
             rep=None, new_tab: bool = False, mode: str = "web",
-            user_rule: str = "", csrf: str = "", next_url: str = "",
-            more_site_url: str = "", indie_badge: str = "",
-            query: str = "") -> str:
+            user_rule: str = "", matched_domain: str = "", csrf: str = "",
+            next_url: str = "", more_site_url: str = "",
+            exclude_site_url: str = "", indie_badge: str = "",
+            is_small: bool = False, query: str = "") -> str:
     if mode == "news":
         date = escape(fmt_news_age(hit.published)) if hit.published else ""
     else:
@@ -1236,11 +1650,12 @@ def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
         dupe = f'<div class="dupes">{len(hit.duplicates) + 1} URLs merged</div>'
     indie_html = (
         f'<span class="urule" data-act="raise" title="Verified independent site">{escape(indie_badge)}</span>'
-        if indie_badge else ""
+        if indie_badge else _smallweb_badge(is_small)
     )
     menu = _domain_menu(hit.domain, user_rule=user_rule, csrf=csrf,
                         next_url=next_url, more_site_url=more_site_url,
-                        page_url=hit.url)
+                        exclude_site_url=exclude_site_url, page_url=hit.url,
+                        rep=rep, is_small=is_small, matched_domain=matched_domain)
     snip_html = f'<p>{_highlight_snippet(hit.snippet, query)}</p>' if hit.snippet else ""
     return f"""<article class="res">
   <div class="src">{src_lead}{indie_html}{_user_rule_badge(user_rule)}{_flag(rep)}<span class="date">{date}</span>{menu}</div>
@@ -1252,14 +1667,20 @@ def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
 
 
 def _image_result(hit: MergedHit, engines: dict[str, Spec],
-                  rep=None, new_tab: bool = False) -> str:
+                  rep=None, new_tab: bool = False,
+                  user_rule: str = "", matched_domain: str = "",
+                  csrf: str = "", next_url: str = "",
+                  more_site_url: str = "", exclude_site_url: str = "",
+                  is_small: bool = False) -> str:
     src = thumb_proxy.proxy_path(hit.thumb_url or hit.image_url)
     if not src:
         return ""
+    preview_src = thumb_proxy.proxy_path(hit.image_url or hit.thumb_url) or src
     order = {s.name: i for i, s in enumerate(engines.values())}
     names = [engines[e].label for e in sorted(hit.engines, key=lambda n: order.get(n, 99))
              if e in engines]
-    prov = "Found by " + " · ".join(names) if names else ""
+    eng_txt = " · ".join(names)
+    prov = "Found by " + eng_txt if eng_txt else ""
     agree = (f'<span class="iagree" title="{escape(prov)}">{len(names)}×</span>'
              if len(names) > 1 else "")
     dim_txt = f"{hit.width}×{hit.height}" if hit.width and hit.height else ""
@@ -1268,20 +1689,33 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
     full_href = _safe_href(hit.image_url or hit.url)
     target = ' target="_blank"' if new_tab else ""
     prov_attr = f' title="{escape(prov)}"' if prov else ""
+    flag_attrs = ""
+    if rep is not None and getattr(rep, "flagged", False):
+        fl = FLAG_LABELS.get(rep.category, rep.category)
+        ft = "Flagged as " + fl + (" by " + (rep.detail or rep.source) if (rep.detail or rep.source) else "")
+        flag_attrs = (f' data-flag-cat="{escape(rep.category)}"'
+                      f' data-flag-label="{escape(fl)}"'
+                      f' data-flag-title="{escape(ft)}"')
+    menu = _domain_menu(hit.domain, user_rule=user_rule, csrf=csrf,
+                        next_url=next_url, more_site_url=more_site_url,
+                        exclude_site_url=exclude_site_url, page_url=hit.url,
+                        rep=rep, is_small=is_small, matched_domain=matched_domain)
     return f"""<figure class="ires"{prov_attr}>
   <a class="ithumb" href="{escape(page_href)}" rel="noopener"{target}
-     data-preview-src="{escape(src)}" data-page-url="{escape(page_href)}"
+     data-thumb="{escape(src)}" data-preview="{escape(preview_src)}"
+     data-preview-src="{escape(preview_src)}" data-page-url="{escape(page_href)}"
      data-full-url="{escape(full_href)}" data-title="{escape(hit.title)}"
-     data-domain="{escape(hit.domain)}" data-dim="{escape(dim_txt)}">
+     data-domain="{escape(hit.domain)}" data-dim="{escape(dim_txt)}"
+     data-engines="{escape(eng_txt)}"{flag_attrs}>
     <img src="{escape(src)}" alt="{escape(hit.title)}" loading="lazy" decoding="async">
     {dim}
   </a>
   <figcaption class="icap">
     <a class="ititle" href="{escape(page_href)}" rel="noopener"{target}>{escape(hit.title)}</a>
     <div class="imeta">
-      <span class="dom">{escape(hit.domain)}</span>{_flag(rep)}{agree}
+      <span class="dom">{escape(hit.domain)}</span>{_smallweb_badge(is_small)}{_user_rule_badge(user_rule)}{_flag(rep)}{agree}
       <a class="ifull" href="{escape(full_href)}" target="_blank" rel="noopener"
-         aria-label="Open full image from {escape(hit.domain)}">Full</a>
+         aria-label="Open full image from {escape(hit.domain)}">Full</a>{menu}
     </div>
   </figcaption>
 </figure>"""
@@ -1291,8 +1725,28 @@ _ANSWER_TOKEN = re.compile(
     r"\[([^\]\n]{1,300})\]\((https?://[^\s)]+)\)|((?:\[\d{1,2}\])+)|(\*\*[^*\n]{1,300}\*\*)")
 
 
-def _answer_inline(text: str, citations: list, target: str) -> str:
-    """Escape vendor prose while preserving only links, [n] citations and bold."""
+def _canonical_citations(citations: list) -> tuple[list[tuple[object, str]], dict[int, int]]:
+    """Deduplicate valid citations and map original 1-based indexes to canonical 1-based indexes."""
+    visible: list[tuple[object, str]] = []
+    index_map: dict[int, int] = {}
+    url_to_canon: dict[str, int] = {}
+    for orig_idx, citation in enumerate(citations, start=1):
+        href = _safe_href(getattr(citation, "url", ""))
+        if href == "#":
+            continue
+        if href in url_to_canon:
+            index_map[orig_idx] = url_to_canon[href]
+            continue
+        canon_idx = len(visible) + 1
+        url_to_canon[href] = canon_idx
+        index_map[orig_idx] = canon_idx
+        visible.append((citation, href))
+    return visible, index_map
+
+
+def _answer_inline(text: str, visible_sources: list[tuple[object, str]],
+                   index_map: dict[int, int], target: str) -> str:
+    """Escape vendor prose while preserving only links, renumbered [n] citations and bold."""
     out: list[str] = []
     pos = 0
     for match in _ANSWER_TOKEN.finditer(text):
@@ -1303,17 +1757,19 @@ def _answer_inline(text: str, citations: list, target: str) -> str:
             out.append(f'<a href="{escape(safe)}" rel="noopener"{target}>{escape(label)}</a>')
         elif number:
             cluster: list[str] = []
+            seen_in_cluster: set[int] = set()
             for marker in re.findall(r"\d{1,2}", number):
-                index = int(marker) - 1
-                if 0 <= index < len(citations) and _safe_href(citations[index].url) != "#":
-                    source = citations[index]
-                    cluster.append(
-                        f'<sup class="qcite"><a href="{escape(_safe_href(source.url))}" '
-                        f'rel="noopener"{target} aria-label="Source {marker}: {escape(source.title)}">'
-                        f'[{marker}]</a></sup>')
-                else:
-                    cluster.append(escape(f"[{marker}]"))
-            out.append(f'<span class="qcluster">{"".join(cluster)}</span>')
+                canon_idx = index_map.get(int(marker))
+                if canon_idx is None or canon_idx in seen_in_cluster:
+                    continue
+                seen_in_cluster.add(canon_idx)
+                source, href = visible_sources[canon_idx - 1]
+                cluster.append(
+                    f'<sup class="qcite"><a href="{escape(href)}" '
+                    f'rel="noopener"{target} aria-label="Source {canon_idx}: {escape(source.title)}">'
+                    f'[{canon_idx}]</a></sup>')
+            if cluster:
+                out.append(f'<span class="qcluster">{"".join(cluster)}</span>')
         elif bold:
             out.append(f"<strong>{escape(bold[2:-2])}</strong>")
         pos = match.end()
@@ -1321,7 +1777,8 @@ def _answer_inline(text: str, citations: list, target: str) -> str:
     return "".join(out)
 
 
-def _quick_answer(answer, new_tab: bool = False) -> str:
+def _quick_answer(answer, new_tab: bool = False, *, query: str = "",
+                  sync_url: str = "", prefs_url: str = "/preferences") -> str:
     if answer is None:
         return ""
     spec = BY_NAME.get(answer.engine)
@@ -1334,30 +1791,45 @@ def _quick_answer(answer, new_tab: bool = False) -> str:
         timing = f"{answer.ms / 1000:.1f}s"
         timing_title = "Answer provider latency"
     target = ' target="_blank"' if new_tab else ""
+    copy_btn = '<button type="button" class="qcopy">Copy</button>' if answer.ok else ""
     head = (f'<div class="qhead"><h2 id="quick-answer-title">Quick answer</h2>'
             f'<span class="qsep" aria-hidden="true">·</span>'
             f'<span class="qengine">{escape(label)}</span>'
-            f'<span class="qmeta" title="{timing_title}">{escape(timing)}</span></div>')
+            f'<span class="qmeta" title="{timing_title}">{escape(timing)}</span>{copy_btn}</div>')
     if not answer.ok:
-        return (f'<aside class="quick" aria-labelledby="quick-answer-title">{head}'
-                f'<p class="qerror">{escape(label)} could not answer '
-                f'({escape(answer.error or "unknown error")}). Web results are unaffected.</p></aside>')
+        api_url = ""
+        if query:
+            api_url = "/api/answer?" + urlencode({"q": query, "engine": answer.engine})
+        retry_sync = ""
+        if sync_url:
+            sep = "&" if "?" in sync_url else "?"
+            nojs_url = sync_url if "nocache=" in sync_url else f"{sync_url}{sep}nocache=1"
+            retry_sync = f'<noscript><p class="qnoscript"><a href="{escape(nojs_url)}">Retry without JavaScript</a></p></noscript>'
+        prefs_href = prefs_url or "/preferences"
+        retry_btn = '<button type="button" class="qretry" data-answer-retry="1">Retry</button>' if api_url else ""
+        data_attrs = (
+            f' data-answer-query="{escape(query)}"'
+            f' data-answer-engine="{escape(answer.engine)}"'
+            f' data-answer-label="{escape(label)}"'
+            f' data-answer-prefs="{escape(prefs_href)}"'
+            f' data-answer-url="{escape(api_url)}"'
+        )
+        return (f'<aside class="quick" aria-labelledby="quick-answer-title"{data_attrs}>{head}'
+                f'<div class="qerror-row"><p class="qerror">{escape(label)} could not answer: '
+                f'{escape(answer.error or "unknown error")} Web results are unaffected.</p></div>'
+                f'<div class="qfoot"><div class="qactions">{retry_btn}'
+                f'<a class="qaction" href="{escape(prefs_href)}">Switch provider</a></div></div>'
+                f'{retry_sync}</aside>')
+    visible_sources, index_map = _canonical_citations(answer.citations)
     paragraphs = re.split(r"\n\s*\n", answer.text.strip())
-    content = "".join(f'<p>{_answer_inline(p, answer.citations, target)}</p>'
+    content = "".join(f'<p>{_answer_inline(p, visible_sources, index_map, target)}</p>'
                       for p in paragraphs if p.strip())
     sources = ""
-    visible_sources = []
-    seen_urls = set()
-    for citation in answer.citations:
-        if _safe_href(citation.url) == "#" or citation.url in seen_urls:
-            continue
-        seen_urls.add(citation.url)
-        visible_sources.append(citation)
     if visible_sources:
         rows = "".join(
-            f'<li><a href="{escape(_safe_href(c.url))}" rel="noopener"{target}>'
-            f'{escape(c.title)}</a><span class="qdomain">{escape(urlsplit(c.url).netloc)}</span></li>'
-            for c in visible_sources)
+            f'<li><a href="{escape(href)}" rel="noopener"{target}>'
+            f'{escape(c.title)}</a><span class="qdomain">{escape(urlsplit(href).netloc)}</span></li>'
+            for c, href in visible_sources)
         sources = (f'<details class="qsources"><summary>{len(visible_sources)} '
                    f'{"source" if len(visible_sources) == 1 else "sources"}</summary>'
                    f'<ol>{rows}</ol></details>')
@@ -1401,23 +1873,126 @@ def _instant_card(answer, web_url: str = "") -> str:
     )
 
 
-def _quick_answer_pending(engine: str, api_url: str, fallback_url: str) -> str:
+def _quick_answer_pending(engine: str, api_url: str, fallback_url: str,
+                          prefs_url: str = "/preferences") -> str:
     spec = BY_NAME.get(engine)
     label = spec.label if spec else engine
     return (
-        f'<aside class="quick qpending" aria-labelledby="quick-answer-title" '
-        f'data-answer-url="{escape(api_url)}" data-fallback-url="{escape(fallback_url)}" '
-        f'data-engine-label="{escape(label)}">'
+        f'<aside class="quick qpending qloading" aria-labelledby="quick-answer-title" '
+        f'aria-busy="true" data-answer-url="{escape(api_url)}" '
+        f'data-fallback-url="{escape(fallback_url)}" '
+        f'data-engine-label="{escape(label)}" data-prefs-url="{escape(prefs_url)}">'
         f'<div class="qhead"><h2 id="quick-answer-title">Quick answer</h2>'
         f'<span class="qsep" aria-hidden="true">·</span>'
         f'<span class="qengine">{escape(label)}</span>'
         f'<span class="qmeta">loading…</span></div>'
         f'<p class="qload"><span class="qdot" aria-hidden="true"></span>'
-        f'<span>Generating cited answer…</span></p>'
-        f'<noscript><p class="qerror">JavaScript is off — '
+        f'<span>Loading answer… Web results are ready below.</span></p>'
+        f'<div class="qskel" aria-hidden="true">'
+        f'<div class="qskel-line"></div><div class="qskel-line mid"></div>'
+        f'<div class="qskel-line short"></div></div>'
+        f'<div class="qfoot"><a class="qaction" href="{escape(prefs_url)}">Switch provider</a></div>'
+        f'<noscript><p class="qnoscript">JavaScript is off — '
         f'<a href="{escape(fallback_url)}">load quick answer →</a> '
         f'(reuses cached web results).</p></noscript></aside>'
     )
+
+
+def _unwrap_cooldown_reason(error: str | None) -> str:
+    norm = (error or "").strip()
+    m = re.match(r"^cooldown\s*\([^·]*·\s*(.+)\)$", norm, re.I)
+    return m.group(1).strip() if m else norm
+
+
+def classify_error(error: str | None) -> str:
+    """Classify raw or cooldown-wrapped engine error strings into recovery buckets."""
+    low = _unwrap_cooldown_reason(error).lower()
+    if any(tok in low for tok in ("http 401", "http 403", "unauthorized", "forbidden", "api key", "invalid key")):
+        return "auth"
+    if any(tok in low for tok in ("http 402", "http 429", "quota", "rate limit", "credit", "payment")):
+        return "quota"
+    if "timeout" in low or "timed out" in low or "http 408" in low or "http 504" in low:
+        return "timeout"
+    return "general"
+
+
+def _describe_engine_error(label: str, error: str | None) -> str:
+    raw = (error or "").strip()
+    low = raw.lower()
+    inner = _unwrap_cooldown_reason(raw)
+    inner_low = inner.lower()
+    if low.startswith("cooldown"):
+        if "http 401" in inner_low or "http 403" in inner_low:
+            return f"{label} rejected its API key and is paused"
+        if "http 402" in inner_low:
+            return f"{label} ran out of credits and is paused"
+        if "http 429" in inner_low:
+            return f"{label} hit its rate limit and is paused"
+        if "timeout" in inner_low:
+            return f"{label} timed out repeatedly and is paused"
+        return f"{label} is temporarily paused after recent errors"
+    if "http 401" in inner_low or "http 403" in inner_low:
+        return f"{label} rejected its API key"
+    if "http 402" in inner_low:
+        return f"{label} ran out of credits"
+    if "http 429" in inner_low:
+        return f"{label} is rate limiting requests"
+    if re.search(r"\bhttp 5\d\d\b", inner_low):
+        return f"{label} is temporarily unavailable"
+    if inner_low.startswith("http "):
+        return f"{label} returned an error ({inner})"
+    if "timeout" in inner_low or "timed out" in inner_low:
+        return f"{label} timed out"
+    if any(tok in inner_low for tok in ("connect", "network", "readerror", "remoteprotocol", "proxy", "ssl")):
+        return f"Could not reach {label}"
+    return f"{label} returned an error"
+
+
+def _fmt_cooldown_detail(r: EngineResult) -> str:
+    inner = _unwrap_cooldown_reason(r.error) or "failed"
+    cd = getattr(r, "cooldown_s", None)
+    if cd and cd > 0:
+        mins = max(1, (int(cd) + 59) // 60)
+        return f"{inner} · paused {mins}m"
+    return inner
+
+
+def _error_banner(failed: list[EngineResult], by_name: dict[str, Spec],
+                  refresh_url: str) -> str:
+    if not failed:
+        return ""
+    rows: list[str] = []
+    for r in failed:
+        label = by_name[r.name].label if r.name in by_name else r.name
+        cat = classify_error(r.error)
+        desc = _describe_engine_error(label, r.error)
+        cd = getattr(r, "cooldown_s", None)
+        pause = f" (paused {max(1, (int(cd) + 59) // 60)}m)" if (cd and cd > 0) else ""
+        if cat == "auth":
+            rows.append(
+                f'<div class="errrow err-auth"><span class="err-main"><b>Auth:</b> '
+                f'{escape(desc)}{escape(pause)}.</span>'
+                f'<a class="err-action" href="/settings/keys">Manage API keys</a></div>'
+            )
+        elif cat == "quota":
+            rows.append(
+                f'<div class="errrow err-warn"><span class="err-main"><b>Quota / rate limit:</b> '
+                f'{escape(desc)}{escape(pause)}.</span>'
+                f'<a class="err-action" href="{escape(refresh_url)}">Retry</a></div>'
+            )
+        elif cat == "timeout":
+            rows.append(
+                f'<div class="errrow err-warn"><span class="err-main"><b>Timeout:</b> '
+                f'{escape(desc)}{escape(pause)}.</span>'
+                f'<a class="err-action" href="{escape(refresh_url)}">Retry</a></div>'
+            )
+        else:
+            rows.append(
+                f'<div class="errrow err-fail"><span class="err-main"><b>Unavailable:</b> '
+                f'{escape(desc)}{escape(pause)}.</span>'
+                f'<a class="err-action" href="{escape(refresh_url)}">Retry</a></div>'
+            )
+    return f'<div class="errbox categorized" role="status">{"".join(rows)}</div>'
 
 
 def _strip_operator(q: str, kind: str, val: str) -> str:
@@ -1459,20 +2034,24 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  parsed_query=None,
                  answer_pending: bool = False,
                  answer_engine_name: str = "",
+                 answer_available: bool = False,
                  nocache: bool = False,
                  img_size: str = "",
                  web_override: bool = False,
+                 personalized: bool = True,
                  auth_enabled: bool = False) -> str:
     by_name = {s.name: s for s in all_engines}
     cap_slug = getattr(capsule, "slug", "") if (capsule and mode == "web") else ""
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
 
-    fail_box = ""
-    if failed:
-        fail_box = '<div class="errbox"><b>Unavailable:</b> ' + " · ".join(
-            f'{escape(by_name[r.name].label if r.name in by_name else r.name)} ({escape(r.error)})'
-            for r in failed) + "</div>"
+    refresh_url = (
+        _page_url(q, page, engines_on, time_range, ss, per, mode, cap_slug,
+                  img_size, web_override, personalized=personalized) + "&nocache=1"
+    )
+    unpers_url = _page_url(q, 1, engines_on, time_range, ss, per, mode, cap_slug,
+                           img_size, web_override, personalized=False)
+    fail_box = _error_banner(failed, by_name, refresh_url)
 
     noun = "engine" if len(ok) == 1 else "engines"
     answered = (f'all {len(ok)} {noun} answered' if len(ok) == len(engines_on)
@@ -1492,33 +2071,58 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     count_plain = f"{total_unique:,} {unit}"
     if capsule and mode == "web":
         count_plain += f" in {escape(capsule.name)}"
-    if blocked_count > 0:
-        count_plain += f' · <a class="blk" href="/settings/domains">{blocked_count} blocked</a>'
+    if page > 1:
+        count_plain += f" · page {page}"
+    if blocked_count > 0 and personalized:
+        count_plain += (
+            f' · <span class="hidden-note"><a class="blk" href="/settings/domains">'
+            f'{blocked_count:,} blocked</a> (<a href="{escape(unpers_url)}">show unpersonalized</a>)</span>'
+        )
+    elif not personalized:
+        count_plain += ' · <span class="hidden-note">unpersonalized</span>'
     answer_hint = answered
 
-    pager_bits = []
-    if page > 1:
-        pager_bits.append(f"page {page}")
-    pager_bits.append(
-        f'<a class="refresh" href="'
-        f'{escape(_page_url(q, page, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override) + chr(38) + "nocache=1")}" '
-        f'title="Search the engines again instead of using the cache">↻ refresh</a>')
-    pager_html = f'<span class="pager">{" · ".join(pager_bits)}</span>'
+    pager_html = f'<span class="pager">page {page}</span>' if page > 1 else ""
+    refresh_link = (
+        f'<a class="refresh" href="{escape(refresh_url)}" '
+        f'title="Search the engines again instead of using the cache">↻ Refresh</a>'
+    )
 
     reps = reps or {}
     user_rules = user_rules or {}
-    next_url = current_url or _page_url(q, page, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override)
+    next_url = current_url or _page_url(q, page, engines_on, time_range, ss, per, mode,
+                                        cap_slug, img_size, web_override, personalized=personalized)
+    prefs_href = f"/preferences?{urlencode({'next': next_url})}" if next_url else "/preferences"
+    all_engine_names = {s.name for s in all_engines}
+    total_pages = max(1, math.ceil(total_unique / max(1, per)))
+
     if mode == "images":
-        tiles = "".join(_image_result(h, by_name, reps.get(h.domain), new_tab)
-                        for h in hits)
+        img_tiles: list[str] = []
+        for h in hits:
+            matched_rule = domains.match_rule(h.domain, user_rules) if personalized else None
+            matched_dom = matched_rule[0] if matched_rule else ""
+            rule_act = matched_rule[1] if matched_rule else ""
+            more_url = _page_url(_site_query(q, h.domain), 1, engines_on, time_range, ss, per,
+                                 mode, "", personalized=personalized)
+            excl_url = _page_url(_site_query(q, h.domain, exclude=True), 1, engines_on, time_range,
+                                 ss, per, mode, "", personalized=personalized)
+            img_tiles.append(_image_result(
+                h, by_name, reps.get(h.domain), new_tab,
+                user_rule=rule_act, matched_domain=matched_dom, csrf=csrf,
+                next_url=next_url, more_site_url=more_url, exclude_site_url=excl_url,
+                is_small=smallweb.is_small(h.domain)))
+        tiles = "".join(img_tiles)
         body_hits = f'<div class="igrid">{tiles}</div>' if tiles else ""
     else:
         rendered_hits: list[str] = []
         for i, h in enumerate(hits, start=1):
-            matched_rule = domains.match_rule(h.domain, user_rules)
+            matched_rule = domains.match_rule(h.domain, user_rules) if personalized else None
+            matched_dom = matched_rule[0] if matched_rule else ""
             rule_act = matched_rule[1] if matched_rule else ""
-            more_q = f"{q} site:{h.domain}" if f"site:{h.domain}".lower() not in q.lower() else q
-            more_url = _page_url(more_q, 1, engines_on, time_range, ss, per, mode, "")
+            more_url = _page_url(_site_query(q, h.domain), 1, engines_on, time_range, ss, per,
+                                 mode, "", personalized=personalized)
+            excl_url = _page_url(_site_query(q, h.domain, exclude=True), 1, engines_on, time_range,
+                                 ss, per, mode, "", personalized=personalized)
             indie_badge = ""
             if capsule and getattr(capsule, "kind", "") == "indie":
                 is_ver, in_ds = capsules.is_indie_hit(h.domain, h.url)
@@ -1528,65 +2132,118 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                     indie_badge = "indie web"
             rendered_hits.append(_result(
                 h, by_name, (page - 1) * per + i, reps.get(h.domain),
-                new_tab, mode=mode, user_rule=rule_act, csrf=csrf,
-                next_url=next_url, more_site_url=more_url, indie_badge=indie_badge,
-                query=q))
+                new_tab, mode=mode, user_rule=rule_act, matched_domain=matched_dom,
+                csrf=csrf, next_url=next_url, more_site_url=more_url,
+                exclude_site_url=excl_url, indie_badge=indie_badge,
+                is_small=smallweb.is_small(h.domain), query=q))
         body_hits = "".join(rendered_hits)
+
     if not body_hits and not instant_only:
-        if mode in ("images", "news") and not all_engines:
-            body_hits = (f'<div class="none">No {mode}-capable engines are configured. '
-                         f'<a href="/settings/keys">Add an API key</a>.</div>')
+        kind = {"images": "images", "news": "news articles"}.get(mode, "results")
+        if not all_engines:
+            msg = (f'No {mode}-capable engines are configured.'
+                   if mode in ("images", "news") else "No search engines are configured.")
+            body_hits = (f'<div class="none"><p class="none-title">{msg}</p>'
+                         f'<div class="none-actions"><a class="primary" href="/settings/keys">Add an API key</a></div></div>')
+        elif failed and not ok:
+            body_hits = (f'<div class="none"><p class="none-title">All search engines failed for <b>{escape(q)}</b>.</p>'
+                         f'<p class="none-hint">Check your API keys or retry this search.</p>'
+                         f'<div class="none-actions">'
+                         f'<a class="primary" href="{escape(refresh_url)}">Retry</a>'
+                         f'<a href="/settings/keys">API key settings</a></div></div>')
+        elif page > 1:
+            back_page = min(page - 1, total_pages)
+            back_url = _page_url(q, back_page, engines_on, time_range, ss, per, mode,
+                                 cap_slug, img_size, web_override, personalized=personalized)
+            actions = [f'<a class="primary" href="{escape(back_url)}">Back to page {back_page}</a>']
+            if capsule and mode == "web":
+                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, "", personalized=personalized))}">Search all web</a>')
+            if mode == "images" and img_size:
+                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, "", "", web_override, personalized=personalized))}">All sizes</a>')
+            if time_range != "any":
+                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, "any", ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Any time</a>')
+            if all_engine_names - engines_on:
+                actions.append(f'<a href="{escape(_page_url(q, 1, all_engine_names, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">All engines</a>')
+            if blocked_count > 0 and personalized:
+                actions.append(f'<a href="{escape(unpers_url)}">Show unpersonalized</a>')
+            actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized) + "&nocache=1")}">Refresh results</a>')
+            in_cap = f' in <b>{escape(capsule.name)}</b>' if (capsule and mode == "web") else ""
+            hint = (f"You are past page {total_pages} of {total_pages}."
+                    if total_unique > 0 else "Try returning to page 1 or broadening your filters.")
+            body_hits = (f'<div class="none exhausted"><p class="none-title">No more {kind} for <b>{escape(q)}</b>{in_cap}.</p>'
+                         f'<p class="none-hint">{hint}</p>'
+                         f'<div class="none-actions">{"".join(actions)}</div></div>')
         elif capsule and mode == "web":
-            all_web_url = _page_url(q, 1, engines_on, time_range, ss, per, mode, "")
+            all_web_url = _page_url(q, 1, engines_on, time_range, ss, per, mode, "", personalized=personalized)
             extra_note = ""
             if getattr(capsule, "kind", "") == "indie" and smallweb_size == 0:
-                extra_note = " (The Indie Web directory has not finished downloading yet.)"
-            body_hits = (
-                f'<div class="none">No results for <b>{escape(q)}</b> in '
-                f'<b>{escape(capsule.name)}</b>.{extra_note} '
-                f'<a href="{escape(all_web_url)}">Search all web →</a></div>'
-            )
-        elif blocked_count > 0:
-            body_hits = (
-                f'<div class="none">All results for <b>{escape(q)}</b> were hidden by your '
-                f'<a href="/settings/domains">domain rules</a>.</div>'
-            )
+                extra_note = " The Indie Web directory has not finished downloading yet."
+            actions = [f'<a class="primary" href="{escape(all_web_url)}">Search all web →</a>']
+            if blocked_count > 0 and personalized:
+                actions.append(f'<a href="{escape(unpers_url)}">Show unpersonalized</a>')
+                actions.append('<a href="/settings/domains">Domain rules</a>')
+            if time_range != "any":
+                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, "any", ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Any time</a>')
+            if all_engine_names - engines_on:
+                actions.append(f'<a href="{escape(_page_url(q, 1, all_engine_names, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">All engines</a>')
+            actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
+            body_hits = (f'<div class="none"><p class="none-title">No results for <b>{escape(q)}</b> in <b>{escape(capsule.name)}</b>.</p>'
+                         f'{f"<p class=none-hint>{extra_note.strip()}</p>" if extra_note else ""}'
+                         f'<div class="none-actions">{"".join(actions)}</div></div>')
+        elif blocked_count > 0 and personalized:
+            body_hits = (f'<div class="none"><p class="none-title">All results for <b>{escape(q)}</b> were hidden by your domain rules.</p>'
+                         f'<div class="none-actions">'
+                         f'<a class="primary" href="{escape(unpers_url)}">Show unpersonalized results</a>'
+                         f'<a href="/settings/domains">Manage domain rules</a>'
+                         f'<a href="{escape(refresh_url)}">Refresh results</a></div></div>')
         else:
-            kind = {"images": "images", "news": "news articles"}.get(mode, "results")
-            body_hits = (f'<div class="none">No {kind} for <b>{escape(q)}</b>. '
-                         f'Try fewer words or a wider time range.</div>')
+            actions = []
+            if mode == "images" and img_size:
+                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, "", "", web_override, personalized=personalized))}">All sizes</a>')
+            if time_range != "any":
+                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, "any", ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Any time</a>')
+            if all_engine_names - engines_on:
+                actions.append(f'<a href="{escape(_page_url(q, 1, all_engine_names, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">All engines</a>')
+            actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
+            body_hits = (f'<div class="none"><p class="none-title">No {kind} for <b>{escape(q)}</b>.</p>'
+                         f'<p class="none-hint">Try fewer words, a wider time range, or more engines.</p>'
+                         f'<div class="none-actions">{"".join(actions)}</div></div>')
 
-    # pagination
-    # three parts: previous, the number strip, next. Phones drop the strip and keep
-    # the position plus Next, which is the only control you actually press there.
+    # pagination bounded by total_pages
     prev_link = next_link = ""
     nums: list[str] = []
     if not instant_only and (hits or page > 1):
         if page > 1:
+            prev_page = min(page - 1, total_pages)
             prev_link = (f'<a class="side" rel="prev" href="'
-                         f'{escape(_page_url(q, page - 1, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override))}">← Previous</a>')
-        for p in range(max(1, page - 2), page + 3):
+                         f'{escape(_page_url(q, prev_page, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">← Previous</a>')
+        start_p = max(1, min(page, total_pages) - 2)
+        end_p = min(total_pages, page + 2)
+        for p in range(start_p, end_p + 1):
             if p == page:
                 nums.append(f'<span class="cur">{p}</span>')
-            elif p == 1 or p <= page + 2:
-                nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override))}">{p}</a>')
-        if len(hits) == per:
+            else:
+                nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">{p}</a>')
+        if page < total_pages:
             next_link = (f'<a class="side" rel="next" href="'
-                         f'{escape(_page_url(q, page + 1, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override))}">Next →</a>')
+                         f'{escape(_page_url(q, page + 1, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Next →</a>')
     pages = ([prev_link or '<span class="side gap"></span>'],
              [f'<span class="nums">{"".join(nums)}</span>',
-              f'<span class="pos">page {page}</span>'],
+              f'<span class="pos">page {page} / {total_pages}</span>'],
              [next_link or '<span class="side gap"></span>'])
 
     web_fallback_url = (
-        _page_url(q, 1, engines_on, time_range, ss, per, mode, "") + "&web=1"
+        _page_url(q, 1, engines_on, time_range, ss, per, mode, "", personalized=personalized) + "&web=1"
         if instant_only else ""
     )
     instant_html = _instant_card(instant_answer, web_url=web_fallback_url)
+    diag_open = " open" if (total_unique == 0 or (results and not ok)) else ""
     status_html = "" if instant_only else f"""  <div class="status">
     <span class="count">{count_plain}</span>
-    <details class="diag">
-      <summary aria-label="Search details: {answer_hint}">{timing}<span class="dtxt">details</span><span class="plus" aria-hidden="true">+</span></summary>
+    <details class="diag"{diag_open}>
+      <summary aria-label="Search details: {answer_hint}">
+        <span class="dtxt">Details</span><span class="plus" aria-hidden="true"></span>
+      </summary>
       <div class="diagbody">
         <div class="diagline">{answered}</div>
         {_timings_grid(results, cached_age, {s.name: s.label for s in all_engines})}
@@ -1596,6 +2253,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                         labels={s.name: s.label for s in all_engines}, mode=mode)}</div>
       </div>
     </details>
+    <div class="status-meta">{timing}{refresh_link}</div>
   </div>"""
     pages_html = "" if instant_only else f'<nav class="pages" aria-label="Result pages">{"".join(pages[0] + pages[1] + pages[2])}</nav>'
 
@@ -1606,7 +2264,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             reduced = _strip_operator(q, k, v)
             rm_html = ""
             if reduced and reduced != q:
-                rm_href = _page_url(reduced, 1, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override)
+                rm_href = _page_url(reduced, 1, engines_on, time_range, ss, per, mode,
+                                    cap_slug, img_size, web_override, personalized=personalized)
                 rm_html = f'<a class="oprm" href="{escape(rm_href)}" aria-label="Remove {escape(k)} filter" title="Remove filter">×</a>'
             chip_bits.append(f'<span class="opchip"><span>{escape(k)}:</span><b>{escape(v)}</b>{rm_html}</span>')
         if chip_bits:
@@ -1618,64 +2277,77 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     if nocache:
         qa_api_params["nocache"] = 1
     qa_api_url = "/api/answer?" + urlencode(qa_api_params)
-    qa_fallback_url = _page_url(q, page, engines_on, time_range, ss, per, mode, cap_slug) + "&answer=1"
+    qa_fallback_url = (_page_url(q, page, engines_on, time_range, ss, per, mode,
+                                 cap_slug, personalized=personalized) + "&answer=1")
     if nocache:
         qa_fallback_url += "&nocache=1"
 
     if quick_answer is not None:
-        qa_slot_inner = _quick_answer(quick_answer, new_tab)
+        qa_slot_inner = _quick_answer(quick_answer, new_tab, query=q,
+                                      sync_url=qa_fallback_url, prefs_url=prefs_href)
     elif answer_pending and answer_engine_name:
-        qa_slot_inner = _quick_answer_pending(answer_engine_name, qa_api_url, qa_fallback_url)
+        qa_slot_inner = _quick_answer_pending(answer_engine_name, qa_api_url,
+                                              qa_fallback_url, prefs_url=prefs_href)
     else:
         qa_slot_inner = ""
 
     qa_btn_html = ""
-    if (mode == "web" and page == 1 and not instant_only and answer_engine_name
-            and quick_answer is None and not answer_pending):
+    if (answer_available and mode == "web" and page == 1 and not instant_only
+            and answer_engine_name and quick_answer is None and not answer_pending):
         spec = BY_NAME.get(answer_engine_name)
         eng_lbl = spec.label if spec else answer_engine_name
         qa_btn_html = (
-            f'<a class="qa-btn" href="{escape(qa_fallback_url)}" '
+            f'<a id="qa-trigger" class="qa-btn" href="{escape(qa_fallback_url)}" '
             f'data-answer-url="{escape(qa_api_url)}" '
             f'data-engine-label="{escape(eng_lbl)}" '
-            f'title="Generate a cited quick answer via {escape(eng_lbl)}">'
-            f'✦ Quick answer</a>'
+            f'data-prefs-url="{escape(prefs_href)}" '
+            f'title="Generate a cited quick answer via {escape(eng_lbl)} (shortcut: q)">'
+            f'✦ Quick answer<kbd>q</kbd></a>'
         )
 
+    link_target = ' target="_blank"' if new_tab else ""
     img_dialog = (
         '<dialog id="ipreview" class="ipreview">'
         '<div class="iphead"><span class="iptitle"></span>'
+        '<button type="button" class="ipnav ipprev" aria-label="Previous image">←</button>'
+        '<button type="button" class="ipnav ipnext" aria-label="Next image">→</button>'
         '<button type="button" class="ipclose">Close</button></div>'
         '<img class="ipimg" src="" alt="">'
+        '<p class="ipnote" hidden>Showing thumbnail — full preview unavailable via proxy.</p>'
         '<div class="ipfoot"><span class="ipmeta"></span>'
-        '<a class="ippage" href="#" target="_blank" rel="noopener">Open page →</a>'
-        '<a class="ipfull" href="#" target="_blank" rel="noopener">Full image ↗</a>'
+        '<span class="flag ipflag" hidden></span>'
+        '<span class="ipprov" hidden></span>'
+        f'<a class="ippage" href="#"{link_target} rel="noopener">Open page →</a>'
+        f'<a class="ipfull" href="#"{link_target} rel="noopener">Full image ↗</a>'
         '</div></dialog>'
-        if mode == "images" else ""
+        if (mode == "images" and hits) else ""
     )
+    top_err = f'<div class="errbox" role="alert">{escape(error)}</div>' if error else ""
 
     body = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form(q, mode, suggest=suggest, capsule=cap_slug)}
-  {_nav(auth_enabled)}
-</div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
-<div class="wrap">
+  {_search_form(q, mode, suggest=suggest, capsule=cap_slug,
+                time_range=time_range, ss=ss, engines_on=engines_on,
+                per=per, img_size=img_size, personalized=personalized)}
+  {_nav("/search", auth_enabled, prefs_href=prefs_href)}
+</div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized)}</div></header>
+<main class="wrap">
+  {top_err}
   {instant_html}
-  <div id="qa-slot">{qa_slot_inner}</div>
+  <div id="qa-slot" aria-live="polite">{qa_slot_inner}</div>
 {status_html}
   {fail_box}
-  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, web_override=web_override)}
+  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, web_override=web_override, personalized=personalized)}
   {ops_html}
   {body_hits}
   {img_dialog}
   {pages_html}
   <footer><span>trivet</span><span>{len(all_engines)} engines available</span>
-    <span>RRF fusion</span><a href="/preferences">Preferences</a>
+    <span>RRF fusion</span><a href="/settings/keys">API keys</a>
+    <a href="{escape(prefs_href)}">Preferences</a>
     <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
     <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a></footer>
-</div>"""
-    if error:
-        body = body.replace('<div class="wrap">', f'<div class="wrap"><div class="errbox">{escape(error)}</div>', 1)
+</main>"""
     title_prefix = f"{q} · {capsule.name}" if (q and capsule and mode == "web") else q
     return layout(f"{title_prefix} · trivet" if title_prefix else "trivet", body, theme,
                   impression_id)
@@ -1715,7 +2387,8 @@ def _human_age(seconds: float) -> str:
 
 
 def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web",
-              capsule: str = "", img_size: str = "", web_override: bool = False) -> str:
+              capsule: str = "", img_size: str = "", web_override: bool = False,
+              personalized: bool = True) -> str:
     params: dict[str, object] = {
         "q": q,
         "tab": mode if mode in ("images", "news") else "",
@@ -1727,12 +2400,16 @@ def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web",
         "ss": ss,
         "per": per,
         "web": 1 if web_override else "",
+        "personalized": "0" if not personalized else "",
     }
     return "/search?" + urlencode({k: v for k, v in params.items() if v})
 
 
-def login(next_path: str = "/", error: str = "") -> str:
+def login(next_path: str = "/", error: str = "", theme: str = "",
+          session_days: int = 90) -> str:
     err = (f'<p class="err">{escape(error)}</p>' if error else "")
+    days = max(1, int(session_days))
+    day_label = "1 day" if days == 1 else f"{days} days"
     body = f"""<div class="wrap"><div class="home" style="padding-top:14vh">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   <div class="tag">Sign in to search.</div>
@@ -1745,7 +2422,7 @@ def login(next_path: str = "/", error: str = "") -> str:
     <button type="submit" class="solid">Sign in</button>
   </form>
   {err}
-  <p class="hint">Stays signed in on this browser for 90 days.</p>
+  <p class="hint">Stays signed in on this browser for {day_label}.</p>
 </div></div>"""
     extra = """
 .login .sb{flex:1}
@@ -1760,7 +2437,7 @@ def login(next_path: str = "/", error: str = "") -> str:
 .home .err{color:var(--danger);font-size:13px;margin-top:14px}
 .home .hint{color:var(--muted);font-size:12px;margin-top:22px}
 """
-    return layout("Sign in · trivet", body, "").replace("</style>", extra + "</style>")
+    return layout("Sign in · trivet", body, theme).replace("</style>", extra + "</style>")
 
 
 # --- "report a problem" ------------------------------------------------------
@@ -1840,7 +2517,10 @@ def _timings_grid(results: list, cached_age: float | None,
     rows = []
     for r in results:
         label = (labels or {}).get(r.name, r.name)
-        if getattr(r, "skipped", False):
+        cd = getattr(r, "cooldown_s", None)
+        if not r.ok and cd and cd > 0:
+            value = f'<span class="fail">{escape(_fmt_cooldown_detail(r))}</span>'
+        elif getattr(r, "skipped", False):
             value = '<span class="skip">skipped</span>'
         elif r.ok:
             ms = r.ms
@@ -1861,7 +2541,10 @@ def _timings_line(results: list, cached_age: float | None,
     bits = []
     for r in results:
         label = (labels or {}).get(r.name, r.name)
-        if getattr(r, "skipped", False):
+        cd = getattr(r, "cooldown_s", None)
+        if not r.ok and cd and cd > 0:
+            bits.append(f'{escape(label)} <span class="fail">{escape(_fmt_cooldown_detail(r))}</span>')
+        elif getattr(r, "skipped", False):
             bits.append(f'<span class="skip">{escape(label)} skipped</span>')
         elif r.ok:
             ms = r.ms
@@ -1947,7 +2630,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
   <p style="color:var(--muted);font-size:13px;margin:-2px 0 10px">
     <b>{int(monthly.get('total_calls', 0)):,}</b> calls recorded this month · estimated spend <b>{tot_cost_str}</b>.
     Set <code>TRIVET_QUOTAS</code> JSON to customize monthly limits.</p>
-  <div class="tablewrap"><table class="stats"><thead><tr><th>Engine</th><th>calls</th>
+  <div class="tablewrap" tabindex="0" role="region" aria-label="Monthly usage and estimated spend"><table class="stats"><thead><tr><th>Engine</th><th>calls</th>
     <th>breakdown</th><th>est. spend</th><th>monthly quota</th></tr></thead>
     <tbody>{''.join(m_rows)}</tbody></table></div>"""
 
@@ -1956,7 +2639,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  {_nav(auth_enabled, skip="stats")}
+  {_nav("/stats", auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:860px">
   <div class="stabs"><span class="cur">Engine speed &amp; spend</span><a href="/stats/feedback">Feedback &amp; eval</a></div>
@@ -1964,7 +2647,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
     Wall-clock per engine call, measured server-side. Bar is p95 relative to the slowest engine.</p>
   {breaker_html}
-  <div class="tablewrap"><table class="stats"><thead><tr><th>Engine</th><th>calls</th>
+  <div class="tablewrap" tabindex="0" role="region" aria-label="Engine latency statistics"><table class="stats"><thead><tr><th>Engine</th><th>calls</th>
     <th>p50</th><th>p95</th><th>mean</th><th>max</th><th>success</th><th>p95</th>
     <th>last error</th></tr></thead><tbody>{body_rows}</tbody></table></div>
   <p style="margin-top:12px;font-size:13px">
@@ -1974,16 +2657,33 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
 </div></div>"""
     extra = """
 /* nine columns will not fit a phone; scroll the table rather than squeeze it */
-.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch;
+  background:linear-gradient(to right,var(--bg) 30%,transparent),
+    linear-gradient(to left,var(--bg) 30%,transparent) 100% 0,
+    radial-gradient(farthest-side at 0 50%,rgba(0,0,0,.14),transparent),
+    radial-gradient(farthest-side at 100% 50%,rgba(0,0,0,.14),transparent) 100% 0;
+  background-repeat:no-repeat;background-size:40px 100%,40px 100%,14px 100%,14px 100%;
+  background-attachment:local,local,scroll,scroll}
+.tablewrap:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+html[data-theme="dark"] .tablewrap{
+  background:linear-gradient(to right,var(--bg) 30%,transparent),
+    linear-gradient(to left,var(--bg) 30%,transparent) 100% 0,
+    radial-gradient(farthest-side at 0 50%,rgba(0,0,0,.42),transparent),
+    radial-gradient(farthest-side at 100% 50%,rgba(0,0,0,.42),transparent) 100% 0;
+  background-repeat:no-repeat;background-size:40px 100%,40px 100%,14px 100%,14px 100%;
+  background-attachment:local,local,scroll,scroll}
 .stabs{display:flex;gap:14px;font-size:13px;border-bottom:1px solid var(--line);margin-bottom:16px;padding-bottom:8px}
 .stabs .cur{font-weight:600;color:var(--fg)}
 .stabs a{color:var(--muted);text-decoration:none}
 .stabs a:hover{color:var(--fg)}
 .subh{font-size:16px;margin:26px 0 6px}
-.stats{border-collapse:collapse;width:100%;min-width:640px;font-size:13px;
+.stats{border-collapse:separate;border-spacing:0;width:100%;min-width:640px;font-size:13px;
   font-variant-numeric:tabular-nums}
 .stats th{text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);padding:6px 8px}
 .stats td{padding:7px 8px;border-bottom:1px solid var(--line)}
+.stats th:first-child,.stats td:first-child:not([colspan]){position:sticky;left:0;z-index:2;
+  background:var(--bg);white-space:nowrap;box-shadow:inset -1px 0 0 var(--line)}
+.stats th:first-child{z-index:3}
 .stats td.err{color:var(--danger);font-size:11.5px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .stats td.bar{width:120px;border-bottom:1px solid var(--line)}
 .stats td.bar span{display:block;height:7px;border-radius:4px;background:var(--accent);opacity:.75}
@@ -2071,7 +2771,7 @@ def feedback_page(totals: dict[str, int], positions: list[dict],
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  {_nav(auth_enabled, skip="stats")}
+  {_nav("/stats/feedback", auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:860px">
   <div class="stabs"><a href="/stats">Engine speed &amp; spend</a><span class="cur">Feedback &amp; eval</span></div>
@@ -2198,7 +2898,7 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, suggest=suggest)}
-  {_nav(auth_enabled)}
+  {_nav("/debug/rank", auth_enabled)}
 </div></header>
 <div class="wrap" style="max-width:1220px">
   <h1 style="font-size:19px;margin:22px 0 6px">Ranking: <b>{escape(q)}</b></h1>
@@ -2241,12 +2941,20 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
                 deep: str = "auto", serper_available: bool = False,
                 suggest: bool = False, answer_engines: list[Spec] | None = None,
                 answer: bool = False, answer_engine: str = "",
+                answer_auto: bool = False,
                 firefox_urls: tuple[str, str] | None = None,
                 brave_available: bool = False,
                 suggest_engine: str = "auto",
                 affinity: bool = False,
                 csrf: str = "",
                 error: str = "",
+                saved: bool = False,
+                restored: bool = False,
+                next_path: str = "",
+                prefs_hash: str = "",
+                restore_url: str = "",
+                restore_prefill: str = "",
+                restore_error: str = "",
                 auth_enabled: bool = False) -> str:
     def _group(specs: list[Spec]) -> str:
         out = []
@@ -2261,11 +2969,26 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 
     fast_specs = [s for s in engines if s.tier != "deep"]
     deep_specs = [s for s in engines if s.tier == "deep"]
+    rec_fast = [s for s in fast_specs if s.name in RECOMMENDED]
     fast_tip = ("Indexed web search. Queries a search index and returns links in well under a "
                 "second, so these run on every search.")
     deep_tip = ("Agentic retrieval. These read pages before they answer, so a cold call takes "
                 "several seconds. They run only when the fast engines come up short, unless you "
-                "choose \u201calways\u201d under Search.")
+                "choose \u201calways\u201d below.")
+
+    if rec_fast:
+        rec_callout = (
+            f'<p class="reco"><b>Start here:</b> '
+            f'{", ".join(escape(s.label) for s in rec_fast)}. '
+            f'{escape(RECOMMENDED_NOTE)}'
+            f'<span class="caveat">{escape(RECOMMENDED_CAVEAT)}</span></p>'
+        )
+    else:
+        rec_callout = (
+            '<p class="reco">No recommended fast engines have API keys yet. '
+            'Add keys for Brave, Parallel, or Google (Serper) to get faster, more complete '
+            'web results. <a href="/settings/keys">Manage API keys</a></p>'
+        )
 
     theme_sel = "".join(
         f'<label><input type="radio" name="theme" value="{v}"'
@@ -2305,27 +3028,78 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     )
     suggest_eng_row = f'<label>Suggestions engine <span class="sub"><select name="suggest_engine">{s_opts}</select></span></label>'
 
-    err_html = f'<p class="warn" style="margin:0 0 14px">{escape(error)}</p>' if error else ""
+    notices: list[str] = []
+    if saved or restored:
+        label_txt = "Preferences restored." if restored else "Preferences saved."
+        back_link = (f' <a href="{escape(next_path)}">Back to search results</a>'
+                     if next_path else "")
+        notices.append(
+            f'<div class="saved-banner" role="status">'
+            f'<span>{label_txt}</span>{back_link}</div>'
+        )
+    if error:
+        notices.append(f'<p class="warn" role="alert" style="margin:0 0 14px">{escape(error)}</p>')
+    if restore_error:
+        notices.append(f'<p class="warn" role="alert" style="margin:0 0 14px">{escape(restore_error)}</p>')
+    elif restore_prefill:
+        notices.append(
+            '<p class="saved-banner" role="status">Ready to apply restored preferences — '
+            'review and click Restore below to confirm.</p>'
+        )
+
+    search_url, suggest_url = firefox_urls if firefox_urls else ("/search?q=%s", "")
+    suggest_field = (
+        f'<div class="copy-field"><label for="suggestions-url-input">Suggestions URL</label>'
+        f'<div class="copy-row"><input id="suggestions-url-input" class="copy-input" type="text" '
+        f'readonly value="{escape(suggest_url)}">'
+        f'<button type="button" class="copy-btn" data-copy-target="suggestions-url-input">Copy</button></div></div>'
+        if suggest_url else ""
+    )
+    sync_box = f"""<fieldset class="setup-box"><legend>Sync or export preferences</legend>
+    <p class="setup-intro">Saved preferences sync to this Trivet instance automatically. Copy this code or link to transfer settings to another instance:</p>
+    <div class="copy-field"><label for="restore-url-input">Restore URL</label>
+      <div class="copy-row"><input id="restore-url-input" class="copy-input" type="text" readonly value="{escape(restore_url)}">
+        <button type="button" class="copy-btn" data-copy-target="restore-url-input">Copy</button></div></div>
+    <div class="copy-field"><label for="prefs-hash-input">Preferences code</label>
+      <div class="copy-row"><input id="prefs-hash-input" class="copy-input" type="text" readonly value="{escape(prefs_hash)}">
+        <button type="button" class="copy-btn" data-copy-target="prefs-hash-input">Copy</button></div></div>
+    <form class="copy-field" action="/preferences" method="post">
+      <input type="hidden" name="csrf" value="{escape(csrf)}">
+      <input type="hidden" name="action" value="restore">
+      <label for="restore-hash-input">Restore from code</label>
+      <div class="copy-row">
+        <input id="restore-hash-input" class="copy-input restore-input" type="text" name="restore"
+               value="{escape(restore_prefill)}" placeholder="Paste a preferences code"
+               autocomplete="off" spellcheck="false" required>
+        <button type="submit" class="restore-btn">Restore</button>
+      </div>
+    </form>
+  </fieldset>""" if prefs_hash else ""
+
+    next_input = f'<input type="hidden" name="next" value="{escape(next_path)}">' if next_path else ""
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, suggest=suggest and (suggest_any or suggest_engine == "local"))}
-  {_nav(auth_enabled, skip="preferences")}
+  {_nav("/preferences", auth_enabled)}
 </div></header>
-<div class="wrap"><form class="prefs" action="/preferences" method="post">
+<div class="wrap"><div class="prefs">
   {_settings_tabs("preferences")}
-  <input type="hidden" name="csrf" value="{escape(csrf)}">
   <h1>Preferences</h1>
-  {err_html}
+  {"".join(notices)}
+  <form action="/preferences" method="post">
+  <input type="hidden" name="csrf" value="{escape(csrf)}">
+  {next_input}
   <fieldset><legend>Engines</legend>
     <div class="egroup"><h2 class="egt">Fast engines
       <span class="help" tabindex="0" role="note" aria-label="What fast engines are: {escape(fast_tip)}">?<span class="tip">{escape(fast_tip)}</span></span>
-    </h2>{_group(fast_specs)}
-      <p class="reco"><b>Start here:</b> {', '.join(escape(s.label) for s in fast_specs if s.name in RECOMMENDED)}.
-        {escape(RECOMMENDED_NOTE)}<span class="caveat">{escape(RECOMMENDED_CAVEAT)}</span></p></div>
+    </h2>{_group(fast_specs)}{rec_callout}</div>
     <div class="egroup"><h2 class="egt">Deep engines
       <span class="help" tabindex="0" role="note" aria-label="What deep engines are: {escape(deep_tip)}">?<span class="tip">{escape(deep_tip)}</span></span>
-    </h2>{_group(deep_specs)}</div>
-    <input type="hidden" name="save" value="1">
+    </h2>{_group(deep_specs)}
+      <label class="deep-policy">Run deep engines <span class="sub"><select name="deep">
+        <option value="auto"{' selected' if deep != "always" else ''}>only when needed</option>
+        <option value="always"{' selected' if deep == "always" else ''}>always</option>
+      </select></span></label></div>
     {f'<input type="hidden" name="q" value="{escape(q)}">' if q else ''}
   </fieldset>
   <fieldset><legend>Appearance</legend>
@@ -2340,34 +3114,49 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
       Live search suggestions <span class="sub">{escape(suggest_hint)}</span></label>
     {suggest_eng_row}
     <label class="suggest-pref"><input type="checkbox" name="answer" value="1"{' checked' if answer and answer_engines else ''}{'' if answer_engines else ' disabled'}>
-      Quick answer <span class="sub">{'end a query with ?' if answer_engines else 'requires a supported API key'}</span></label>
+      Quick answer <span class="sub">{'button, q shortcut, and !quick' if answer_engines else 'requires a supported API key'}</span></label>
+    <label class="suggest-pref"><input type="checkbox" name="answer_auto" value="1"{' checked' if answer_auto and answer and answer_engines else ''}{'' if answer_engines else ' disabled'}>
+      Auto quick answer <span class="sub">{'end a query with ?' if answer_engines else 'requires a supported API key'}</span></label>
     <label>Answer engine <span class="sub"><select name="answer_engine"{'' if answer_engines else ' disabled'}>{answer_sel}</select></span></label>
-    <label>Deep engines <span class="sub"><select name="deep">
-      <option value="auto"{' selected' if deep != "always" else ''}>only when needed</option>
-      <option value="always"{' selected' if deep == "always" else ''}>always</option>
-    </select></span></label>
     <label class="suggest-pref"><input type="checkbox" name="affinity" value="1"{' checked' if affinity else ''}>
       Personal click affinity <span class="sub">gently boost domains you frequently click (<a href="/stats/feedback">inspect</a>)</span></label>
   </fieldset>
   <button type="submit">Save preferences</button>
   <p class="sub" style="margin:8px 0 0;font-size:12px">Saved preferences sync to this Trivet instance so new browsers inherit your defaults.</p>
-  <p class="sub" style="margin:6px 0 0;font-size:12px">Keyboard shortcuts on results: <span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> move · <span class="kbd">Enter</span>/<span class="kbd">o</span> open · <span class="kbd">1</span>/<span class="kbd">2</span>/<span class="kbd">3</span> tabs.</p>
-</form>
-{"" if not firefox_urls else f'''<details class="browser-setup">
-  <summary>Firefox / browser search engine URLs</summary>
-  <p class="sub">Use the address bar + button via OpenSearch, or paste these into Firefox Settings → Search → Add:</p>
-  <div class="burl"><span>Search URL</span><code>{escape(firefox_urls[0])}</code></div>
-  {f'<div class="burl"><span>Suggestions URL</span><code>{escape(firefox_urls[1])}</code></div>' if firefox_urls[1] else '<p class="sub">Suggestions URL requires a Serper or Brave API key.</p>'}
-</details>'''}
-</div>"""
+  <p class="sub" style="margin:6px 0 0;font-size:12px">Keyboard shortcuts on results: <span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> move · <span class="kbd">Enter</span>/<span class="kbd">o</span> open · <span class="kbd">q</span> quick answer · <span class="kbd">1</span>/<span class="kbd">2</span>/<span class="kbd">3</span> tabs.</p>
+  </form>
+  <fieldset class="setup-box"><legend>Set as default search engine</legend>
+    <p class="setup-intro">Most browsers detect Trivet automatically via OpenSearch. To add it manually, copy these URLs:</p>
+    <div class="copy-field"><label for="search-url-input">Search URL</label>
+      <div class="copy-row"><input id="search-url-input" class="copy-input" type="text" readonly value="{escape(search_url)}">
+        <button type="button" class="copy-btn" data-copy-target="search-url-input">Copy</button></div></div>
+    {suggest_field}
+    <div class="browser-hints">
+      <p>Chrome / Brave / Edge: Settings → Search engine → Manage search engines → Add</p>
+      <p>Firefox: Right-click the address bar on Trivet and choose Add trivet</p>
+      <p>Safari / iOS: Use a browser extension or xSearch with the Search URL above</p>
+    </div>
+  </fieldset>
+  {sync_box}
+</div></div>"""
     extra = """
-.browser-setup{margin-top:14px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px}
-.browser-setup summary{cursor:pointer;color:var(--fg);font-weight:500}
-.browser-setup .sub{display:block;margin:6px 0 8px}
-.browser-setup .burl{display:flex;flex-direction:column;gap:3px;margin:6px 0}
-.browser-setup .burl span{font-size:11px;text-transform:uppercase;letter-spacing:.04em}
-.browser-setup code{display:block;padding:6px 8px;border:1px solid var(--line);border-radius:7px;
-  background:var(--field);color:var(--fg);font-size:12px;word-break:break-all;user-select:all}
+.saved-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  margin:0 0 14px;padding:10px 12px;border-radius:8px;font-size:13px;
+  border-left:3px solid var(--ok);background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--fg)}
+.saved-banner a{color:var(--link);font-weight:600;white-space:nowrap}
+.setup-box{margin-top:16px}
+.setup-intro{margin:0 0 10px;font-size:12.5px;color:var(--muted);line-height:1.45}
+.copy-field{margin:8px 0}
+.copy-field label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:3px;padding:0}
+.copy-row{display:flex;gap:8px;align-items:center}
+.copy-input{flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;background:var(--field);
+  color:var(--fg);padding:7px 9px;font:12px/1.35 ui-monospace,SFMono-Regular,monospace}
+.prefs button.copy-btn,.prefs button.restore-btn{width:auto;padding:7px 12px;font-size:12.5px;
+  border-radius:7px;white-space:nowrap;flex:0 0 auto}
+.prefs button.copy-btn{background:var(--chip);color:var(--fg);border:1px solid var(--line);font-weight:500}
+.browser-hints{margin-top:10px;font-size:12px;color:var(--muted);line-height:1.5}
+.browser-hints p{margin:3px 0}
+.prefs .deep-policy{margin-top:8px}
 .prefs .suggest-pref{flex-wrap:wrap}
 .prefs .suggest-pref .sub{flex:1 1 auto;text-align:right}
 @media (max-width:480px){
@@ -2392,10 +3181,11 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 .rec{font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;
   color:var(--accent);border:1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   border-radius:99px;padding:1px 6px;margin-left:2px;vertical-align:1px}
-.reco{margin:8px 0 2px;padding:8px 11px;border-left:2px solid var(--accent);
+.reco{margin:8px 0 2px;padding:8px 11px;border-left:3px solid var(--accent);
   background:color-mix(in srgb, var(--accent) 7%, transparent);border-radius:0 8px 8px 0;
   font-size:12.5px;color:var(--muted);line-height:1.5}
 .reco b{color:var(--fg)}
+.reco a{font-weight:500}
 .reco .caveat{display:block;margin-top:4px;opacity:.85;font-size:11.5px}
 /* tie the callout to the rows it talks about */
 .prefs label.is-rec{background:color-mix(in srgb, var(--accent) 5%, transparent);
@@ -2416,18 +3206,30 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
               csrf: str, message: str = "", theme: str = "",
               suggest: bool = False, *, health: dict[str, dict] | None = None,
               breakers: dict[str, dict | None] | None = None,
-              is_error: bool = False, auth_enabled: bool = False) -> str:
+              is_error: bool = False, message_kind: str = "saved",
+              auth_enabled: bool = False) -> str:
     """API keys: write-only in the UI, encrypted at rest by secrets_store."""
     health = health or {}
     breakers = breakers or {}
+    source_labels = {"env": "Environment", ".env": ".env file", "infisical": "Infisical"}
+    if is_error and message_kind == "saved":
+        message_kind = "error"
 
     def row(spec: Spec) -> str:
         key_name = spec.env[0] if spec.env else ""
         info = status.get(key_name)
+        stored = bool(info and info.get("stored", True))
         if info:
-            if info.get("readable", True):
-                state = (f'<span class="kstate ok">set ···{escape(info["last4"])}</span>'
-                         f'<span class="ksub">{_human_age(time.time() - info["updated_at"])} ago</span>')
+            src = info.get("source", "saved")
+            if src != "saved":
+                tag = source_labels.get(src, src)
+                state = (f'<span class="kstate ok">Active ···{escape(info["last4"])}</span>'
+                         f'<span class="ktag">{escape(tag)}</span>')
+            elif info.get("readable", True):
+                age_txt = (f'{_human_age(time.time() - info["updated_at"])} ago · database'
+                           if info.get("updated_at") else "database")
+                state = (f'<span class="kstate ok">Saved ···{escape(info["last4"])}</span>'
+                         f'<span class="ksub">{escape(age_txt)}</span>')
             else:
                 state = (f'<span class="kstate off">unreadable ···{escape(info["last4"])}</span>'
                          f'<span class="kcool">re-save key (secret rotated)</span>')
@@ -2444,7 +3246,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
         remove = (f'<button class="kdel" name="action" value="delete" formnovalidate'
                   f' onclick="return confirm(\'Remove this key? The engine stops working '
                   f'until a new one is saved.\')"{disabled}>Remove</button>'
-                  if info else "")
+                  if stored else "")
         test_btn = '<button class="ktest" name="action" value="test" formnovalidate title="Run a live 1-result probe and clear any cooldown">Test</button>'
         return f"""<form class="krow" method="post" action="/settings/keys" autocomplete="off">
       <input type="hidden" name="csrf" value="{escape(csrf)}">
@@ -2463,14 +3265,27 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
     rows = "".join(row(s) for s in engines)
     banner = ""
     if not can_store:
-        banner = ('<p class="warn">Storage is disabled: no <code>TRIVET_SECRET_KEY</code> is set. '
-                  'Keys can still come from environment variables or a <code>.env</code> file.</p>')
-    msg_cls = "warn" if is_error else "ok-msg"
-    msg = f'<p class="{msg_cls}">{escape(message)}</p>' if message else ""
+        banner = (
+            '<div class="warn" role="status">'
+            '<p>Storage is disabled: no <code>TRIVET_SECRET_KEY</code> is set. '
+            'Keys can still come from environment variables or a <code>.env</code> file. '
+            'To enable saving keys here, generate a secret and restart Trivet:</p>'
+            '<pre class="cmd"><code>export TRIVET_SECRET_KEY="$(python3 -c \'import secrets; print(secrets.token_urlsafe(32))\')"</code></pre>'
+            '</div>'
+        )
+    if message:
+        if message_kind == "error":
+            msg = f'<p class="err-msg" role="alert">{escape(message)}</p>'
+        elif message_kind == "removed":
+            msg = f'<p class="rm-msg" role="status">{escape(message)}</p>'
+        else:
+            msg = f'<p class="ok-msg" role="status">{escape(message)}</p>'
+    else:
+        msg = ""
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  {_nav(auth_enabled)}
+  {_nav("/settings/keys", auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("keys")}
@@ -2486,27 +3301,41 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
 </div></div>"""
     extra = """
 .keys{display:flex;flex-direction:column;gap:10px;margin-top:12px}
-.krow{display:grid;grid-template-columns:1.1fr .9fr 1.4fr auto;gap:10px;align-items:center;
+.krow{display:grid;grid-template-columns:1.1fr .95fr 1.35fr auto;gap:10px;align-items:center;
   border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0}
 .kname{display:flex;flex-direction:column;gap:2px}
 .ksub{color:var(--muted);font-size:11px;font-family:ui-monospace,SFMono-Regular,monospace}
 .kstate-cell{display:flex;flex-direction:column;gap:2px}
 .kstate{font-size:12.5px;font-variant-numeric:tabular-nums}
-.kstate.ok{color:var(--fg)}
+.kstate.ok{color:var(--fg);font-weight:500}
 .kstate.off{color:var(--muted)}
+.ktag{align-self:flex-start;font-size:10.5px;padding:1px 6px;border-radius:99px;
+  border:1px solid var(--line);background:var(--chip);color:var(--muted)}
 .kcool{color:var(--danger);font-size:11px;font-family:ui-monospace,SFMono-Regular,monospace}
 .kinput{width:100%;min-width:0;border:1px solid var(--line);border-radius:7px;
   background:var(--field);color:var(--fg);padding:7px 9px;font:inherit;font-size:13px;
   -webkit-text-security:disc}
+.kinput:disabled{opacity:.55;cursor:not-allowed}
 .kacts{display:flex;gap:6px}
 .krow button{border:1px solid var(--line);background:var(--chip);color:var(--fg);
   border-radius:7px;padding:6px 10px;font:inherit;font-size:12.5px;cursor:pointer}
+.krow button:disabled{opacity:.55;cursor:not-allowed}
 .krow button[value=save]{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}
-.kdel{color:var(--danger);border-color:color-mix(in srgb, var(--danger) 40%, transparent)}
-.warn{margin:10px 0 0;padding:9px 11px;border-left:2px solid #b45309;border-radius:0 8px 8px 0;
-  background:color-mix(in srgb, #b45309 10%, transparent);font-size:12.5px;color:var(--muted)}
-.ok-msg{margin:10px 0 0;padding:9px 11px;border-left:2px solid var(--accent);border-radius:0 8px 8px 0;
-  background:color-mix(in srgb, var(--accent) 8%, transparent);font-size:12.5px}
+.krow button.kdel{background:transparent;color:var(--danger);
+  border-color:color-mix(in srgb,var(--danger) 42%,transparent)}
+.krow button.kdel:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 10%,transparent)}
+.warn{margin:10px 0 0;padding:10px 12px;border-left:3px solid var(--warn);border-radius:0 8px 8px 0;
+  background:color-mix(in srgb,var(--warn) 10%,transparent);font-size:12.5px;color:var(--fg)}
+.warn p{margin:0}
+.warn .cmd{margin:8px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:7px;
+  background:var(--field);color:var(--fg);font:12px/1.4 ui-monospace,SFMono-Regular,monospace;
+  overflow-x:auto;user-select:all}
+.ok-msg{margin:10px 0 0;padding:9px 11px;border-left:3px solid var(--ok);border-radius:0 8px 8px 0;
+  background:color-mix(in srgb,var(--ok) 10%,transparent);font-size:12.5px;color:var(--fg)}
+.rm-msg{margin:10px 0 0;padding:9px 11px;border-left:3px solid var(--muted);border-radius:0 8px 8px 0;
+  background:var(--chip);font-size:12.5px;color:var(--fg)}
+.err-msg{margin:10px 0 0;padding:9px 11px;border-left:3px solid var(--danger);border-radius:0 8px 8px 0;
+  background:color-mix(in srgb,var(--danger) 10%,transparent);font-size:12.5px;color:var(--fg)}
 @media (max-width:640px){
   .krow{grid-template-columns:1fr;gap:8px}
   .kacts{justify-content:flex-start}
@@ -2567,7 +3396,7 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  {_nav(auth_enabled)}
+  {_nav("/settings/domains", auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("domains")}
@@ -2743,7 +3572,7 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  {_nav(auth_enabled)}
+  {_nav("/settings/capsules", auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("capsules")}
@@ -2878,7 +3707,7 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  {_nav(auth_enabled)}
+  {_nav("/settings/bangs", auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("bangs")}
@@ -2978,7 +3807,7 @@ def about(engines: list[Spec], theme: str = "", suggest: bool = False,
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
-  {_nav(auth_enabled, skip="about")}
+  {_nav("/about", auth_enabled)}
 </div></header>
 <div class="wrap"><div class="prefs">
   <h1>About <span class="sub" style="font-size:12px">{escape(VERSION)}</span></h1>
@@ -3012,13 +3841,5 @@ def opensearch_xml(base: str, suggest_url: str = "") -> str:
         '</OpenSearchDescription>'
     )
 
-
-OPENSEARCH = """<?xml version="1.0" encoding="UTF-8"?>
-<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
-  <ShortName>trivet</ShortName>
-  <Description>Trivet over agentic search indexes</Description>
-  <Url type="text/html" template="{base}/search?q={{searchTerms}}"/>
-  <InputEncoding>UTF-8</InputEncoding>
-</OpenSearchDescription>"""
 
 FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="#1a4fd6"><path d="M4 7H28L26 10H6Z"/><path d="M8 10H13L12 26H7Z"/><path d="M14 10H18V26H14Z"/><path d="M19 10H24L25 26H20Z"/></svg>"""

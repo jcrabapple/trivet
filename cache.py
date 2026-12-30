@@ -19,7 +19,7 @@ from typing import Any
 
 import db
 
-CACHE_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+CACHE_PATH = db.db_path()
 CACHE_DIR = os.path.dirname(CACHE_PATH)
 TTL_SECONDS = int(os.environ.get("TRIVET_CACHE_TTL", "900"))        # 15 min
 NEWS_TTL_SECONDS = int(os.environ.get("TRIVET_NEWS_CACHE_TTL", "300"))  # 5 min

@@ -78,7 +78,7 @@ def _candidate_secrets() -> list[str]:
 def save(name: str, value: str) -> None:
     value = (value or "").strip()
     if len(value) < 8:
-        raise ValueError("Key looks too short to be real.")
+        raise ValueError("Key looks too short to be real. Paste the full API key from your provider and click Save.")
     nonce = os.urandom(12)
     ct = _aead().encrypt(nonce, value.encode(), name.encode())
     with _conn() as conn:
