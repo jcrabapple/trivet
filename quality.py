@@ -24,14 +24,14 @@ from urllib.parse import urlsplit
 LISTICLE_RE = re.compile(
     r"\b(\d{1,2}\s+(best|top|greatest|must-have|essential)|"
     r"(best|top)\s+\d{1,2}\b|"
-    r"\b(top|best)\s+\w+(\s+\w+){0,4}\s+(of|for|in)\s+(20\d\d|android|ios|linux|windows|mac)|"
-    r"\b(best|top)\s+\w+(\s+\w+){0,3}\b)",
+    r"(top|best)\s+(?!practices?\b|effort\b|command\b|level\b|property\b|results?\b)\w+(?:\s+\w+){0,4}\s+(?:of|for|in)\s+(?:20\d\d|android|ios|linux|windows|mac)\b|"
+    r"(best|top)\s+(?!practices?\b|effort\b|command\b|level\b|property\b|results?\b|answers?\b)\w+(?:\s+\w+){0,2}\s+(?:apps|tools|browsers|vpns|phones|laptops|services|alternatives|picks|options|software|extensions)\b)",
     re.I)
 YEAR_IN_TITLE_RE = re.compile(r"\b20\d\d\b")
 RANKING_WORDS_RE = re.compile(r"\b(ranked|reviewed|comparison|picks|roundup|tested|compared)\b", re.I)
 GUIDE_SPAM_RE = re.compile(
-    r"\b(ultimate|complete|definitive|everything you need to know|"
-    r"the only \w+ (you need|guide)|beginners? guide|cheat sheet|"
+    r"\b(ultimate\s+guide|complete\s+guide|definitive\s+guide|everything you need to know|"
+    r"the only \w+ (you need|guide)|beginners? guide|"
     r"buying guide|best picks|expert picks|we tested)\b", re.I)
 AFFILIATE_RE = re.compile(
     r"\b(we may earn|affiliate|commission|sponsored|partner links|"
@@ -100,7 +100,7 @@ def boilerplate_score(snippet: str, title: str) -> float:
     return min(1.0, hits * 0.4)
 
 
-SLUG_LISTICLE_RE = re.compile(r"(best|top|ranked|reviewed)[-_]", re.I)
+SLUG_LISTICLE_RE = re.compile(r"(?:^|[-_])(best|top|ranked|reviewed)[-_]", re.I)
 
 
 def seo_penalty(title: str, url: str, snippet: str, publisher_trust: float) -> SeoFeatures:

@@ -19,37 +19,23 @@ Redis: one user, one process.
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import sqlite3
 import time
 from typing import Any, Iterable
 
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
 
-# Prior CTR and pseudo-count for smoothing: a domain with 1 impression should not
-# swing between 0% and 100%. 0.35/~8 matches the click-through rate of a decent
-# first-page result, so new domains start neutral-ish rather than punished.
+# Prior CTR and pseudo-count for examination-weighted smoothing: a domain with
+# 1 impression should not swing between 0% and 100%.
 PRIOR_CTR = 0.35
 PRIOR_WEIGHT = 8.0
+MAX_EVAL_BOOKMARKS = 500
+_LOG_COUNT = 0
 
 
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
-
-def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    _harden(conn, DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=3000")
-    conn.executescript("""
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS impressions (
             impression_id TEXT NOT NULL,
             ts REAL NOT NULL,
@@ -63,9 +49,11 @@ def _conn() -> sqlite3.Connection:
             features TEXT NOT NULL,
             is_test INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (impression_id, position)
-        );
-        CREATE INDEX IF NOT EXISTS idx_imp_ts ON impressions(ts);
-        CREATE INDEX IF NOT EXISTS idx_imp_query ON impressions(query);
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_imp_ts ON impressions(ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_imp_query ON impressions(query)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_imp_dom ON impressions(is_test, domain)")
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS clicks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts REAL NOT NULL,
@@ -74,10 +62,20 @@ def _conn() -> sqlite3.Connection:
             url TEXT NOT NULL,
             is_test INTEGER NOT NULL DEFAULT 0,
             UNIQUE (impression_id, position)
-        );
-        CREATE INDEX IF NOT EXISTS idx_click_imp ON clicks(impression_id);
-    """)
-    return conn
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_click_imp ON clicks(impression_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_click_ts ON clicks(ts)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS eval_bookmarks (
+            query      TEXT PRIMARY KEY,
+            expected   TEXT NOT NULL,
+            notes      TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL
+        )""")
+
+
+def _conn():
+    return db.open_db("feedback", _init_schema, busy_ms=3000)
 
 
 def new_impression_id() -> str:
@@ -104,6 +102,7 @@ def log_impression(impression_id: str, query: str, ranker: str, engines: Iterabl
     `hits` are ranking.Ranked objects so each row keeps its feature vector: that is
     what makes offline replay possible later without paying the engines again.
     """
+    global _LOG_COUNT
     rows = []
     now = time.time()
     for offset, item in enumerate(hits):
@@ -114,27 +113,32 @@ def log_impression(impression_id: str, query: str, ranker: str, engines: Iterabl
                      1 if is_test else 0))
     if not rows:
         return
+    _LOG_COUNT += 1
     try:
         with _conn() as conn:
             conn.executemany(
                 "INSERT OR REPLACE INTO impressions (impression_id, ts, query, ranker, engines,"
                 " position, url, domain, score, features, is_test)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
-            _prune(conn)
+            if _LOG_COUNT % 25 == 0:
+                _prune(conn)
     except sqlite3.Error:
         pass   # telemetry must never break a search
 
 
 def log_click(impression_id: str, position: int, url: str, is_test: bool = False) -> bool:
+    """Record a click only when a matching impression row exists."""
     try:
         with _conn() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO clicks (ts, impression_id, position, url, is_test)"
-                " VALUES (?,?,?,?,?)", (time.time(), impression_id, position, url,
-                                        1 if is_test else 0))
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO clicks (ts, impression_id, position, url, is_test) "
+                "SELECT ?, i.impression_id, i.position, ?, ? FROM impressions i "
+                "WHERE i.impression_id = ? AND i.position = ?",
+                (time.time(), url, 1 if is_test else 0, impression_id, position),
+            )
+            return cur.rowcount > 0
     except sqlite3.Error:
         return False
-    return True
 
 
 # ------------------------------------------------------------------- aggregation
@@ -156,73 +160,207 @@ def position_report(include_test: bool = False) -> list[dict[str, Any]]:
                SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
         FROM impressions i
         LEFT JOIN clicks c
-          ON c.impression_id = i.impression_id AND c.position = i.position
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
         {flt}
         GROUP BY i.position ORDER BY i.position
     """
-    with _conn() as conn:
-        return [{"position": p, "impressions": n, "clicks": c,
-                 "ctr": (c / n) if n else 0.0,
-                 "exam": round(examination_probability(p), 3)}
-                for p, n, c in conn.execute(q)]
+    try:
+        with _conn() as conn:
+            return [{"position": p, "impressions": n, "clicks": c,
+                     "ctr": (c / n) if n else 0.0,
+                     "exam": round(examination_probability(p), 3)}
+                    for p, n, c in conn.execute(q)]
+    except sqlite3.Error:
+        return []
 
 
 def domain_report(include_test: bool = False) -> list[dict[str, Any]]:
-    """Smoothed CTR per domain, plus the item-level counts behind it.
+    """Examination-weighted smoothed CTR per domain, plus raw counts behind it.
 
-    Per-URL CTR is unusable here (one user, a few hundred URLs); per-domain is the
-    lowest granularity that accumulates signal, which is exactly Metarank's
-    field-scoped-rate point applied to search instead of products.
+    Weighting impressions by `examination_probability(position)` avoids punishing
+    unexamined results shown at positions 6–10 while rewarding clicks on lower ranks.
     """
     flt = "" if include_test else "WHERE i.is_test = 0"
     q = f"""
         SELECT i.domain,
                COUNT(*) AS impressions,
+               SUM(1.0 / (1.0 + 0.85 * MAX(0, i.position - 1))) AS eff_impressions,
                SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
         FROM impressions i
         LEFT JOIN clicks c
-          ON c.impression_id = i.impression_id AND c.position = i.position
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
         {flt}
         GROUP BY i.domain
         ORDER BY impressions DESC
     """
     out = []
-    with _conn() as conn:
-        for domain, impressions, clicks in conn.execute(q):
-            smoothed = ((clicks or 0) + PRIOR_CTR * PRIOR_WEIGHT) / (impressions + PRIOR_WEIGHT)
-            out.append({"domain": domain, "impressions": impressions,
-                        "clicks": clicks or 0,
-                        "ctr": round((clicks or 0) / impressions, 3) if impressions else 0.0,
-                        "smoothed_ctr": round(smoothed, 3)})
+    try:
+        with _conn() as conn:
+            for domain, impressions, eff_impr, clicks in conn.execute(q):
+                c = clicks or 0
+                eff = float(eff_impr or 0.0)
+                smoothed = min(1.0, (c + PRIOR_CTR * PRIOR_WEIGHT) / (eff + PRIOR_WEIGHT))
+                out.append({"domain": domain, "impressions": impressions,
+                            "eff_impressions": round(eff, 2),
+                            "clicks": c,
+                            "ctr": round(c / impressions, 3) if impressions else 0.0,
+                            "smoothed_ctr": round(smoothed, 3)})
+    except sqlite3.Error:
+        return []
     return out
 
 
 def totals(include_test: bool = False) -> dict[str, int]:
     flt = "" if include_test else "WHERE is_test = 0"   # single-table queries
-    with _conn() as conn:
-        impressions = conn.execute(
-            f"SELECT COUNT(*) FROM impressions {flt}").fetchone()[0]
-        clicks = conn.execute(f"SELECT COUNT(*) FROM clicks {flt}").fetchone()[0]
-        sessions = conn.execute(
-            f"SELECT COUNT(DISTINCT impression_id) FROM impressions {flt}").fetchone()[0]
-    return {"impressions": impressions, "clicks": clicks, "pages": sessions}
+    try:
+        with _conn() as conn:
+            impressions = conn.execute(
+                f"SELECT COUNT(*) FROM impressions {flt}").fetchone()[0]
+            clicks = conn.execute(f"SELECT COUNT(*) FROM clicks {flt}").fetchone()[0]
+            sessions = conn.execute(
+                f"SELECT COUNT(DISTINCT impression_id) FROM impressions {flt}").fetchone()[0]
+        return {"impressions": impressions, "clicks": clicks, "pages": sessions}
+    except sqlite3.Error:
+        return {"impressions": 0, "clicks": 0, "pages": 0}
 
 
 def load_replay_set(include_test: bool = False) -> list[dict[str, Any]]:
     """Impressions grouped per page, with the clicked positions for that page."""
-    flt = "" if include_test else "WHERE i.is_test = 0"
+    flt = "" if include_test else "AND i.is_test = 0"
     pages: dict[str, dict[str, Any]] = {}
-    with _conn() as conn:
-        for (iid, query, ranker, pos, url, domain, features) in conn.execute(
-                f"SELECT impression_id, query, ranker, position, url, domain, features "
-                f"FROM impressions i {flt} ORDER BY impression_id, position"):
-            page = pages.setdefault(iid, {"id": iid, "query": query, "ranker": ranker,
-                                          "items": [], "clicked": set()})
-            page["items"].append({"position": pos, "url": url, "domain": domain,
-                                  "features": json.loads(features)})
-        for (iid, pos) in conn.execute(
-                f"SELECT impression_id, position FROM clicks c "
-                f"{'WHERE is_test = 0' if not include_test else ''}"):
-            if iid in pages:
-                pages[iid]["clicked"].add(pos)
+    try:
+        with _conn() as conn:
+            for (iid, query, ranker, pos, url, domain, features) in conn.execute(
+                    f"SELECT i.impression_id, i.query, i.ranker, i.position, i.url, i.domain, i.features "
+                    f"FROM impressions i WHERE i.impression_id IN "
+                    f"(SELECT DISTINCT impression_id FROM clicks {'WHERE is_test = 0' if not include_test else ''}) "
+                    f"{flt} ORDER BY i.impression_id, i.position"):
+                try:
+                    feats = json.loads(features)
+                except ValueError:
+                    feats = {}
+                page = pages.setdefault(iid, {"id": iid, "query": query, "ranker": ranker,
+                                              "items": [], "clicked": set()})
+                page["items"].append({"position": pos, "url": url, "domain": domain,
+                                      "features": feats})
+            for (iid, pos) in conn.execute(
+                    f"SELECT impression_id, position FROM clicks c "
+                    f"{'WHERE is_test = 0' if not include_test else ''}"):
+                if iid in pages:
+                    pages[iid]["clicked"].add(pos)
+    except sqlite3.Error:
+        return []
     return [p for p in pages.values() if p["clicked"]]
+
+
+def zero_click_queries(limit: int = 20, include_test: bool = False) -> list[dict[str, Any]]:
+    """Recent queries that produced impressions without any recorded clicks."""
+    flt = "" if include_test else "WHERE i.is_test = 0"
+    q = f"""
+        SELECT i.query,
+               COUNT(DISTINCT i.impression_id) AS pages,
+               MAX(i.ts) AS last_ts,
+               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+        FROM impressions i
+        LEFT JOIN clicks c
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+        {flt}
+        GROUP BY i.query
+        HAVING clicks = 0
+        ORDER BY last_ts DESC
+        LIMIT ?
+    """
+    try:
+        with _conn() as conn:
+            rows = conn.execute(q, (max(1, min(100, limit)),)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [{"query": qry, "pages": int(pages), "last_ts": float(ts)}
+            for qry, pages, ts, _ in rows]
+
+
+def domain_affinity(min_impressions: int = 3, include_test: bool = False) -> dict[str, float]:
+    """Bounded per-domain click affinity delta from examination-weighted smoothed CTR."""
+    out: dict[str, float] = {}
+    try:
+        rows = domain_report(include_test=include_test)
+    except sqlite3.Error:
+        return out
+    for r in rows:
+        impr = r["impressions"]
+        eff = float(r.get("eff_impressions", impr))
+        clicks = r["clicks"]
+        if impr < min_impressions:
+            continue
+        delta = (r["smoothed_ctr"] - PRIOR_CTR) * 0.45
+        if delta > 0 and clicks >= 1:
+            out[r["domain"]] = round(min(0.12, delta), 4)
+        elif delta < 0 and clicks == 0 and impr >= max(5, min_impressions) and eff >= 3.0:
+            out[r["domain"]] = round(max(-0.08, delta), 4)
+    return out
+
+
+# --------------------------------------------------------------- eval bookmarks
+def save_eval_query(query: str, expected: list[str], notes: str = "") -> dict[str, Any]:
+    q = " ".join((query or "").split())[:240]
+    if not q:
+        raise ValueError("Query is required.")
+    clean_exp = [s.strip() for s in expected if isinstance(s, str) and s.strip()][:10]
+    if not clean_exp:
+        raise ValueError("Provide at least one expected URL or substring.")
+    clean_notes = " ".join((notes or "").split())[:240]
+    now = time.time()
+    try:
+        with _conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO eval_bookmarks (query, expected, notes, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (q, json.dumps(clean_exp), clean_notes, now),
+            )
+            conn.execute(
+                "DELETE FROM eval_bookmarks WHERE query NOT IN "
+                "(SELECT query FROM eval_bookmarks ORDER BY updated_at DESC LIMIT ?)",
+                (MAX_EVAL_BOOKMARKS,),
+            )
+    except sqlite3.Error as exc:
+        raise ValueError(f"Could not save eval bookmark ({type(exc).__name__}).") from exc
+    return {"query": q, "expected": clean_exp, "notes": clean_notes, "updated_at": now}
+
+
+def list_eval_queries() -> list[dict[str, Any]]:
+    try:
+        with _conn() as conn:
+            rows = conn.execute(
+                "SELECT query, expected, notes, updated_at FROM eval_bookmarks ORDER BY updated_at DESC"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    out: list[dict[str, Any]] = []
+    for q, exp_raw, notes, ts in rows:
+        try:
+            exp = [str(x) for x in json.loads(exp_raw) if isinstance(x, str)]
+        except ValueError:
+            exp = []
+        out.append({"query": q, "expected": exp, "notes": notes or "", "updated_at": ts})
+    return out
+
+
+def delete_eval_query(query: str) -> bool:
+    q = " ".join((query or "").split())[:240]
+    if not q:
+        return False
+    try:
+        with _conn() as conn:
+            cur = conn.execute("DELETE FROM eval_bookmarks WHERE query = ?", (q,))
+            return cur.rowcount > 0
+    except sqlite3.Error:
+        return False
+
+
+def export_eval_json() -> str:
+    rows = [
+        {"query": r["query"], "expected": r["expected"],
+         **({"notes": r["notes"]} if r["notes"] else {})}
+        for r in list_eval_queries()
+    ]
+    return json.dumps(rows, indent=2) + "\n"
