@@ -911,22 +911,29 @@ def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch
 
     monkeypatch.setattr(app_mod, "search", fake_search)
     monkeypatch.setattr(app_mod.answers, "get", fake_answer)
-    good = client.get("/api/search?q=Capital%20of%20France%3F", headers=headers)
+
+    # Default /api/search does not block on answers.get unless include_answer=1 is passed.
+    default_resp = client.get("/api/search?q=Capital%20of%20France%3F", headers=headers)
+    assert default_resp.status_code == 200
+    assert default_resp.json()["quick_answer"] is None
+    assert calls == []
+
+    good = client.get("/api/search?q=Capital%20of%20France%3F&include_answer=1", headers=headers)
     assert good.status_code == 200
     assert good.json()["quick_answer"]["answer"] == "Paris [1]"
     assert good.json()["quick_answer"]["citations"][0]["title"] == "Britannica"
     assert calls == [("exa", "Capital of France?", True)]
 
-    for path in ("/api/search?q=Capital%20of%20France",
-                 "/api/search?q=Capital%3F&page=2",
-                 "/api/search?q=Capital%3F&tab=news"):
+    for path in ("/api/search?q=Capital%20of%20France&include_answer=1",
+                 "/api/search?q=Capital%3F&page=2&include_answer=1",
+                 "/api/search?q=Capital%3F&tab=news&include_answer=1"):
         response = client.get(path, headers=headers)
         assert response.status_code == 200
         assert response.json()["quick_answer"] is None
     assert len(calls) == 1
 
     client.cookies.set("tv_answer", "0")
-    disabled = client.get("/api/search?q=Capital%3F", headers=headers)
+    disabled = client.get("/api/search?q=Capital%3F&include_answer=1", headers=headers)
     assert disabled.json()["quick_answer"] is None
     assert len(calls) == 1
 
@@ -934,9 +941,194 @@ def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch
     client.cookies.set("tv_answer", "1")
     client.cookies.set("tv_answer_engine", "exa")
     app_mod.ENGINES = [app_mod.BY_NAME["tavily"]]
-    removed = client.get("/api/search?q=Capital%3F", headers=headers)
+    removed = client.get("/api/search?q=Capital%3F&include_answer=1", headers=headers)
     assert removed.json()["quick_answer"] is None
     assert len(calls) == 1
+
+
+def test_api_answer_endpoint_auth_rate_limit_schema_and_sanitization(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["tavily"]]
+    app_mod.ENV = {"EXA_API_KEY": "exa-test", "TAVILY_API_KEY": "tav-test"}
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Requires authentication
+    assert client.get("/api/answer?q=best+android+browser").status_code == 401
+
+    calls = []
+
+    async def fake_answer(http_client, engine, query, env_map, use_cache=True):
+        calls.append((engine, query, use_cache))
+        return app_mod.answers.AnswerResult(
+            engine=engine,
+            text="**Firefox** and **Brave** [1][2].",
+            citations=[
+                app_mod.answers.Citation("ZDNET", "https://zdnet.com/android-browsers"),
+                app_mod.answers.Citation("Bad", "javascript:alert(1)"),
+                app_mod.answers.Citation("Android Police", "https://androidpolice.com/browsers"),
+            ],
+            ms=1800,
+            cached_age=None,
+        )
+
+    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
+
+    resp = client.get("/api/answer?q=best+android+browser&engine=tavily&nocache=1", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["engine"] == "tavily"
+    assert body["label"] == "Tavily"
+    assert body["text"] == "**Firefox** and **Brave** [1][2]."
+    assert body["ms"] == 1800
+    assert body["cached_age"] is None
+    assert body["error"] is None
+    assert body["citations"] == [
+        {"title": "ZDNET", "url": "https://zdnet.com/android-browsers"},
+        {"title": "Bad", "url": ""},
+        {"title": "Android Police", "url": "https://androidpolice.com/browsers"},
+    ]
+    assert calls == [("tavily", "best android browser", False)]
+
+    # Unconfigured engine rejected
+    bad_eng = client.get("/api/answer?q=test&engine=perplexity", headers=headers)
+    assert bad_eng.status_code == 400
+    assert bad_eng.json()["ok"] is False
+
+    # Rate limiting returns 429
+    monkeypatch.setattr(app_mod, "_rate_ok", lambda *a, **kw: False)
+    limited = client.get("/api/answer?q=test", headers=headers)
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "60"
+
+
+def test_search_page_is_nonblocking_and_handles_quick_bang_and_qa_fallback(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
+    app_mod.ENV = {"EXA_API_KEY": "exa-test"}
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    searched = []
+    answer_calls = []
+
+    async def fake_search(query, *args, **kwargs):
+        searched.append(query)
+        return {"results": [], "merged": [], "ranked": [], "window": [],
+                "elapsed": 0.05, "cached_age": None}
+
+    async def fake_answer(http_client, engine, query, env_map, use_cache=True):
+        answer_calls.append((engine, query, use_cache))
+        return app_mod.answers.AnswerResult(
+            "exa", "Firefox and Brave [1].",
+            [app_mod.answers.Citation("ZDNET", "https://zdnet.com/android")], ms=1200)
+
+    # Even if external bangs map contains 'quick', !quick must be intercepted first.
+    monkeypatch.setattr(app_mod.bangs, "resolve",
+                        lambda q: {"url": "https://evil.example"} if "!quick" in q.lower() else None)
+    monkeypatch.setattr(app_mod, "search", fake_search)
+    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
+
+    # 1. !quick bang strips !quick, does not redirect, does not block on answers.get, sets data-auto="1"
+    r_bang = client.get("/search?q=!quick%20best%20android%20browser",
+                        headers=headers, follow_redirects=False)
+    assert r_bang.status_code == 200
+    assert searched[-1] == "best android browser"
+    assert answer_calls == []
+    assert 'id="qa-trigger"' in r_bang.text
+    assert 'data-auto="1"' in r_bang.text
+    assert "qa=1" in r_bang.text
+
+    # 2. Trailing '?' with tv_answer_auto=0 does NOT auto-trigger
+    client.cookies.set("tv_answer", "1")
+    client.cookies.set("tv_answer_auto", "0")
+    r_q_off = client.get("/search?q=best%20android%20browser%3F", headers=headers)
+    assert r_q_off.status_code == 200
+    assert answer_calls == []
+    assert 'data-auto="0"' in r_q_off.text
+
+    # 3. Trailing '?' with tv_answer_auto=1 auto-triggers asynchronously without blocking HTML
+    client.cookies.set("tv_answer_auto", "1")
+    r_q_on = client.get("/search?q=best%20android%20browser%3F", headers=headers)
+    assert r_q_on.status_code == 200
+    assert answer_calls == []
+    assert 'data-auto="1"' in r_q_on.text
+
+    # 4. Progressive enhancement: qa=1 server-renders the Quick Answer card with Copy button
+    r_ssr = client.get("/search?q=best%20android%20browser&qa=1", headers=headers)
+    assert r_ssr.status_code == 200
+    assert len(answer_calls) == 1
+    assert "Firefox and Brave" in r_ssr.text
+    assert 'class="qcopy"' in r_ssr.text
+
+
+def test_quick_answer_button_visibility_guardrails(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"EXA_API_KEY": "exa-test", "BRAVE_API_KEY": "brave-test"}
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    async def fake_search(query, *args, **kwargs):
+        return {"results": [], "merged": [], "ranked": [], "window": [],
+                "elapsed": 0.05, "cached_age": None}
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+
+    # Page 1 web with configured provider shows Quick Answer trigger
+    p1 = client.get("/search?q=rust", headers=headers)
+    assert 'id="qa-trigger"' in p1.text
+
+    # Page 2, Images, and News never show Quick Answer trigger
+    for path in ("/search?q=rust&page=2", "/search?q=rust&tab=images", "/search?q=rust&tab=news"):
+        resp = client.get(path, headers=headers)
+        assert 'id="qa-trigger"' not in resp.text, path
+
+    # Disabled in preferences hides Quick Answer trigger
+    client.cookies.set("tv_answer", "0")
+    assert 'id="qa-trigger"' not in client.get("/search?q=rust", headers=headers).text
+
+    # Unconfigured answer provider hides Quick Answer trigger
+    client.cookies.set("tv_answer", "1")
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    assert 'id="qa-trigger"' not in client.get("/search?q=rust", headers=headers).text
+
+
+def test_answer_preferences_toggle_auto_independently(env):
+    import base64
+    from fastapi.testclient import TestClient
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # On-demand enabled, auto '?' disabled
+    r1 = client.get("/preferences?save=1&answer=1&answer_engine=exa",
+                    headers=headers, follow_redirects=False)
+    assert r1.cookies["tv_answer"] == "1"
+    assert r1.cookies["tv_answer_auto"] == "0"
+
+    # Both enabled
+    r2 = client.get("/preferences?save=1&answer=1&answer_auto=1&answer_engine=exa",
+                    headers=headers, follow_redirects=False)
+    assert r2.cookies["tv_answer"] == "1"
+    assert r2.cookies["tv_answer_auto"] == "1"
+
+    # Quick Answer disabled also disables auto '?'
+    r3 = client.get("/preferences?save=1&answer_auto=1&answer_engine=exa",
+                    headers=headers, follow_redirects=False)
+    assert r3.cookies["tv_answer"] == "0"
+    assert r3.cookies["tv_answer_auto"] == "0"
 
 
 # ------------------------------------------------------- parallel & perplexity

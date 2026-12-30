@@ -14,6 +14,7 @@ import base64
 import binascii
 import hmac
 import os
+import re
 import sys
 import threading
 import time
@@ -187,6 +188,17 @@ def _suggest_enabled(request: Request) -> bool:
     return _serper_available() and _cookie(request, "suggest", "1") == "1"
 
 
+QUICK_BANG = re.compile(r"(?:^|\s)!quick(?=\s|$)", re.I)
+
+
+def _strip_quick_bang(query: str) -> tuple[str, bool]:
+    """Intercept `!quick` before external bang redirects and return (cleaned, matched)."""
+    if not QUICK_BANG.search(query):
+        return query, False
+    cleaned = " ".join(QUICK_BANG.sub(" ", query).split())
+    return cleaned, True
+
+
 def _answer_specs() -> list:
     return answers.available(ENGINES)
 
@@ -204,13 +216,34 @@ def _answer_engine(request: Request) -> str:
 
 
 def _answer_enabled(request: Request) -> bool:
-    # Paid generation is opt-in and still requires the explicit trailing '?' trigger.
-    return bool(_answer_engine(request)) and _cookie(request, "answer", "0") == "1"
+    # On-demand Quick Answer (button, 'q' hotkey, !quick) is available whenever a
+    # provider is configured unless explicitly turned off in Preferences.
+    return bool(_answer_engine(request)) and _cookie(request, "answer", "1") == "1"
+
+
+def _answer_auto(request: Request) -> bool:
+    # Automatic trailing '?' triggering is opt-in, separate from on-demand Quick Answer.
+    if not _answer_enabled(request):
+        return False
+    raw = _cookie(request, "answer_auto", "")
+    if raw in ("0", "1"):
+        return raw == "1"
+    # Backward compatibility: users who previously saved tv_answer=1 opted into '?'.
+    return _cookie(request, "answer", "") == "1"
 
 
 def _answer_wanted(request: Request, query: str, mode: str, page: int) -> bool:
-    return (mode == "web" and page == 1 and _answer_enabled(request)
+    return (mode == "web" and page == 1 and _answer_auto(request)
             and answers.triggered(query))
+
+
+def _sanitize_citations(citations: list) -> list[dict[str, str]]:
+    """Sanitize citation URLs server-side while preserving 1-based [n] alignment."""
+    out: list[dict[str, str]] = []
+    for c in citations:
+        safe = render._safe_href(c.url) if c.url else "#"
+        out.append({"title": c.title, "url": "" if safe == "#" else safe})
+    return out
 
 
 _TRUSTED_PROXIES = {"127.0.0.1", "::1"}
@@ -535,6 +568,7 @@ async def search_page(
     tab: str = Query("web"),
     nocache: int = Query(0),
     rank: str = Query("v1"),
+    qa: int = Query(0),
 ) -> HTMLResponse:
     q = q.strip()
     mode = tab if tab in ("images", "news") else "web"
@@ -548,6 +582,7 @@ async def search_page(
     if mode == "images":
         per_cur = per if per in IMAGE_PER_CHOICES else IMAGE_PER_DEFAULT
 
+    q, quick_bang = _strip_quick_bang(q)
     if not q:
         web_chosen = set(_pick_engines(request, None, pool=ENGINES))
         return HTMLResponse(render.home([s for s in ENGINES if s.name in web_chosen],
@@ -558,13 +593,16 @@ async def search_page(
     if bang:
         return RedirectResponse(bang["url"], status_code=302)
 
+    answer_engine = _answer_engine(request)
+    can_answer = mode == "web" and page == 1 and _answer_enabled(request)
+    auto_answer = can_answer and (quick_bang or _answer_wanted(request, q, mode, page))
     search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
                          use_cache=not nocache, ranker=rank,
                          deep_policy=_cookie(request, "deep", "auto"), mode=mode)
-    if _answer_wanted(request, q, mode, page):
+    if qa == 1 and can_answer:
         data, quick_answer = await asyncio.gather(
             search_coro,
-            answers.get(CLIENT, _answer_engine(request), q, ENV, use_cache=not nocache))
+            answers.get(CLIENT, answer_engine, q, ENV, use_cache=not nocache))
     else:
         data, quick_answer = await search_coro, None
     impression_id = feedback.new_impression_id() if mode == "web" else ""
@@ -574,6 +612,8 @@ async def search_page(
         feedback.log_impression(impression_id, q, rank, chosen,
                                 data["ranked"][(page - 1) * per_cur: page * per_cur],
                                 start_position=(page - 1) * per_cur + 1)
+    answer_spec = BY_NAME.get(answer_engine)
+    answer_label = answer_spec.label if answer_spec else answer_engine
     return HTMLResponse(render.results_page(
         q=q, hits=data["window"], page=page, per=per_cur,
         total_unique=len(data["merged"]), elapsed=data["elapsed"],
@@ -581,7 +621,9 @@ async def search_page(
         time_range=time_range, ss=ss_cur, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
-        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer))
+        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
+        can_answer=can_answer, auto_answer=auto_answer and quick_answer is None,
+        answer_engine=answer_engine, answer_label=answer_label))
 
 
 @app.get("/img")
@@ -647,7 +689,10 @@ async def preferences(request: Request) -> Response:
         if answer_engine not in answer_providers:
             answer_engine = _answer_engine(request)
         answer_on = params.get("answer") == "1" and answer_engine in answer_providers
+        answer_auto_on = params.get("answer_auto") == "1" and answer_on
         resp.set_cookie("tv_answer", "1" if answer_on else "0",
+                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+        resp.set_cookie("tv_answer_auto", "1" if answer_auto_on else "0",
                         max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
         resp.set_cookie("tv_answer_engine", answer_engine,
                         max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
@@ -667,6 +712,7 @@ async def preferences(request: Request) -> Response:
                                            suggest=_suggest_enabled(request),
                                            answer_engines=_answer_specs(),
                                            answer=_answer_enabled(request),
+                                           answer_auto=_answer_auto(request),
                                            answer_engine=_answer_engine(request)))
 
 
@@ -832,6 +878,55 @@ async def healthz() -> dict[str, Any]:
             "datasets": {"smallweb": smallweb.size(), "bangs": bangs.size()}}
 
 
+@app.get("/api/answer")
+async def api_answer(request: Request,
+                     q: str = Query(..., min_length=1, max_length=512),
+                     engine: str | None = Query(None),
+                     nocache: int = Query(0)) -> JSONResponse:
+    """Async grounded Quick Answer endpoint, decoupled from HTML/JSON search latency."""
+    if not _rate_ok(_session(request) or _client_ip(request)):
+        return JSONResponse({"ok": False, "engine": "", "label": "", "text": "",
+                             "citations": [], "ms": 0, "cached_age": None,
+                             "error": "rate limited"},
+                            status_code=429, headers={"Retry-After": "60"})
+    cleaned, _ = _strip_quick_bang(q.strip())
+    if not cleaned:
+        return JSONResponse({"ok": False, "engine": "", "label": "", "text": "",
+                             "citations": [], "ms": 0, "cached_age": None,
+                             "error": "empty query"},
+                            status_code=400)
+    configured = {s.name for s in _answer_specs()}
+    if engine is not None and engine.strip():
+        chosen = engine.strip().lower()
+        if chosen not in configured:
+            return JSONResponse({"ok": False, "engine": chosen, "label": chosen,
+                                 "text": "", "citations": [], "ms": 0,
+                                 "cached_age": None,
+                                 "error": "unsupported or unconfigured answer engine"},
+                                status_code=400)
+    else:
+        chosen = _answer_engine(request)
+        if not chosen or chosen not in configured:
+            return JSONResponse({"ok": False, "engine": "", "label": "",
+                                 "text": "", "citations": [], "ms": 0,
+                                 "cached_age": None,
+                                 "error": "no answer engine configured"},
+                                status_code=400)
+    res = await answers.get(CLIENT, chosen, cleaned, ENV, use_cache=not nocache)
+    spec = BY_NAME.get(res.engine)
+    label = spec.label if spec else res.engine
+    return JSONResponse({
+        "ok": res.ok,
+        "engine": res.engine,
+        "label": label,
+        "text": res.text,
+        "citations": _sanitize_citations(res.citations),
+        "ms": res.ms,
+        "cached_age": round(res.cached_age, 1) if res.cached_age is not None else None,
+        "error": res.error or None,
+    }, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/search")
 async def api_search(request: Request, q: str = Query(..., min_length=1, max_length=512),
                      page: int = Query(1, ge=1, le=20),
@@ -841,10 +936,14 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
                      tab: str = Query("web"),
                      nocache: int = Query(0),
                      rank: str = Query("v1"),
-                     explain: int = Query(0)) -> JSONResponse:
+                     explain: int = Query(0),
+                     include_answer: int = Query(0)) -> JSONResponse:
     if not _rate_ok(_session(request) or _client_ip(request)):
         return JSONResponse({"ok": False, "error": "rate limited"},
                             status_code=429, headers={"Retry-After": "60"})
+    q, quick_bang = _strip_quick_bang(q.strip())
+    if not q:
+        return JSONResponse({"ok": False, "error": "empty query"}, status_code=400)
     bang = bangs.resolve(q)
     if bang:
         return JSONResponse({"query": q, "bang": bang, "results": [],
@@ -857,7 +956,8 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
     search_coro = search(q, chosen, page, per, ss_cur, time_range,
                          use_cache=not nocache, ranker=rank,
                          deep_policy=_cookie(request, "deep", "auto"), mode=mode)
-    if _answer_wanted(request, q, mode, page):
+    if (include_answer == 1 and mode == "web" and page == 1
+            and _answer_enabled(request) and (quick_bang or answers.triggered(q))):
         data, quick_answer = await asyncio.gather(
             search_coro,
             answers.get(CLIENT, _answer_engine(request), q, ENV, use_cache=not nocache))

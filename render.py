@@ -114,10 +114,23 @@ header.top .nav a{color:var(--muted)}
 }
 html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   background:hsl(var(--h) 60% 60% / .16);border-color:hsl(var(--h) 60% 60% / .28)}
-.status{display:flex;justify-content:space-between;align-items:baseline;gap:12px;
+.status{display:flex;justify-content:space-between;align-items:center;gap:12px;
   color:var(--muted);font-size:12.5px;margin:14px 0 2px;flex-wrap:wrap}
+.status-left{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
 .status .count{color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;
   text-overflow:ellipsis}
+.qa-btn{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;
+  border-radius:99px;border:1px solid var(--line);background:var(--field);
+  color:var(--fg);font-size:11.5px;font-weight:500;line-height:1.5;
+  text-decoration:none;white-space:nowrap;cursor:pointer;
+  transition:border-color .12s,background .12s}
+.qa-btn:visited{color:var(--fg)}
+.qa-btn:hover,.qa-btn:focus-visible{border-color:color-mix(in srgb,var(--fg) 30%,var(--line));
+  background:var(--chip);text-decoration:none;outline:none}
+.qa-btn[aria-busy="true"]{opacity:.75;border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+.qa-btn kbd{font:400 10.5px/1.2 ui-sans-serif,system-ui,-apple-system,sans-serif;
+  padding:1px 4px;border-radius:4px;border:1px solid var(--line);
+  background:var(--chip);color:var(--muted)}
 .diag{margin:0;flex:0 0 auto}
 .diag summary{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
   color:var(--muted);font-size:12.5px;list-style:none;white-space:nowrap;
@@ -176,16 +189,37 @@ article.res:last-of-type{border-bottom:0}
   color:var(--accent);margin:0}
 .qengine{font-size:12px;color:var(--fg);font-weight:600}
 .qsep{color:var(--muted);font-size:12px}
-.qmeta{margin-left:auto;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.qmeta{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.qcopy{margin-left:auto;border:1px solid var(--line);background:var(--field);
+  color:var(--muted);border-radius:6px;padding:3px 10px;font:500 12px/1.3 inherit;
+  cursor:pointer;transition:border-color .12s,background .12s,color .12s}
+.qcopy:hover,.qcopy:focus-visible{border-color:color-mix(in srgb,var(--fg) 28%,var(--line));
+  background:var(--chip);color:var(--fg);outline:none}
 .qbody{font-size:15px;line-height:1.62}
 .qbody p{margin:0 0 10px}.qbody p:last-child{margin-bottom:0}
 .qbody a{text-decoration:underline;text-underline-offset:2px}
 .qcite{font-size:11px;font-weight:700;line-height:0;margin-left:2px;white-space:nowrap}
 .qcluster{white-space:nowrap}
 .qcite a{text-decoration:none;padding:0 1px;color:var(--link)}
+.qerror-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .qerror{font-size:13px;color:var(--muted);margin:0}
+.qretry{border:1px solid var(--line);background:var(--field);color:var(--fg);
+  border-radius:6px;padding:4px 10px;font:500 12px/1.3 inherit;cursor:pointer;
+  white-space:nowrap;transition:border-color .12s,background .12s,color .12s}
+.qretry:hover,.qretry:focus-visible{border-color:var(--accent);color:var(--accent);
+  background:var(--chip);outline:none}
+.qloading{display:flex;align-items:center;gap:9px;font-size:13.5px;color:var(--muted);padding:2px 0}
+.qspin{width:13px;height:13px;border-radius:50%;
+  border:2px solid color-mix(in srgb,var(--accent) 25%,var(--line));
+  border-top-color:var(--accent);flex:0 0 auto;animation:qspin .8s linear infinite}
+@keyframes qspin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.qspin{animation:none;border-color:var(--accent)}}
 .qsources{margin-top:11px;border-top:1px solid var(--line);padding-top:8px;font-size:12px}
-.qsources summary{cursor:pointer;color:var(--muted);min-height:28px;padding:4px 0;font-weight:500}
+.qsources summary{cursor:pointer;color:var(--muted);min-height:28px;padding:4px 0;
+  font-weight:500;list-style:none;display:inline-flex;align-items:center;gap:5px}
+.qsources summary::-webkit-details-marker{display:none}
+.qsources summary::after{content:"▾";font-size:11px;transition:transform .12s}
+.qsources[open] summary::after{transform:rotate(180deg)}
 .qsources summary:hover{color:var(--fg);text-decoration:underline;text-underline-offset:3px}
 .qsources ol{margin:6px 0 0;padding-left:22px}
 .qsources li{margin:4px 0;padding-left:2px}
@@ -274,6 +308,8 @@ footer a{color:var(--muted)}
     padding:11px 44px 11px 16px;border-radius:22px}
   header.top form.search button{width:38px;height:38px}
   .status{margin:10px 0 0;font-size:12px;gap:8px;flex-wrap:nowrap}
+  .status-left{gap:7px;flex-wrap:nowrap}
+  .qa-btn kbd{display:none}
   .diag summary{font-size:12px;gap:5px}
   /* the word costs the count its space on a phone; the + still opens the panel */
   .diag .dtxt{display:none}
@@ -485,6 +521,360 @@ AUTOSUGGEST_JS = r"""
 """
 
 
+QUICK_ANSWER_JS = r"""
+(() => {
+  const safeUrl = (url) => {
+    if (typeof url !== 'string') return '';
+    try {
+      const parsed = new URL(url, window.location.origin);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : '';
+    } catch {
+      return '';
+    }
+  };
+
+  const humanAge = (seconds) => {
+    if (seconds < 10) return 'just now';
+    if (seconds < 60) return `${Math.floor(seconds)}s ago`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+    if (seconds < 172800) return `${Math.floor(seconds / 3600)}h ago`;
+    return `${Math.floor(seconds / 86400)}d ago`;
+  };
+
+  const copyCardText = (card) => {
+    const body = card.querySelector('.qbody');
+    if (!body) return '';
+    const paragraphs = Array.from(body.querySelectorAll('p'))
+      .map(p => (p.innerText || p.textContent || '').trim())
+      .filter(Boolean);
+    const text = paragraphs.length ? paragraphs.join('\n\n') : (body.innerText || body.textContent || '').trim();
+    const urls = [];
+    const seen = new Set();
+    for (const a of card.querySelectorAll('.qsources ol li a[href]')) {
+      const href = a.getAttribute('href') || '';
+      if (href && !seen.has(href)) {
+        seen.add(href);
+        urls.push(href);
+      }
+    }
+    return urls.length ? `${text}\n\nSources:\n${urls.join('\n')}` : text;
+  };
+
+  const writeClipboard = (text) => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        resolve();
+      } catch (err) {
+        reject(err);
+      } finally {
+        ta.remove();
+      }
+    });
+  };
+
+  document.addEventListener('click', (event) => {
+    const btn = event.target.closest && event.target.closest('.qcopy');
+    if (!btn) return;
+    const card = btn.closest('.quick');
+    if (!card) return;
+    const payload = copyCardText(card);
+    if (!payload) return;
+    writeClipboard(payload).then(() => {
+      btn.textContent = 'Copied';
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+    }).catch(() => {
+      btn.textContent = 'Copy failed';
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+    });
+  });
+
+  const trigger = document.getElementById('qa-trigger');
+  const slot = document.getElementById('qa-slot');
+  if (!trigger || !slot) return;
+
+  const newTab = trigger.dataset.newTab === '1';
+  const defaultLabel = trigger.dataset.label || trigger.dataset.engine || 'Quick Answer';
+  const tokenRe = /\[([^\]\n]{1,300})\]\((https?:\/\/[^\s)]+)\)|((?:\[\d{1,2}\])+)|(\*\*[^*\n]{1,300}\*\*)/g;
+
+  let inFlight = false;
+  let controller = null;
+  let ticket = 0;
+  let loaded = Boolean(slot.querySelector('.quick .qbody'));
+
+  const abort = () => {
+    ticket++;
+    if (controller) controller.abort();
+    controller = null;
+    inFlight = false;
+    trigger.removeAttribute('aria-busy');
+  };
+  window.addEventListener('pagehide', abort);
+
+  const appendTextWithBreaks = (parent, text) => {
+    const lines = text.split('\n');
+    lines.forEach((line, i) => {
+      if (i > 0) parent.appendChild(document.createElement('br'));
+      if (line) parent.appendChild(document.createTextNode(line));
+    });
+  };
+
+  const renderInline = (parent, text, citations) => {
+    tokenRe.lastIndex = 0;
+    let pos = 0;
+    let match;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > pos) {
+        appendTextWithBreaks(parent, text.slice(pos, match.index));
+      }
+      const [, linkLabel, linkUrl, numberCluster, bold] = match;
+      if (linkUrl) {
+        const href = safeUrl(linkUrl);
+        const a = document.createElement('a');
+        a.href = href || '#';
+        a.rel = 'noopener';
+        if (newTab) a.target = '_blank';
+        a.textContent = linkLabel;
+        parent.appendChild(a);
+      } else if (numberCluster) {
+        const cluster = document.createElement('span');
+        cluster.className = 'qcluster';
+        const nums = numberCluster.match(/\d{1,2}/g) || [];
+        for (const num of nums) {
+          const idx = parseInt(num, 10) - 1;
+          const src = citations[idx];
+          const href = src ? safeUrl(src.url) : '';
+          if (href) {
+            const sup = document.createElement('sup');
+            sup.className = 'qcite';
+            const a = document.createElement('a');
+            a.href = href;
+            a.rel = 'noopener';
+            if (newTab) a.target = '_blank';
+            a.setAttribute('aria-label', `Source ${num}: ${src.title || href}`);
+            a.textContent = `[${num}]`;
+            sup.appendChild(a);
+            cluster.appendChild(sup);
+          } else {
+            cluster.appendChild(document.createTextNode(`[${num}]`));
+          }
+        }
+        parent.appendChild(cluster);
+      } else if (bold) {
+        const strong = document.createElement('strong');
+        strong.textContent = bold.slice(2, -2);
+        parent.appendChild(strong);
+      }
+      pos = match.index + match[0].length;
+    }
+    if (pos < text.length) {
+      appendTextWithBreaks(parent, text.slice(pos));
+    }
+  };
+
+  const makeHeader = (label, timing, timingTitle, withCopy) => {
+    const head = document.createElement('div');
+    head.className = 'qhead';
+    const h2 = document.createElement('h2');
+    h2.id = 'quick-answer-title';
+    h2.textContent = 'Quick answer';
+    head.appendChild(h2);
+    if (label) {
+      const sep = document.createElement('span');
+      sep.className = 'qsep';
+      sep.setAttribute('aria-hidden', 'true');
+      sep.textContent = '·';
+      const eng = document.createElement('span');
+      eng.className = 'qengine';
+      eng.textContent = label;
+      head.append(sep, eng);
+    }
+    if (timing) {
+      const meta = document.createElement('span');
+      meta.className = 'qmeta';
+      if (timingTitle) meta.title = timingTitle;
+      meta.textContent = timing;
+      head.appendChild(meta);
+    }
+    if (withCopy) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'qcopy';
+      btn.textContent = 'Copy';
+      head.appendChild(btn);
+    }
+    return head;
+  };
+
+  const renderLoading = () => {
+    const aside = document.createElement('aside');
+    aside.className = 'quick quick-loading';
+    aside.setAttribute('aria-labelledby', 'quick-answer-title');
+    aside.setAttribute('aria-busy', 'true');
+    aside.appendChild(makeHeader(defaultLabel, '', '', false));
+    const row = document.createElement('div');
+    row.className = 'qloading';
+    const spin = document.createElement('span');
+    spin.className = 'qspin';
+    spin.setAttribute('aria-hidden', 'true');
+    const txt = document.createElement('span');
+    txt.textContent = 'Generating answer…';
+    row.append(spin, txt);
+    aside.appendChild(row);
+    slot.replaceChildren(aside);
+  };
+
+  const renderError = (label, message, timing) => {
+    const aside = document.createElement('aside');
+    aside.className = 'quick quick-error';
+    aside.setAttribute('aria-labelledby', 'quick-answer-title');
+    aside.appendChild(makeHeader(label || defaultLabel, timing || '', 'Answer provider latency', false));
+    const row = document.createElement('div');
+    row.className = 'qerror-row';
+    const p = document.createElement('p');
+    p.className = 'qerror';
+    p.textContent = `${label || defaultLabel} could not answer (${message || 'unknown error'}). Web results are unaffected.`;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'qretry';
+    retry.textContent = 'Retry';
+    retry.addEventListener('click', () => fetchAnswer(true));
+    row.append(p, retry);
+    aside.appendChild(row);
+    slot.replaceChildren(aside);
+  };
+
+  const renderAnswer = (data) => {
+    const label = data.label || data.engine || defaultLabel;
+    let timing = '';
+    let timingTitle = '';
+    if (typeof data.cached_age === 'number') {
+      timing = `cached ${humanAge(data.cached_age)}`;
+      timingTitle = 'Cached answer age';
+    } else if (typeof data.ms === 'number') {
+      timing = `${(data.ms / 1000).toFixed(1)}s`;
+      timingTitle = 'Answer provider latency';
+    }
+    const citations = Array.isArray(data.citations) ? data.citations : [];
+    const aside = document.createElement('aside');
+    aside.className = 'quick';
+    aside.setAttribute('aria-labelledby', 'quick-answer-title');
+    aside.appendChild(makeHeader(label, timing, timingTitle, true));
+
+    const body = document.createElement('div');
+    body.className = 'qbody';
+    const paragraphs = String(data.text || '').trim().split(/\n\s*\n/);
+    for (const para of paragraphs) {
+      if (!para.trim()) continue;
+      const p = document.createElement('p');
+      renderInline(p, para, citations);
+      body.appendChild(p);
+    }
+    aside.appendChild(body);
+
+    const visible = [];
+    const seen = new Set();
+    for (const c of citations) {
+      const href = c ? safeUrl(c.url) : '';
+      if (!href || seen.has(href)) continue;
+      seen.add(href);
+      visible.push({title: c.title || href, url: href});
+    }
+    if (visible.length) {
+      const details = document.createElement('details');
+      details.className = 'qsources';
+      const summary = document.createElement('summary');
+      summary.textContent = `${visible.length} ${visible.length === 1 ? 'source' : 'sources'}`;
+      const ol = document.createElement('ol');
+      for (const src of visible) {
+        const li = document.createElement('li');
+        const a = document.createElement('a');
+        a.href = src.url;
+        a.rel = 'noopener';
+        if (newTab) a.target = '_blank';
+        a.textContent = src.title;
+        const dom = document.createElement('span');
+        dom.className = 'qdomain';
+        try { dom.textContent = new URL(src.url).host; } catch { dom.textContent = ''; }
+        li.append(a, dom);
+        ol.appendChild(li);
+      }
+      details.append(summary, ol);
+      aside.appendChild(details);
+    }
+    slot.replaceChildren(aside);
+  };
+
+  const fetchAnswer = (nocache = false) => {
+    if (inFlight && !nocache) return;
+    if (controller) controller.abort();
+    const mine = ++ticket;
+    controller = new AbortController();
+    inFlight = true;
+    trigger.setAttribute('aria-busy', 'true');
+    renderLoading();
+
+    const params = new URLSearchParams({q: trigger.dataset.q || ''});
+    if (trigger.dataset.engine) params.set('engine', trigger.dataset.engine);
+    if (nocache) params.set('nocache', '1');
+
+    fetch('/api/answer?' + params.toString(), {
+      headers: {'Accept': 'application/json'},
+      signal: controller.signal,
+    }).then(async (response) => {
+      let data = null;
+      try { data = await response.json(); } catch { data = null; }
+      if (mine !== ticket) return;
+      inFlight = false;
+      controller = null;
+      trigger.removeAttribute('aria-busy');
+      if (!response.ok || !data || !data.ok) {
+        const msg = (data && data.error)
+          || (response.status === 429 ? 'rate limited' : response.status === 401 ? 'auth required' : `HTTP ${response.status}`);
+        const timing = data && typeof data.ms === 'number' && data.ms > 0 ? `${(data.ms / 1000).toFixed(1)}s` : '';
+        renderError(data && data.label, msg, timing);
+        return;
+      }
+      loaded = true;
+      renderAnswer(data);
+    }).catch((err) => {
+      if (err.name === 'AbortError' || mine !== ticket) return;
+      inFlight = false;
+      controller = null;
+      trigger.removeAttribute('aria-busy');
+      renderError(defaultLabel, 'network error', '');
+    });
+  };
+
+  trigger.addEventListener('click', (event) => {
+    event.preventDefault();
+    if (inFlight) return;
+    if (loaded) {
+      slot.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+      return;
+    }
+    fetchAnswer(false);
+  });
+
+  if (trigger.dataset.auto === '1' && !loaded) {
+    fetchAnswer(false);
+  }
+})();
+"""
+
+
 def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> str:
     theme_attr = f' data-theme="{escape(theme)}"' if theme in ("light", "dark") else ""
     return f"""<!doctype html>
@@ -497,6 +887,7 @@ def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> s
 <style>{CSS}</style></head>
 <body data-imp="{escape(impression_id)}">{body}
 <script>{AUTOSUGGEST_JS}</script>
+<script>{QUICK_ANSWER_JS}</script>
 <script>
 // click beacon: send before navigation so the click is attributed to this
 // impression and position; capture phase runs before the anchor navigates
@@ -514,8 +905,14 @@ const resultLink = (e) => (e.target.closest && e.target.closest('article.res h2 
 document.addEventListener('click', e => sendClick(resultLink(e)), true);
 document.addEventListener('auxclick', e => sendClick(resultLink(e)), true);
 addEventListener('keydown',e=>{{
-  if(e.key==='/'&&document.activeElement.tagName!=='INPUT'){{
+  const ae=document.activeElement;
+  const editable=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.tagName==='SELECT'||ae.isContentEditable);
+  const mod=e.ctrlKey||e.metaKey||e.altKey;
+  if(e.key==='/'&&!editable&&!mod){{
     const i=document.querySelector('input[type=search]'); if(i){{e.preventDefault();i.focus();i.select();}}
+  }}
+  if(e.key==='q'&&!editable&&!mod){{
+    const qa=document.getElementById('qa-trigger'); if(qa){{e.preventDefault();qa.click();}}
   }}
   if(e.key==='Escape'){{const i=document.querySelector('input[type=search]'); if(i) i.blur();}}
 }});
@@ -770,10 +1167,12 @@ def _quick_answer(answer, new_tab: bool = False) -> str:
         timing = f"{answer.ms / 1000:.1f}s"
         timing_title = "Answer provider latency"
     target = ' target="_blank"' if new_tab else ""
+    copy_btn = '<button type="button" class="qcopy">Copy</button>' if answer.ok else ""
     head = (f'<div class="qhead"><h2 id="quick-answer-title">Quick answer</h2>'
             f'<span class="qsep" aria-hidden="true">·</span>'
             f'<span class="qengine">{escape(label)}</span>'
-            f'<span class="qmeta" title="{timing_title}">{escape(timing)}</span></div>')
+            f'<span class="qmeta" title="{timing_title}">{escape(timing)}</span>'
+            f'{copy_btn}</div>')
     if not answer.ok:
         return (f'<aside class="quick" aria-labelledby="quick-answer-title">{head}'
                 f'<p class="qerror">{escape(label)} could not answer '
@@ -810,7 +1209,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  reps: dict | None = None,
                  new_tab: bool = False,
                  mode: str = "web", suggest: bool = False,
-                 quick_answer=None) -> str:
+                 quick_answer=None,
+                 can_answer: bool = False,
+                 auto_answer: bool = False,
+                 answer_engine: str = "",
+                 answer_label: str = "") -> str:
     by_name = {s.name: s for s in all_engines}
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
@@ -888,15 +1291,28 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
               f'<span class="pos">page {page}</span>'],
              [next_link or '<span class="side gap"></span>'])
 
+    qa_btn = ""
+    if can_answer and mode == "web" and page == 1:
+        qa_href = _page_url(q, page, engines_on, time_range, ss, per, mode) + "&qa=1"
+        qa_btn = (
+            f'<a class="qa-btn" id="qa-trigger" href="{escape(qa_href)}" '
+            f'data-q="{escape(q)}" data-auto="{"1" if auto_answer else "0"}" '
+            f'data-new-tab="{"1" if new_tab else "0"}" '
+            f'data-engine="{escape(answer_engine)}" '
+            f'data-label="{escape(answer_label or answer_engine)}">'
+            f'<span>Quick Answer</span><kbd>q</kbd></a>'
+        )
+    qa_slot = (f'<div id="qa-slot" aria-live="polite">{_quick_answer(quick_answer, new_tab)}</div>'
+               if (can_answer or quick_answer is not None) else "")
+
     body = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, mode, suggest=suggest)}
   <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
 </div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
 <div class="wrap">
-  {_quick_answer(quick_answer, new_tab)}
   <div class="status">
-    <span class="count">{count_plain}</span>
+    <div class="status-left"><span class="count">{count_plain}</span>{qa_btn}</div>
     <details class="diag">
       <summary aria-label="Search details: {answer_hint}">{timing}<span class="dtxt">details</span><span class="plus" aria-hidden="true">+</span></summary>
       <div class="diagbody">
@@ -911,6 +1327,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   </div>
   {fail_box}
   {_filters(q, engines_on, all_engines, time_range, ss, per, mode)}
+  {qa_slot}
   {body_hits}
   <nav class="pages" aria-label="Result pages">{''.join(pages[0] + pages[1] + pages[2])}</nav>
   <footer><span>trivet</span><span>{len(all_engines)} engines available</span>
@@ -1230,7 +1647,8 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
                 per: int, q: str = "", new_tab: bool = False,
                 deep: str = "auto", serper_available: bool = False,
                 suggest: bool = False, answer_engines: list[Spec] | None = None,
-                answer: bool = False, answer_engine: str = "") -> str:
+                answer: bool = False, answer_engine: str = "",
+                answer_auto: bool = False) -> str:
     def _group(specs: list[Spec]) -> str:
         out = []
         for spec in specs:
@@ -1297,7 +1715,9 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     <label class="suggest-pref"><input type="checkbox" name="suggest" value="1"{' checked' if suggest and serper_available else ''}{'' if serper_available else ' disabled'}>
       Live search suggestions <span class="sub">{'via Google (Serper)' if serper_available else 'requires the Serper API key'}</span></label>
     <label class="suggest-pref"><input type="checkbox" name="answer" value="1"{' checked' if answer and answer_engines else ''}{'' if answer_engines else ' disabled'}>
-      Quick answer <span class="sub">{'end a query with ?' if answer_engines else 'requires a supported API key'}</span></label>
+      Quick answer <span class="sub">{'button, q shortcut, and !quick' if answer_engines else 'requires a supported API key'}</span></label>
+    <label class="suggest-pref"><input type="checkbox" name="answer_auto" value="1"{' checked' if answer_auto and answer and answer_engines else ''}{'' if answer_engines else ' disabled'}>
+      Auto quick answer <span class="sub">{'end a query with ?' if answer_engines else 'requires a supported API key'}</span></label>
     <label>Answer engine <span class="sub"><select name="answer_engine"{'' if answer_engines else ' disabled'}>{answer_sel}</select></span></label>
     <label>Deep engines <span class="sub"><select name="deep">
       <option value="auto"{' selected' if deep != "always" else ''}>only when needed</option>
