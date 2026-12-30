@@ -5,11 +5,13 @@ tests that touch SQLite use a temporary database.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib
 import os
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +37,13 @@ def _fresh(module: str):
     if module in sys.modules:
         del sys.modules[module]
     return importlib.import_module(module)
+
+
+def _asgi_client(app) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    )
 
 
 # --------------------------------------------------------------- startup guards
@@ -359,30 +368,32 @@ def test_image_results_page_uses_same_origin_proxy_urls(env):
 
 def test_img_route_requires_auth_and_valid_hmac(env, monkeypatch):
     import base64
-    from fastapi.testclient import TestClient
 
     tp = _fresh("thumb_proxy")
     app_mod = _fresh("app")
-    client = TestClient(app_mod.app)
     target = "https://imgs.search.brave.com/sample.jpg"
     sig = tp.sign_url(target)
-
-    # Unauthenticated request redirects to login.
-    unauth = client.get(f"/img?u={target}&sig={sig}", follow_redirects=False)
-    assert unauth.status_code == 303
-
     hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-    bad = client.get(f"/img?u={target}&sig={'0' * 24}", headers=hdrs)
-    assert bad.status_code == 403
 
     async def fake_fetch(url, client=None):
         return b"\xff\xd8\xff\xe0fakejpeg", "image/jpeg"
 
-    monkeypatch.setattr(app_mod.thumb_proxy, "fetch_thumbnail", fake_fetch)
-    good = client.get(f"/img?u={target}&sig={sig}", headers=hdrs)
-    assert good.status_code == 200
-    assert good.headers["content-type"] == "image/jpeg"
-    assert "sandbox" in good.headers["content-security-policy"]
+    async def exercise():
+        async with _asgi_client(app_mod.app) as client:
+            # Unauthenticated request redirects to login.
+            unauth = await client.get(f"/img?u={target}&sig={sig}", follow_redirects=False)
+            assert unauth.status_code == 303
+
+            bad = await client.get(f"/img?u={target}&sig={'0' * 24}", headers=hdrs)
+            assert bad.status_code == 403
+
+            monkeypatch.setattr(app_mod.thumb_proxy, "fetch_thumbnail", fake_fetch)
+            good = await client.get(f"/img?u={target}&sig={sig}", headers=hdrs)
+            assert good.status_code == 200
+            assert good.headers["content-type"] == "image/jpeg"
+            assert "sandbox" in good.headers["content-security-policy"]
+
+    asyncio.run(exercise())
 
 
 # ------------------------------------------------------------------ news search
@@ -704,50 +715,54 @@ def test_autosuggest_markup_is_progressive_and_preference_requires_serper(env):
 
 def test_suggest_route_enforces_key_preference_and_returns_json(env, monkeypatch):
     import base64
-    from fastapi.testclient import TestClient
     app_mod = _fresh("app")
     app_mod._RECENT.clear()
-    client = TestClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-
-    app_mod.ENGINES = []
-    assert client.get("/api/suggest?q=fa", headers=headers).status_code == 403
-
-    app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
-    app_mod.ENV = {"SERPER_API_KEY": "test-serper-key"}
 
     async def fake_get(client, query, api_key):
         assert query == "fastapi back"
         assert api_key == "test-serper-key"
         return ["fastapi background tasks", "fastapi backend"]
 
-    monkeypatch.setattr(app_mod.suggest, "get", fake_get)
-    good = client.get("/api/suggest?q=fastapi%20back", headers=headers)
-    assert good.status_code == 200
-    assert good.json()["suggestions"] == ["fastapi background tasks", "fastapi backend"]
-    assert good.headers["cache-control"] == "private, max-age=60"
+    async def exercise():
+        async with _asgi_client(app_mod.app) as client:
+            app_mod.ENGINES = []
+            assert (await client.get("/api/suggest?q=fa", headers=headers)).status_code == 403
 
-    client.cookies.set("tv_suggest", "0")
-    assert client.get("/api/suggest?q=fastapi", headers=headers).status_code == 403
+            app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
+            app_mod.ENV = {"SERPER_API_KEY": "test-serper-key"}
+
+            monkeypatch.setattr(app_mod.suggest, "get", fake_get)
+            good = await client.get("/api/suggest?q=fastapi%20back", headers=headers)
+            assert good.status_code == 200
+            assert good.json()["suggestions"] == ["fastapi background tasks", "fastapi backend"]
+            assert good.headers["cache-control"] == "private, max-age=60"
+
+            client.cookies.set("tv_suggest", "0")
+            assert (await client.get("/api/suggest?q=fastapi", headers=headers)).status_code == 403
+
+    asyncio.run(exercise())
 
 
 def test_preference_save_cannot_enable_suggest_without_serper(env):
     import base64
-    from fastapi.testclient import TestClient
     app_mod = _fresh("app")
-    client = TestClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
 
-    app_mod.ENGINES = []
-    saved = client.get("/preferences?save=1&suggest=1", headers=headers,
-                       follow_redirects=False)
-    assert saved.status_code == 303
-    assert saved.cookies["tv_suggest"] == "0"
+    async def exercise():
+        async with _asgi_client(app_mod.app) as client:
+            app_mod.ENGINES = []
+            saved = await client.get("/preferences?save=1&suggest=1", headers=headers,
+                                     follow_redirects=False)
+            assert saved.status_code == 303
+            assert saved.cookies["tv_suggest"] == "0"
 
-    app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
-    saved = client.get("/preferences?save=1&suggest=1", headers=headers,
-                       follow_redirects=False)
-    assert saved.cookies["tv_suggest"] == "1"
+            app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
+            saved = await client.get("/preferences?save=1&suggest=1", headers=headers,
+                                     follow_redirects=False)
+            assert saved.cookies["tv_suggest"] == "1"
+
+    asyncio.run(exercise())
 
 
 # ------------------------------------------------------------------ quick answer
@@ -871,33 +886,32 @@ def test_answer_preference_lists_only_supported_configured_engines(env):
 
 def test_answer_preference_save_requires_a_supported_key(env):
     import base64
-    from fastapi.testclient import TestClient
     app_mod = _fresh("app")
-    client = TestClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-    app_mod.ENGINES = []
-    saved = client.get("/preferences?save=1&answer=1&answer_engine=exa", headers=headers,
-                       follow_redirects=False)
-    assert saved.cookies["tv_answer"] == "0"
-    assert saved.cookies["tv_answer_engine"].strip('"') == ""
 
-    app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["tavily"]]
-    saved = client.get("/preferences?save=1&answer=1&answer_engine=tavily", headers=headers,
-                       follow_redirects=False)
-    assert saved.cookies["tv_answer"] == "1"
-    assert saved.cookies["tv_answer_engine"] == "tavily"
+    async def exercise():
+        async with _asgi_client(app_mod.app) as client:
+            app_mod.ENGINES = []
+            saved = await client.get("/preferences?save=1&answer=1&answer_engine=exa",
+                                     headers=headers, follow_redirects=False)
+            assert saved.cookies["tv_answer"] == "0"
+            assert saved.cookies["tv_answer_engine"].strip('"') == ""
+
+            app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["tavily"]]
+            saved = await client.get("/preferences?save=1&answer=1&answer_engine=tavily",
+                                     headers=headers, follow_redirects=False)
+            assert saved.cookies["tv_answer"] == "1"
+            assert saved.cookies["tv_answer_engine"] == "tavily"
+
+    asyncio.run(exercise())
 
 
 def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch):
     import base64
-    from fastapi.testclient import TestClient
     app_mod = _fresh("app")
     app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
     app_mod.ENV = {"EXA_API_KEY": "exa-test"}
-    client = TestClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
-    client.cookies.set("tv_answer", "1")
-    client.cookies.set("tv_answer_engine", "exa")
     calls = []
 
     async def fake_search(query, *args, **kwargs):
@@ -911,32 +925,40 @@ def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch
 
     monkeypatch.setattr(app_mod, "search", fake_search)
     monkeypatch.setattr(app_mod.answers, "get", fake_answer)
-    good = client.get("/api/search?q=Capital%20of%20France%3F", headers=headers)
-    assert good.status_code == 200
-    assert good.json()["quick_answer"]["answer"] == "Paris [1]"
-    assert good.json()["quick_answer"]["citations"][0]["title"] == "Britannica"
-    assert calls == [("exa", "Capital of France?", True)]
 
-    for path in ("/api/search?q=Capital%20of%20France",
-                 "/api/search?q=Capital%3F&page=2",
-                 "/api/search?q=Capital%3F&tab=news"):
-        response = client.get(path, headers=headers)
-        assert response.status_code == 200
-        assert response.json()["quick_answer"] is None
-    assert len(calls) == 1
+    async def exercise():
+        async with _asgi_client(app_mod.app) as client:
+            client.cookies.set("tv_answer", "1")
+            client.cookies.set("tv_answer_engine", "exa")
 
-    client.cookies.set("tv_answer", "0")
-    disabled = client.get("/api/search?q=Capital%3F", headers=headers)
-    assert disabled.json()["quick_answer"] is None
-    assert len(calls) == 1
+            good = await client.get("/api/search?q=Capital%20of%20France%3F", headers=headers)
+            assert good.status_code == 200
+            assert good.json()["quick_answer"]["answer"] == "Paris [1]"
+            assert good.json()["quick_answer"]["citations"][0]["title"] == "Britannica"
+            assert calls == [("exa", "Capital of France?", True)]
 
-    # Removing the chosen provider must not silently spend money with another one.
-    client.cookies.set("tv_answer", "1")
-    client.cookies.set("tv_answer_engine", "exa")
-    app_mod.ENGINES = [app_mod.BY_NAME["tavily"]]
-    removed = client.get("/api/search?q=Capital%3F", headers=headers)
-    assert removed.json()["quick_answer"] is None
-    assert len(calls) == 1
+            for path in ("/api/search?q=Capital%20of%20France",
+                         "/api/search?q=Capital%3F&page=2",
+                         "/api/search?q=Capital%3F&tab=news"):
+                response = await client.get(path, headers=headers)
+                assert response.status_code == 200
+                assert response.json()["quick_answer"] is None
+            assert len(calls) == 1
+
+            client.cookies.set("tv_answer", "0")
+            disabled = await client.get("/api/search?q=Capital%3F", headers=headers)
+            assert disabled.json()["quick_answer"] is None
+            assert len(calls) == 1
+
+            # Removing the chosen provider must not silently spend money with another one.
+            client.cookies.set("tv_answer", "1")
+            client.cookies.set("tv_answer_engine", "exa")
+            app_mod.ENGINES = [app_mod.BY_NAME["tavily"]]
+            removed = await client.get("/api/search?q=Capital%3F", headers=headers)
+            assert removed.json()["quick_answer"] is None
+            assert len(calls) == 1
+
+    asyncio.run(exercise())
 
 
 # ------------------------------------------------------- parallel & perplexity
