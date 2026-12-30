@@ -16,7 +16,9 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
+import os
 import socket
+import weakref
 from collections import OrderedDict
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -52,19 +54,81 @@ class DisallowedTarget(ProxyError):
 
 
 _CLIENT: httpx.AsyncClient | None = None
-_SEM = asyncio.Semaphore(12)
+_SEMS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 _LRU: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
 _LRU_BYTES = 0
+
+
+def _sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(12)
+        _SEMS[loop] = sem
+    return sem
+
+
+class _PublicOnlyBackend:
+    """Resolve DNS once, verify every returned IP is public, and connect directly to it.
+
+    Eliminates DNS-rebinding TOCTOU between pre-flight validation and TCP connect while
+    preserving TLS SNI / certificate verification against the original hostname.
+    """
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    async def connect_tcp(self, host: str, port: int, timeout=None,
+                          local_address=None, socket_options=None):
+        clean_host = (host or "").strip()
+        try:
+            ipaddress.ip_address(clean_host.split("%", 1)[0])
+        except ValueError:
+            try:
+                infos = await asyncio.get_running_loop().getaddrinfo(
+                    clean_host, port, type=socket.SOCK_STREAM
+                )
+            except OSError as exc:
+                raise ProxyError("DNS lookup failed") from exc
+            if not infos:
+                raise ProxyError("no DNS records")
+            ips: list[str] = []
+            for *_, sockaddr in infos:
+                if not sockaddr or not is_public_ip(str(sockaddr[0])):
+                    raise DisallowedTarget("resolved to non-public address")
+                ip_str = str(sockaddr[0])
+                if ip_str not in ips:
+                    ips.append(ip_str)
+            target_ip = ips[0]
+        else:
+            if not is_public_ip(clean_host):
+                raise DisallowedTarget("non-public IP literal")
+            target_ip = clean_host
+        return await self._inner.connect_tcp(
+            target_ip, port, timeout=timeout,
+            local_address=local_address, socket_options=socket_options,
+        )
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
 
 
 def _client() -> httpx.AsyncClient:
     global _CLIENT
     if _CLIENT is None:
+        transport = httpx.AsyncHTTPTransport(
+            trust_env=False,
+            limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
+        )
+        pool = getattr(transport, "_pool", None)
+        if pool is not None and hasattr(pool, "_network_backend"):
+            pool._network_backend = _PublicOnlyBackend(pool._network_backend)
         _CLIENT = httpx.AsyncClient(
+            transport=transport,
+            trust_env=False,
             timeout=httpx.Timeout(8.0, connect=3.0),
             follow_redirects=False,
             headers={"User-Agent": "trivet/0.2 (+image-proxy)"},
-            limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
         )
     return _CLIENT
 
@@ -82,13 +146,17 @@ def _valid_http_url(url: str) -> bool:
 
 
 def sign_url(url: str) -> str:
-    """Mint a compact HMAC tag binding `url` to this instance's session secret."""
+    """Mint a compact HMAC tag binding `url` to this instance's session secret & epoch."""
     if not _valid_http_url(url):
         return ""
     secret = auth.session_secret()
     if not secret:
         return ""
-    key = b"trivet-thumb-v1:" + secret.encode()
+    try:
+        epoch = str(int(os.environ.get("TRIVET_SESSION_EPOCH", "0") or 0))
+    except ValueError:
+        epoch = "0"
+    key = f"trivet-thumb-v1:{epoch}:".encode() + secret.encode()
     return hmac.new(key, url.encode(), hashlib.sha256).hexdigest()[:SIG_HEX_LEN]
 
 
@@ -164,15 +232,17 @@ async def _ensure_public_target(url: str) -> None:
 
 
 def detect_raster_type(content_type: str, head: bytes) -> str | None:
-    """Return a safe raster MIME type, rejecting SVG, HTML, and unknown blobs."""
+    """Return a safe raster MIME type via strict magic-byte sniffing.
+
+    Never trusts upstream Content-Type alone so SVG/HTML/arbitrary blobs cannot
+    slip through even with a forged `image/png` header or leading UTF BOM.
+    """
     if not head:
         return None
-    stripped = head.lstrip()
+    stripped = head.lstrip(b"\xef\xbb\xbf\xff\xfe\xfe\xff \t\r\n")
     if stripped.startswith((b"<", b"<!--")):
         return None
 
-    # Sniff magic bytes first so mislabelled CDNs (octet-stream) still work and
-    # mislabelled HTML/SVG pretending to be image/png never slips through.
     if head.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -182,12 +252,10 @@ def detect_raster_type(content_type: str, head: bytes) -> str | None:
     if head.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
     if len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in (
-        b"avif", b"avis", b"mif1"
+        b"avif", b"avis", b"mif1", b"msf1", b"MA1B", b"MA1A",
     ):
         return "image/avif"
-
-    base = (content_type or "").split(";", 1)[0].strip().lower()
-    return ALLOWED_MEDIA_TYPES.get(base)
+    return None
 
 
 def _cache_get(url: str) -> tuple[bytes, str] | None:
@@ -221,7 +289,7 @@ async def fetch_thumbnail(
 
     http = client or _client()
     cur = url
-    async with _SEM:
+    async with _sem():
         for _ in range(MAX_REDIRECTS + 1):
             await _ensure_public_target(cur)
             try:
