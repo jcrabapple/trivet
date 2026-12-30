@@ -1289,3 +1289,204 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ------------------------------------------- opensearch, setup URLs & prefs sync
+def test_opensearch_is_public_includes_suggestions_and_validates_host(env):
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+
+    # Unauthenticated discovery must work even when auth is enabled.
+    res = client.get("/opensearch.xml", follow_redirects=False)
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("application/opensearchdescription+xml")
+    assert 'type="text/html" template="http://testserver/search?q={searchTerms}"' in res.text
+    assert ('type="application/x-suggestions+json" '
+            'template="http://testserver/api/suggest?q={searchTerms}&amp;format=opensearch"') in res.text
+
+    env.setenv("TRIVET_HOSTS", "search.example.com")
+    bad = client.get("/opensearch.xml", headers={"Host": "evil.example"})
+    assert bad.status_code == 400
+    good = client.get("/opensearch.xml", headers={"Host": "search.example.com"})
+    assert good.status_code == 200
+    assert "http://search.example.com/search?q={searchTerms}" in good.text
+
+    env.setenv("TRIVET_BASE_URL", "https://trivet.example.org/")
+    override = client.get("/opensearch.xml", headers={"Host": "evil.example"})
+    assert override.status_code == 200
+    assert "https://trivet.example.org/search?q={searchTerms}" in override.text
+    assert "https://trivet.example.org/api/suggest?q={searchTerms}&amp;format=opensearch" in override.text
+
+
+def test_suggest_opensearch_format_returns_spec_array_and_keeps_checks(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
+    app_mod.ENV = {"SERPER_API_KEY": "test-serper-key"}
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Auth and preference checks remain active for format=opensearch.
+    assert client.get("/api/suggest?q=fastapi&format=opensearch").status_code == 401
+
+    async def fake_get(http_client, query, api_key):
+        return ["fastapi background tasks", "fastapi backend"]
+
+    monkeypatch.setattr(app_mod.suggest, "get", fake_get)
+
+    os_resp = client.get("/api/suggest?q=fastapi%20back&format=opensearch", headers=headers)
+    assert os_resp.status_code == 200
+    assert os_resp.headers["content-type"].startswith("application/x-suggestions+json")
+    assert os_resp.json() == ["fastapi back", ["fastapi background tasks", "fastapi backend"]]
+    assert os_resp.headers["cache-control"] == "private, max-age=60"
+
+    short_resp = client.get("/api/suggest?q=f&format=opensearch", headers=headers)
+    assert short_resp.status_code == 200
+    assert short_resp.headers["content-type"].startswith("application/x-suggestions+json")
+    assert short_resp.json() == ["f", []]
+
+    # Default JSON object response for AUTOSUGGEST_JS is preserved.
+    default_resp = client.get("/api/suggest?q=fastapi%20back", headers=headers)
+    assert default_resp.status_code == 200
+    assert default_resp.headers["content-type"].startswith("application/json")
+    assert default_resp.json() == {
+        "query": "fastapi back",
+        "suggestions": ["fastapi background tasks", "fastapi backend"],
+    }
+
+    client.cookies.set("tv_suggest", "0")
+    assert client.get("/api/suggest?q=fastapi&format=opensearch", headers=headers).status_code == 403
+
+
+def test_preferences_renders_setup_urls_and_hash_without_session(env):
+    import base64
+    import re
+    from fastapi.testclient import TestClient
+
+    auth_mod = _fresh("auth")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["serper"]]
+    client = TestClient(app_mod.app)
+    session_tok = auth_mod.issue_token("admin")
+    client.cookies.set(auth_mod.COOKIE_NAME, session_tok)
+    client.cookies.set("tv_theme", "dark")
+
+    page = client.get("/preferences")
+    assert page.status_code == 200
+    html = page.text
+    assert "Set as default search engine" in html
+    assert 'value="http://testserver/search?q=%s"' in html
+    assert 'value="http://testserver/api/suggest?q=%s&amp;format=opensearch"' in html
+    assert "Chrome / Brave / Edge:" in html
+    assert "Firefox:" in html
+    assert "Safari / iOS:" in html
+    assert "Sync preferences across devices" in html
+    assert 'name="restore"' in html
+
+    m = re.search(r'id="prefs-hash-input"[^>]*value="([^"]+)"', html)
+    assert m, "preferences hash input missing"
+    prefs_hash = m.group(1)
+    assert f'value="http://testserver/preferences?restore={prefs_hash}"' in html
+    decoded = app_mod._decode_prefs_hash(prefs_hash)
+    assert decoded is not None
+    assert decoded["theme"] == "dark"
+    assert session_tok not in repr(decoded)
+    assert "session" not in decoded
+
+    # Unknown host falls back to relative setup URLs on /preferences.
+    env.setenv("TRIVET_HOSTS", "search.example.com")
+    fallback = client.get("/preferences", headers={"Host": "evil.example"})
+    assert fallback.status_code == 200
+    assert 'value="/search?q=%s"' in fallback.text
+    assert 'value="/api/suggest?q=%s&amp;format=opensearch"' in fallback.text
+    assert f'value="/preferences?restore={prefs_hash}"' in fallback.text
+
+
+def test_preferences_restore_round_trips_and_validates_hashes(env):
+    import base64
+    import json
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["serper"], app_mod.BY_NAME["exa"]]
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    def _pack(obj) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    valid_hash = _pack({
+        "engines": ["brave", "exa", "nonexistent"],
+        "theme": "dark",
+        "ss": "strict",
+        "per": 20,
+        "newtab": "1",
+        "suggest": "1",
+        "answer": "1",
+        "answer_engine": "exa",
+        "deep": "always",
+        "unknown_extra": "ignored",
+    })
+    restored = client.get(f"/preferences?restore={valid_hash}", headers=headers,
+                          follow_redirects=False)
+    assert restored.status_code == 303
+    assert restored.headers["location"] == "/preferences?restored=1"
+    from http.cookies import SimpleCookie
+    jar = SimpleCookie()
+    for header_val in restored.headers.get_list("set-cookie"):
+        jar.load(header_val)
+    assert jar["tv_engines"].value == "brave,exa"
+    assert restored.cookies["tv_theme"] == "dark"
+    assert restored.cookies["tv_ss"] == "strict"
+    assert restored.cookies["tv_per"] == "20"
+    assert restored.cookies["tv_newtab"] == "1"
+    assert restored.cookies["tv_suggest"] == "1"
+    assert restored.cookies["tv_answer"] == "1"
+    assert restored.cookies["tv_answer_engine"] == "exa"
+    assert restored.cookies["tv_deep"] == "always"
+    assert "unknown_extra" not in restored.cookies
+
+    notice_page = client.get("/preferences?restored=1", headers=headers)
+    assert notice_page.status_code == 200
+    assert "Preferences restored." in notice_page.text
+    assert 'data-theme="dark"' in notice_page.text
+
+    # Crafted hash cannot enable unconfigured Serper or answer providers.
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    crafted = _pack({
+        "engines": ["brave", "serper"],
+        "theme": "neon",
+        "ss": "bogus",
+        "per": 999,
+        "newtab": "0",
+        "suggest": "1",
+        "answer": "1",
+        "answer_engine": "exa",
+        "deep": "bogus",
+    })
+    clamped = client.get(f"/preferences?restore={crafted}", headers=headers,
+                         follow_redirects=False)
+    assert clamped.status_code == 303
+    assert clamped.cookies["tv_engines"] == "brave"
+    assert clamped.cookies["tv_theme"].strip('"') == ""
+    assert clamped.cookies["tv_ss"] == "moderate"
+    assert clamped.cookies["tv_per"] == "10"
+    assert clamped.cookies["tv_suggest"] == "0"
+    assert clamped.cookies["tv_answer"] == "0"
+    assert clamped.cookies["tv_answer_engine"].strip('"') == ""
+    assert clamped.cookies["tv_deep"] == "auto"
+
+    # Malformed, non-object, empty, and oversized hashes show an inline notice without writing cookies.
+    for bad in ("", "!!!not-base64!!!", _pack(["not", "a", "dict"]), "A" * 2500):
+        resp = client.get(f"/preferences?restore={bad}", headers=headers,
+                          follow_redirects=False)
+        assert resp.status_code == 200
+        assert "Invalid preferences hash" in resp.text
+        assert "set-cookie" not in resp.headers
+

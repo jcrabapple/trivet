@@ -13,7 +13,9 @@ import asyncio
 import base64
 import binascii
 import hmac
+import json
 import os
+import re
 import sys
 import threading
 import time
@@ -54,7 +56,7 @@ COOKIE_MAX_AGE = 60 * 60 * 24 * 365
 # which is only appropriate for localhost.
 AUTH_USER = os.environ.get("TRIVET_USER", "")
 AUTH_PASS = os.environ.get("TRIVET_PASS", "")
-PUBLIC_PATHS = {"/healthz", "/favicon.svg", "/login", "/logout"}
+PUBLIC_PATHS = {"/healthz", "/favicon.svg", "/opensearch.xml", "/login", "/logout"}
 
 # Filled in by __main__ so request handling can tell a local development instance
 # apart from one exposed on an interface. Localhost is the only place where
@@ -609,6 +611,87 @@ async def image_proxy(
     )
 
 
+MAX_PREFS_HASH_LEN = 2048
+_PREFS_HASH_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+
+
+def _base_url(request: Request) -> str:
+    """Return a validated origin for OpenSearch and browser setup URLs."""
+    base = os.environ.get("TRIVET_BASE_URL", "").rstrip("/")
+    if base:
+        return base
+    parts = urlsplit(str(request.base_url))
+    host = (parts.hostname or "").lower()
+    allowed = {h.strip().lower() for h in
+               os.environ.get("TRIVET_HOSTS", "").split(",") if h.strip()}
+    if allowed and host not in allowed:
+        raise ValueError("unknown host")
+    if (parts.scheme not in ("http", "https") or "@" in parts.netloc
+            or not host or not all(c.isalnum() or c in ".-:" for c in host)):
+        raise ValueError("bad host")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _encode_prefs_hash(engines: list[str], theme: str, ss: str, per: int,
+                       newtab: bool, suggest_on: bool, answer_on: bool,
+                       answer_engine: str, deep: str) -> str:
+    """Encode the nine tv_* preference values (never session cookies) as URL-safe base64 JSON."""
+    payload = {
+        "answer": "1" if answer_on else "0",
+        "answer_engine": answer_engine,
+        "deep": "always" if deep == "always" else "auto",
+        "engines": list(engines),
+        "newtab": "1" if newtab else "0",
+        "per": per if per in PER_CHOICES else 10,
+        "ss": ss if ss in ("off", "moderate", "strict") else "moderate",
+        "suggest": "1" if suggest_on else "0",
+        "theme": theme if theme in ("light", "dark") else "",
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _decode_prefs_hash(raw: str) -> dict[str, Any] | None:
+    """Decode and structurally validate a preferences hash; return None if malformed."""
+    token = raw.strip()
+    if not token or len(token) > MAX_PREFS_HASH_LEN or not _PREFS_HASH_RE.match(token):
+        return None
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        data = json.loads(decoded)
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _pref_flag(value: Any) -> bool:
+    return value is True or value == 1 or value == "1"
+
+
+def _set_pref_cookies(resp: Response, chosen: list[str], theme: str, ss: str,
+                      per: int, newtab: bool, suggest_on: bool,
+                      answer_on: bool, answer_engine: str, deep: str) -> None:
+    resp.set_cookie("tv_engines", ",".join(chosen), max_age=COOKIE_MAX_AGE,
+                    httponly=True, samesite="lax")
+    resp.set_cookie("tv_theme", theme if theme in ("light", "dark") else "",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_ss", ss if ss in ("off", "moderate", "strict") else "moderate",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_per", str(per if per in PER_CHOICES else 10),
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_newtab", "1" if newtab else "0",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_suggest", "1" if suggest_on else "0",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_answer", "1" if answer_on else "0",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_answer_engine", answer_engine,
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_deep", "always" if deep == "always" else "auto",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+
+
 @app.get("/preferences", response_class=HTMLResponse)
 async def preferences(request: Request) -> Response:
     params = request.query_params
@@ -627,47 +710,93 @@ async def preferences(request: Request) -> Response:
         chosen = [e for e in raw_engines if e in valid]
         target = f"/search?{urlencode({'q': q})}" if q else "/"
         resp = RedirectResponse(target, status_code=303)
-        resp.set_cookie("tv_engines", ",".join(chosen), max_age=COOKIE_MAX_AGE,
-                        httponly=True, samesite="lax")
-        resp.set_cookie("tv_theme", theme if theme in ("light", "dark") else "",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_ss", ss if ss in ("off", "moderate", "strict") else "moderate",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_per", str(per if per in PER_CHOICES else 10),
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
         # a checkbox that is unchecked never reaches the query string
-        resp.set_cookie("tv_newtab", "1" if params.get("newtab") else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+        newtab_on = bool(params.get("newtab"))
         # A forged query string cannot enable a provider whose key is absent.
         suggest_on = params.get("suggest") == "1" and _serper_available()
-        resp.set_cookie("tv_suggest", "1" if suggest_on else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
         answer_providers = {s.name for s in _answer_specs()}
         answer_engine = params.get("answer_engine", "")
         if answer_engine not in answer_providers:
             answer_engine = _answer_engine(request)
         answer_on = params.get("answer") == "1" and answer_engine in answer_providers
-        resp.set_cookie("tv_answer", "1" if answer_on else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_answer_engine", answer_engine,
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
         # "auto" keeps a 6s deep engine off the critical path unless the fast tier
         # cannot fill a page; "always" is the old behaviour, for when you want it
-        resp.set_cookie("tv_deep", "always" if params.get("deep") == "always" else "auto",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+        deep_mode = "always" if params.get("deep") == "always" else "auto"
+        _set_pref_cookies(resp, chosen, theme, ss, per, newtab_on,
+                          suggest_on, answer_on, answer_engine, deep_mode)
         return resp
 
+    restore_status = ""
+    if "restore" in params:
+        decoded = _decode_prefs_hash(params.get("restore", ""))
+        if decoded is not None:
+            valid = {s.name for s in ENGINES}
+            raw_restored = decoded.get("engines", [])
+            if isinstance(raw_restored, str):
+                raw_restored = raw_restored.split(",")
+            chosen: list[str] = []
+            if isinstance(raw_restored, list):
+                for item in raw_restored:
+                    if isinstance(item, str) and item in valid and item not in chosen:
+                        chosen.append(item)
+            r_theme = decoded.get("theme", "")
+            r_theme = r_theme if isinstance(r_theme, str) and r_theme in ("light", "dark") else ""
+            r_ss = decoded.get("ss", "moderate")
+            r_ss = r_ss if isinstance(r_ss, str) and r_ss in ("off", "moderate", "strict") else "moderate"
+            raw_per = decoded.get("per", 10)
+            if isinstance(raw_per, bool):
+                r_per = 10
+            else:
+                try:
+                    r_per = int(raw_per)
+                except (ValueError, TypeError):
+                    r_per = 10
+            r_per = r_per if r_per in PER_CHOICES else 10
+            r_newtab = _pref_flag(decoded.get("newtab"))
+            r_suggest = _pref_flag(decoded.get("suggest")) and _serper_available()
+            answer_providers = {s.name for s in _answer_specs()}
+            raw_ae = decoded.get("answer_engine", "")
+            r_answer_engine = raw_ae if isinstance(raw_ae, str) and raw_ae in answer_providers else ""
+            r_answer = _pref_flag(decoded.get("answer")) and bool(r_answer_engine)
+            r_deep = "always" if decoded.get("deep") == "always" else "auto"
+            resp = RedirectResponse("/preferences?restored=1", status_code=303)
+            _set_pref_cookies(resp, chosen, r_theme, r_ss, r_per, r_newtab,
+                              r_suggest, r_answer, r_answer_engine, r_deep)
+            return resp
+        restore_status = "error"
+    elif params.get("restored") == "1":
+        restore_status = "ok"
+
+    try:
+        base_url = _base_url(request)
+    except ValueError:
+        base_url = ""
+
     ss_cur, per_cur, _ = _prefs(request, None, None, None)
-    return HTMLResponse(render.preferences(ENGINES, set(_pick_engines(request, None)),
-                                           _cookie(request, "theme"),
+    chosen_cur = _pick_engines(request, None)
+    theme_cur = _cookie(request, "theme")
+    newtab_cur = _cookie(request, "newtab") == "1"
+    deep_cur = _cookie(request, "deep", "auto")
+    suggest_cur = _suggest_enabled(request)
+    answer_cur = _answer_enabled(request)
+    answer_engine_cur = _answer_engine(request)
+    prefs_hash = _encode_prefs_hash(
+        chosen_cur, theme_cur, ss_cur, per_cur, newtab_cur,
+        suggest_cur, answer_cur, answer_engine_cur, deep_cur,
+    )
+    return HTMLResponse(render.preferences(ENGINES, set(chosen_cur),
+                                           theme_cur,
                                            ss_cur, per_cur, q,
-                                           _cookie(request, "newtab") == "1",
-                                           _cookie(request, "deep", "auto"),
+                                           newtab_cur,
+                                           deep_cur,
                                            serper_available=_serper_available(),
-                                           suggest=_suggest_enabled(request),
+                                           suggest=suggest_cur,
                                            answer_engines=_answer_specs(),
-                                           answer=_answer_enabled(request),
-                                           answer_engine=_answer_engine(request)))
+                                           answer=answer_cur,
+                                           answer_engine=answer_engine_cur,
+                                           base_url=base_url,
+                                           prefs_hash=prefs_hash,
+                                           restore_status=restore_status))
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
@@ -740,17 +869,10 @@ async def about(request: Request) -> HTMLResponse:
 async def opensearch(request: Request) -> Response:
     """The host comes from the request, so it must be validated and escaped: a
     forged Host header used to be reflected straight into the XML."""
-    base = os.environ.get("TRIVET_BASE_URL", "").rstrip("/")
-    if not base:
-        parts = urlsplit(str(request.base_url))
-        host = (parts.hostname or "").lower()
-        allowed = {h.strip().lower() for h in
-                   os.environ.get("TRIVET_HOSTS", "").split(",") if h.strip()}
-        if allowed and host not in allowed:
-            return Response("unknown host", status_code=400, media_type="text/plain")
-        if not host or not all(c.isalnum() or c in ".-:" for c in host):
-            return Response("bad host", status_code=400, media_type="text/plain")
-        base = f"{parts.scheme}://{parts.netloc}"
+    try:
+        base = _base_url(request)
+    except ValueError as exc:
+        return Response(str(exc), status_code=400, media_type="text/plain")
     base = xml_escape(base)
     return Response(render.OPENSEARCH.format(base=base),
                     media_type="application/opensearchdescription+xml")
@@ -798,15 +920,28 @@ async def api_click(request: Request) -> JSONResponse:
 
 @app.get("/api/suggest")
 async def api_suggest(request: Request,
-                      q: str = Query("", max_length=200)) -> JSONResponse:
+                      q: str = Query("", max_length=200),
+                      format: str = Query("")) -> Response:
     """Same-origin, preference-gated proxy for Serper query completions."""
     if not _suggest_enabled(request):
         return JSONResponse({"ok": False, "error": "autosuggest requires Serper and the preference"},
                             status_code=403)
+
+    def _reply(query_text: str, values: list[str], cache_control: str) -> Response:
+        if format == "opensearch":
+            return Response(
+                json.dumps([query_text, values]),
+                media_type="application/x-suggestions+json",
+                headers={"Cache-Control": cache_control},
+            )
+        return JSONResponse(
+            {"query": query_text, "suggestions": values},
+            headers={"Cache-Control": cache_control},
+        )
+
     query = suggest.normalize(q)
     if len(query) < 2 or query.startswith("!"):
-        return JSONResponse({"query": query, "suggestions": []},
-                            headers={"Cache-Control": "private, max-age=60"})
+        return _reply(query, [], "private, max-age=60")
     bucket = "suggest:" + (_session(request) or _client_ip(request))
     if not _rate_ok(bucket, limit=60):
         return JSONResponse({"ok": False, "error": "rate limited"},
@@ -815,10 +950,8 @@ async def api_suggest(request: Request,
         values = await suggest.get(CLIENT, query, ENV.get("SERPER_API_KEY", ""))
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         # A suggestion is optional enhancement; never turn it into a failed search.
-        return JSONResponse({"query": query, "suggestions": []},
-                            headers={"Cache-Control": "no-store"})
-    return JSONResponse({"query": query, "suggestions": values},
-                        headers={"Cache-Control": "private, max-age=60"})
+        return _reply(query, [], "no-store")
+    return _reply(query, values, "private, max-age=60")
 
 
 @app.get("/healthz")

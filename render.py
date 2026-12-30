@@ -1230,7 +1230,9 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
                 per: int, q: str = "", new_tab: bool = False,
                 deep: str = "auto", serper_available: bool = False,
                 suggest: bool = False, answer_engines: list[Spec] | None = None,
-                answer: bool = False, answer_engine: str = "") -> str:
+                answer: bool = False, answer_engine: str = "",
+                base_url: str = "", prefs_hash: str = "",
+                restore_status: str = "") -> str:
     def _group(specs: list[Spec]) -> str:
         out = []
         for spec in specs:
@@ -1267,13 +1269,25 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     if not answer_engines:
         answer_sel = '<option value="">No supported API key</option>'
 
+    origin = base_url.rstrip("/")
+    search_url = f"{origin}/search?q=%s"
+    suggest_url = f"{origin}/api/suggest?q=%s&format=opensearch"
+    restore_url = f"{origin}/preferences?restore={prefs_hash}" if prefs_hash else f"{origin}/preferences"
+    notice = ""
+    if restore_status == "ok":
+        notice = '<p class="pnotice ok" role="status">Preferences restored.</p>'
+    elif restore_status == "error":
+        notice = '<p class="pnotice err" role="alert">Invalid preferences hash. Existing settings were not changed.</p>'
+
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, suggest=suggest and serper_available)}
   <div class="nav"><a href="/about">About</a></div>
 </div></header>
-<div class="wrap"><form class="prefs" action="/preferences" method="get">
+<div class="wrap"><div class="prefs">
   <h1>Preferences</h1>
+  {notice}
+  <form action="/preferences" method="get">
   <fieldset><legend>Engines</legend>
     <div class="egroup"><h2 class="egt">Fast engines
       <span class="help" tabindex="0" role="note" aria-label="What fast engines are: {escape(fast_tip)}">?<span class="tip">{escape(fast_tip)}</span></span>
@@ -1305,10 +1319,76 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     </select></span></label>
   </fieldset>
   <button type="submit">Save preferences</button>
-</form>
-<p style="margin-top:14px;font-size:13px"><a href="/settings/keys">API keys →</a>
-  <span class="sub" style="display:inline">encrypted at rest, write-only</span></p>
-</div>"""
+  </form>
+  <fieldset class="setup-box"><legend>Set as default search engine</legend>
+    <p class="setup-intro">Most browsers detect Trivet automatically. To add it manually, copy these URLs:</p>
+    <div class="copy-field">
+      <label for="search-url-input">Search URL</label>
+      <div class="copy-row">
+        <input id="search-url-input" class="copy-input" type="text" readonly value="{escape(search_url)}">
+        <button type="button" class="copy-btn" data-copy-target="search-url-input">Copy</button>
+      </div>
+    </div>
+    <div class="copy-field">
+      <label for="suggestions-url-input">Suggestions URL</label>
+      <div class="copy-row">
+        <input id="suggestions-url-input" class="copy-input" type="text" readonly value="{escape(suggest_url)}">
+        <button type="button" class="copy-btn" data-copy-target="suggestions-url-input">Copy</button>
+      </div>
+    </div>
+    <div class="browser-hints">
+      <p>Chrome / Brave / Edge: Settings -&gt; Search engine -&gt; Manage search engines -&gt; Add</p>
+      <p>Firefox: Right-click the address bar on Trivet and choose Add trivet</p>
+      <p>Safari / iOS: Use a browser extension or xSearch with the Search URL above</p>
+    </div>
+  </fieldset>
+  <fieldset class="setup-box"><legend>Sync preferences across devices</legend>
+    <p class="setup-intro">No account required. Open the restore link or paste your hash in another browser to copy your settings.</p>
+    <div class="copy-field">
+      <label for="restore-url-input">Restore URL</label>
+      <div class="copy-row">
+        <input id="restore-url-input" class="copy-input" type="text" readonly value="{escape(restore_url)}">
+        <button type="button" class="copy-btn" data-copy-target="restore-url-input">Copy</button>
+      </div>
+    </div>
+    <div class="copy-field">
+      <label for="prefs-hash-input">Preferences hash</label>
+      <div class="copy-row">
+        <input id="prefs-hash-input" class="copy-input" type="text" readonly value="{escape(prefs_hash)}">
+        <button type="button" class="copy-btn" data-copy-target="prefs-hash-input">Copy</button>
+      </div>
+    </div>
+    <form class="copy-field" action="/preferences" method="get">
+      <label for="restore-hash-input">Restore from hash</label>
+      <div class="copy-row">
+        <input id="restore-hash-input" class="copy-input restore-input" type="text" name="restore" placeholder="Paste a preferences hash" autocomplete="off" spellcheck="false" required>
+        <button type="submit" class="restore-btn">Restore</button>
+      </div>
+    </form>
+  </fieldset>
+  <p style="margin-top:16px;font-size:13px"><a href="/settings/keys">API keys →</a>
+    <span class="sub" style="display:inline;margin-left:4px">encrypted at rest, write-only</span></p>
+</div></div>
+<script>
+document.querySelectorAll("[data-copy-target]").forEach(btn => {{
+  btn.addEventListener("click", () => {{
+    const input = document.getElementById(btn.getAttribute("data-copy-target"));
+    if (!input) return;
+    const done = () => {{
+      const prev = btn.textContent.trim();
+      btn.textContent = "Copied";
+      setTimeout(() => {{ btn.textContent = prev; }}, 1500);
+    }};
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(input.value).then(done, () => {{
+        input.focus(); input.select(); document.execCommand("copy"); done();
+      }});
+    }} else {{
+      input.focus(); input.select(); document.execCommand("copy"); done();
+    }}
+  }});
+}});
+</script>"""
     extra = """
 .prefs .suggest-pref{flex-wrap:wrap}
 .prefs .suggest-pref .sub{flex:1 1 auto;text-align:right}
@@ -1342,11 +1422,37 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 /* tie the callout to the rows it talks about */
 .prefs label.is-rec{background:color-mix(in srgb, var(--accent) 5%, transparent);
   border-radius:7px;padding-left:6px;margin-left:-6px}
+.pnotice{margin:0 0 16px;padding:9px 12px;border-radius:0 8px 8px 0;font-size:13px;line-height:1.45}
+.pnotice.ok{border-left:2px solid var(--ok);background:color-mix(in srgb, var(--ok) 10%, transparent);color:var(--fg)}
+.pnotice.err{border-left:2px solid var(--danger);background:color-mix(in srgb, var(--danger) 10%, transparent);color:var(--fg)}
+.prefs .setup-box{margin-top:20px}
+.setup-intro{margin:2px 0 12px;font-size:12.5px;color:var(--muted);line-height:1.45}
+.copy-field{margin:0 0 11px}
+.copy-field:last-child{margin-bottom:0}
+.prefs .copy-field label{display:block;padding:0;margin:0 0 4px;font-size:12.5px;font-weight:500;color:var(--fg)}
+.copy-row{display:flex;gap:8px;align-items:center}
+.copy-input{flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;
+  background:var(--chip);color:var(--fg);padding:7px 10px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px}
+.copy-input:focus{outline:none;border-color:var(--accent)}
+.copy-input.restore-input{background:var(--field)}
+.prefs button.copy-btn{flex:0 0 auto;width:auto;background:var(--field);color:var(--fg);
+  border:1px solid var(--line);border-radius:7px;padding:7px 12px;font-size:12.5px;font-weight:500}
+.prefs button.copy-btn:hover{background:var(--chip)}
+html[data-theme="dark"] .prefs button.copy-btn{color:var(--fg)}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="light"]) .prefs button.copy-btn{color:var(--fg)}
+}
+.prefs button.restore-btn{flex:0 0 auto;width:auto;padding:7px 14px;border-radius:7px;font-size:12.5px}
+.browser-hints{margin:12px 0 0;font-size:12px;color:var(--muted);line-height:1.55}
+.browser-hints p{margin:3px 0}
 /* on a phone the icon sits after the heading text, so a tip pinned to it would run
    off the right edge: drop the anchor to the whole heading and let the tip span it */
 @media (max-width:640px){
   .prefs select{max-width:52vw}
   .prefs label{flex-wrap:wrap}
+  .prefs button.copy-btn,.prefs button.restore-btn{width:auto;padding:8px 12px;font-size:13px}
+  .copy-input{font-size:13px}
   .help{position:static}
   .help .tip{left:0;right:0;width:auto;max-width:none}
 }
@@ -1479,6 +1585,7 @@ OPENSEARCH = """<?xml version="1.0" encoding="UTF-8"?>
   <ShortName>trivet</ShortName>
   <Description>Trivet over agentic search indexes</Description>
   <Url type="text/html" template="{base}/search?q={{searchTerms}}"/>
+  <Url type="application/x-suggestions+json" template="{base}/api/suggest?q={{searchTerms}}&amp;format=opensearch"/>
   <InputEncoding>UTF-8</InputEncoding>
 </OpenSearchDescription>"""
 
