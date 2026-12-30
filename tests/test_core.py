@@ -810,7 +810,7 @@ def test_answer_failures_are_not_cached(env):
             return failed, recovered
 
     failed, recovered = asyncio.run(exercise())
-    assert failed.error == "HTTP 503"
+    assert failed.error == "The answer provider is temporarily unavailable."
     assert recovered.ok and calls == 2
 
 
@@ -937,6 +937,256 @@ def test_api_answer_runs_only_for_enabled_web_page_one_question(env, monkeypatch
     removed = client.get("/api/search?q=Capital%3F", headers=headers)
     assert removed.json()["quick_answer"] is None
     assert len(calls) == 1
+
+
+def test_answer_triggered_rejects_punctuation_only_queries(env):
+    answers = _fresh("answers")
+    for bad in ("?", "???", "  ? ", "  ???  ", "!@#?", "...?"):
+        assert not answers.triggered(bad), bad
+    for good in ("a?", "2+2?", "What is Paris?", "What is Paris??", "日本語?"):
+        assert answers.triggered(good), good
+
+
+def test_answer_errors_map_to_plain_language_messages(env):
+    import asyncio
+    import httpx
+    answers = _fresh("answers")
+
+    async def check_status(status: int) -> str:
+        def handler(request):
+            return httpx.Response(status, json={"error": "raw"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            res = await answers.get(client, "exa", f"Status {status}?", {"EXA_API_KEY": "k"}, use_cache=False)
+            return res.error
+
+    assert "API key" in asyncio.run(check_status(401))
+    assert "API key" in asyncio.run(check_status(403))
+    assert "rate limiting" in asyncio.run(check_status(429))
+    assert "temporarily unavailable" in asyncio.run(check_status(503))
+    assert "HTTP " not in asyncio.run(check_status(503))
+
+    def timeout_handler(request):
+        raise httpx.ReadTimeout("timed out")
+
+    def connect_handler(request):
+        raise httpx.ConnectError("connection refused")
+
+    async def check_exc(fn) -> str:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fn)) as client:
+            res = await answers.get(client, "exa", "Will it fail?", {"EXA_API_KEY": "k"}, use_cache=False)
+            return res.error
+
+    timeout_err = asyncio.run(check_exc(timeout_handler))
+    assert "too long" in timeout_err and timeout_err != "timeout"
+    connect_err = asyncio.run(check_exc(connect_handler))
+    assert "Could not reach" in connect_err and "ConnectError" not in connect_err
+
+
+def test_quick_answer_renumbers_inline_citations_to_match_canonical_sources(env):
+    answers = _fresh("answers")
+    render = _fresh("render")
+    result = answers.AnswerResult(
+        "exa",
+        ms=820,
+        text="Fact A [1][2]. Fact B [3][4]. Fact C [5].",
+        citations=[
+            answers.Citation("Alpha", "https://alpha.example/one"),
+            answers.Citation("Unsafe", "javascript:alert(1)"),
+            answers.Citation("Beta", "https://beta.example/two"),
+            answers.Citation("Alpha Duplicate", "https://alpha.example/one"),
+            answers.Citation("Gamma", "https://gamma.example/three"),
+        ],
+    )
+    html = render._quick_answer(result, query="Facts?")
+    assert 'aria-label="Source 1: Alpha">[1]</a>' in html
+    assert 'aria-label="Source 2: Beta">[2]</a>' in html
+    assert 'aria-label="Source 3: Gamma">[3]</a>' in html
+    assert "[4]" not in html and "[5]" not in html
+    assert "javascript:alert" not in html
+    assert "3 sources" in html
+    ol_part = html.split("<ol>")[1].split("</ol>")[0]
+    assert ol_part.index("https://alpha.example/one") < ol_part.index("https://beta.example/two")
+    assert ol_part.index("https://beta.example/two") < ol_part.index("https://gamma.example/three")
+
+
+def test_quick_answer_error_card_renders_retry_and_switch_provider(env):
+    answers = _fresh("answers")
+    render = _fresh("render")
+    failed = answers.AnswerResult("exa", ms=1200, error="The answer provider is temporarily unavailable.")
+    html = render._quick_answer(failed, query="how does rrf work?", sync_url="/search?q=how+does+rrf+work%3F&answer_sync=1")
+    assert "The answer provider is temporarily unavailable." in html
+    assert "Web results are unaffected." in html
+    assert 'data-answer-retry="1"' in html
+    assert 'href="/preferences?q=how+does+rrf+work%3F"' in html
+    assert "Switch provider" in html
+    assert "Retry without JavaScript" in html
+
+
+def test_search_page_defers_uncached_answer_and_serves_cached_inline(env, monkeypatch):
+    import asyncio
+    import base64
+    import time
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    app_mod.answers.clear_cache()
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
+    app_mod.ENV = {"EXA_API_KEY": "exa-test"}
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client.cookies.set("tv_answer", "1")
+    client.cookies.set("tv_answer_engine", "exa")
+
+    async def fake_search(query, *args, **kwargs):
+        return {"results": [], "merged": [], "ranked": [], "window": [],
+                "elapsed": 0.01, "cached_age": None}
+
+    answer_calls = 0
+
+    async def slow_answer(http_client, engine, query, env_map, use_cache=True):
+        nonlocal answer_calls
+        answer_calls += 1
+        await asyncio.sleep(15.0)
+        return app_mod.answers.AnswerResult(engine, "Slow answer", ms=15000)
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+    monkeypatch.setattr(app_mod.answers, "get", slow_answer)
+
+    # 1. Uncached question returns immediately with placeholder + noscript fallback, never calling slow_answer.
+    t0 = time.perf_counter()
+    resp = client.get("/search?q=how+does+rrf+work%3F", headers=headers)
+    elapsed = time.perf_counter() - t0
+    assert resp.status_code == 200
+    assert elapsed < 2.0
+    assert answer_calls == 0
+    assert 'data-answer-pending="1"' in resp.text
+    assert "Loading answer..." in resp.text
+    assert "Web results are ready below." in resp.text
+    assert 'href="/preferences?q=how+does+rrf+work%3F"' in resp.text
+    assert "answer_sync=1" in resp.text
+
+    # 2. Punctuation-only query never renders Quick answer card or unsupported engine error.
+    punct = client.get("/search?q=%3F%3F%3F", headers=headers)
+    assert punct.status_code == 200
+    assert '<aside class="quick' not in punct.text
+    assert 'id="quick-answer-title"' not in punct.text
+    assert "unsupported answer engine" not in punct.text
+
+    # 3. Cached answer is served inline with zero extra wait.
+    app_mod.answers._CACHE[("exa", "how does rrf work")] = app_mod.answers._Entry(
+        time.monotonic(),
+        app_mod.answers.AnswerResult("exa", "RRF fuses ranked lists [1].", [
+            app_mod.answers.Citation("Docs", "https://example.org/rrf")
+        ], ms=640),
+    )
+    cached_resp = client.get("/search?q=how+does+rrf+work%3F", headers=headers)
+    assert cached_resp.status_code == 200
+    assert '<aside class="quick qloading"' not in cached_resp.text
+    assert "RRF fuses ranked lists" in cached_resp.text
+    assert "cached just now" in cached_resp.text
+    assert answer_calls == 0
+
+    # 4. nocache=1 bypasses cached inline answer and sets data-answer-nocache="1".
+    nocache_resp = client.get("/search?q=how+does+rrf+work%3F&nocache=1", headers=headers)
+    assert nocache_resp.status_code == 200
+    assert '<aside class="quick qloading"' in nocache_resp.text
+    assert 'data-answer-nocache="1"' in nocache_resp.text
+
+
+def test_search_page_answer_sync_fallback_for_noscript(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    app_mod.answers.clear_cache()
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
+    app_mod.ENV = {"EXA_API_KEY": "exa-test"}
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client.cookies.set("tv_answer", "1")
+    client.cookies.set("tv_answer_engine", "exa")
+
+    async def fake_search(query, *args, **kwargs):
+        return {"results": [], "merged": [], "ranked": [], "window": [],
+                "elapsed": 0.01, "cached_age": None}
+
+    async def fake_answer(http_client, engine, query, env_map, use_cache=True):
+        return app_mod.answers.AnswerResult(engine, "Sync fallback answer.", ms=400)
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
+
+    resp = client.get("/search?q=What+is+RRF%3F&answer_sync=1", headers=headers)
+    assert resp.status_code == 200
+    assert "Sync fallback answer." in resp.text
+    assert '<aside class="quick qloading"' not in resp.text
+
+
+def test_api_answer_endpoint_auth_validation_rate_limit_and_nocache(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    app_mod.answers.clear_cache()
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["exa"]]
+    app_mod.ENV = {"EXA_API_KEY": "exa-test"}
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Unauthenticated request returns 401 JSON.
+    unauth = client.get("/api/answer?q=What+is+RRF%3F")
+    assert unauth.status_code == 401
+
+    # Disabled preference returns 403.
+    assert client.get("/api/answer?q=What+is+RRF%3F", headers=headers).status_code == 403
+
+    client.cookies.set("tv_answer", "1")
+    client.cookies.set("tv_answer_engine", "exa")
+
+    # Non-question or punctuation-only query returns 400.
+    assert client.get("/api/answer?q=What+is+RRF", headers=headers).status_code == 400
+    assert client.get("/api/answer?q=%3F%3F%3F", headers=headers).status_code == 400
+
+    seen_calls = []
+
+    async def fake_answer(http_client, engine, query, env_map, use_cache=True):
+        seen_calls.append((engine, query, use_cache))
+        return app_mod.answers.AnswerResult(
+            engine,
+            "RRF combines ranks [1][3].",
+            [
+                app_mod.answers.Citation("One", "https://one.example"),
+                app_mod.answers.Citation("Bad", "javascript:alert(1)"),
+                app_mod.answers.Citation("Two", "https://two.example"),
+            ],
+            ms=512,
+        )
+
+    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
+    ok = client.get("/api/answer?q=What+is+RRF%3F", headers=headers)
+    assert ok.status_code == 200
+    assert ok.headers["cache-control"] == "no-store"
+    body = ok.json()
+    assert body["ok"] is True
+    assert body["engine"] == "exa"
+    assert body["label"] == "Exa"
+    assert [c["url"] for c in body["citations"]] == ["https://one.example", "https://two.example"]
+    assert 'aria-label="Source 2: Two">[2]</a>' in body["html"]
+    assert seen_calls[-1] == ("exa", "What is RRF?", True)
+
+    # nocache=1 forwards use_cache=False
+    nocache = client.get("/api/answer?q=What+is+RRF%3F&nocache=1", headers=headers)
+    assert nocache.status_code == 200
+    assert seen_calls[-1] == ("exa", "What is RRF?", False)
+
+    # Rate limit returns 429 with Retry-After
+    app_mod._RECENT["answer:testclient"] = [__import__("time").time()] * app_mod.RATE_LIMIT
+    limited = client.get("/api/answer?q=What+is+RRF%3F", headers=headers)
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "60"
 
 
 # ------------------------------------------------------- parallel & perplexity

@@ -67,9 +67,27 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
+def cached(engine: str, query: str) -> AnswerResult | None:
+    """Return a fresh cached answer without issuing a network request."""
+    q = question(query)
+    if not engine or not q:
+        return None
+    key = (engine, q.casefold())
+    now = time.monotonic()
+    entry = _CACHE.get(key)
+    if entry and now - entry.created < TTL_SECONDS:
+        _CACHE.move_to_end(key)
+        return replace(entry.result, ms=0, cached_age=now - entry.created)
+    _CACHE.pop(key, None)
+    return None
+
+
 def triggered(query: str) -> bool:
-    """Kagi-style explicit trigger: one terminal question mark on a real query."""
-    return len(query.strip()) > 1 and query.rstrip().endswith("?")
+    """Kagi-style explicit trigger: terminal question mark on a query with real content."""
+    stripped = query.strip()
+    if len(stripped) <= 1 or not stripped.endswith("?"):
+        return False
+    return any(ch.isalnum() for ch in question(stripped))
 
 
 def question(query: str) -> str:
@@ -319,6 +337,26 @@ ADAPTERS: dict[str, Callable] = {
 }
 
 
+def _http_error(status_code: int) -> str:
+    if status_code in (401, 403):
+        return "The provider rejected the API key or denied access."
+    if status_code == 404:
+        return "The provider's answer endpoint was not found."
+    if status_code == 408:
+        return "The answer provider took too long to respond."
+    if status_code == 429:
+        return "The answer provider is rate limiting requests right now."
+    if 500 <= status_code < 600:
+        return "The answer provider is temporarily unavailable."
+    return "The answer provider could not process this request."
+
+
+def _exception_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPError):
+        return "Could not reach the answer provider."
+    return "Received an unreadable response from the answer provider."
+
+
 async def get(client: httpx.AsyncClient, engine: str, query: str,
               env: dict[str, str], use_cache: bool = True) -> AnswerResult:
     """Return one answer or a compact error; never break the surrounding search."""
@@ -326,32 +364,32 @@ async def get(client: httpx.AsyncClient, engine: str, query: str,
     key = (engine, query.casefold())
     now = time.monotonic()
     if use_cache:
-        entry = _CACHE.get(key)
-        if entry and now - entry.created < TTL_SECONDS:
-            _CACHE.move_to_end(key)
-            return replace(entry.result, ms=0, cached_age=now - entry.created)
-        _CACHE.pop(key, None)
-    if engine not in ADAPTERS or not query:
-        return AnswerResult(engine, error="unsupported answer engine")
+        hit = cached(engine, query)
+        if hit is not None:
+            return hit
+    if not query:
+        return AnswerResult(engine, error="Enter a question with words or numbers to get a quick answer.")
+    if engine not in ADAPTERS:
+        return AnswerResult(engine, error="The selected answer provider is not supported.")
     api_key = env.get(ENV_KEYS[engine], "")
     if not api_key:
-        return AnswerResult(engine, error="API key unavailable")
+        return AnswerResult(engine, error="No API key is configured for this answer provider.")
     started = time.perf_counter()
     try:
         result = await asyncio.wait_for(ADAPTERS[engine](client, query, api_key),
                                         timeout=TIMEOUT_SECONDS)
         result.ms = int((time.perf_counter() - started) * 1000)
         if not result.text and not result.error:
-            result.error = "empty answer"
+            result.error = "The provider returned an empty answer."
     except httpx.HTTPStatusError as exc:
         result = AnswerResult(engine, ms=int((time.perf_counter() - started) * 1000),
-                              error=f"HTTP {exc.response.status_code}")
+                              error=_http_error(exc.response.status_code))
     except (httpx.TimeoutException, asyncio.TimeoutError):
         result = AnswerResult(engine, ms=int((time.perf_counter() - started) * 1000),
-                              error="timeout")
+                              error="The answer provider took too long to respond.")
     except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
         result = AnswerResult(engine, ms=int((time.perf_counter() - started) * 1000),
-                              error=type(exc).__name__)
+                              error=_exception_error(exc))
     if result.ok:
         _CACHE[key] = _Entry(now, replace(result))
         _CACHE.move_to_end(key)

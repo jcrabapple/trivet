@@ -535,6 +535,7 @@ async def search_page(
     tab: str = Query("web"),
     nocache: int = Query(0),
     rank: str = Query("v1"),
+    answer_sync: int = Query(0),
 ) -> HTMLResponse:
     q = q.strip()
     mode = tab if tab in ("images", "news") else "web"
@@ -561,12 +562,23 @@ async def search_page(
     search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
                          use_cache=not nocache, ranker=rank,
                          deep_policy=_cookie(request, "deep", "auto"), mode=mode)
+    quick_answer = None
+    quick_answer_pending = ""
     if _answer_wanted(request, q, mode, page):
-        data, quick_answer = await asyncio.gather(
-            search_coro,
-            answers.get(CLIENT, _answer_engine(request), q, ENV, use_cache=not nocache))
+        engine = _answer_engine(request)
+        cached_answer = answers.cached(engine, q) if not nocache else None
+        if cached_answer is not None:
+            data = await search_coro
+            quick_answer = cached_answer
+        elif answer_sync:
+            data, quick_answer = await asyncio.gather(
+                search_coro,
+                answers.get(CLIENT, engine, q, ENV, use_cache=not nocache))
+        else:
+            data = await search_coro
+            quick_answer_pending = engine
     else:
-        data, quick_answer = await search_coro, None
+        data = await search_coro
     impression_id = feedback.new_impression_id() if mode == "web" else ""
     if mode == "web" and data["window"]:
         # log what is actually shown: a click without an impression cannot be
@@ -581,7 +593,8 @@ async def search_page(
         time_range=time_range, ss=ss_cur, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
-        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer))
+        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
+        quick_answer_pending=quick_answer_pending, nocache=bool(nocache)))
 
 
 @app.get("/img")
@@ -819,6 +832,43 @@ async def api_suggest(request: Request,
                             headers={"Cache-Control": "no-store"})
     return JSONResponse({"query": query, "suggestions": values},
                         headers={"Cache-Control": "private, max-age=60"})
+
+
+@app.get("/api/answer")
+async def api_answer(request: Request,
+                     q: str = Query("", max_length=512),
+                     nocache: int = Query(0)) -> JSONResponse:
+    """Same-origin, preference-gated endpoint for asynchronous quick answers."""
+    if not _answer_enabled(request):
+        return JSONResponse({"ok": False, "error": "Quick answers are not enabled."},
+                            status_code=403, headers={"Cache-Control": "no-store"})
+    q = q.strip()
+    if not answers.triggered(q):
+        return JSONResponse(
+            {"ok": False, "error": "Enter a question ending with ? to get a quick answer."},
+            status_code=400, headers={"Cache-Control": "no-store"})
+    bucket = "answer:" + (_session(request) or _client_ip(request))
+    if not _rate_ok(bucket):
+        return JSONResponse(
+            {"ok": False, "error": "Too many requests. Wait a minute and try again."},
+            status_code=429, headers={"Retry-After": "60", "Cache-Control": "no-store"})
+    engine = _answer_engine(request)
+    result = await answers.get(CLIENT, engine, q, ENV, use_cache=not nocache)
+    spec = BY_NAME.get(result.engine)
+    label = spec.label if spec else result.engine
+    visible_sources, _ = render._canonical_citations(result.citations)
+    html = render._quick_answer(result, new_tab=_cookie(request, "newtab") == "1", query=q)
+    return JSONResponse({
+        "ok": result.ok,
+        "engine": result.engine,
+        "label": label,
+        "answer": result.text,
+        "citations": [asdict(c) for c in visible_sources],
+        "ms": result.ms,
+        "cached_age_s": result.cached_age,
+        "error": result.error or None,
+        "html": html,
+    }, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/healthz")

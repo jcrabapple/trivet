@@ -171,6 +171,7 @@ article.res:last-of-type{border-bottom:0}
 .quick{border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));
   background:color-mix(in srgb,var(--accent) 4%,var(--bg));border-radius:12px;
   padding:15px 17px;margin:18px 0 8px;overflow-wrap:anywhere}
+.quick.qloading{min-height:156px;display:flex;flex-direction:column}
 .qhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .qhead h2{font-size:11px;line-height:1.2;letter-spacing:.07em;text-transform:uppercase;
   color:var(--accent);margin:0}
@@ -183,7 +184,29 @@ article.res:last-of-type{border-bottom:0}
 .qcite{font-size:11px;font-weight:700;line-height:0;margin-left:2px;white-space:nowrap}
 .qcluster{white-space:nowrap}
 .qcite a{text-decoration:none;padding:0 1px;color:var(--link)}
-.qerror{font-size:13px;color:var(--muted);margin:0}
+.qskel{display:flex;flex-direction:column;gap:10px;margin:6px 0 14px}
+.qskel-line{height:11px;width:100%;border-radius:999px;
+  background:color-mix(in srgb,var(--fg) 10%,transparent);
+  animation:qpulse 1.6s ease-in-out infinite}
+.qskel-line.short{width:65%}
+@keyframes qpulse{0%,100%{opacity:1}50%{opacity:.45}}
+@media (prefers-reduced-motion:reduce){.qskel-line{animation:none}}
+.qerror{font-size:13.5px;color:var(--fg);margin:2px 0 12px}
+.qfoot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  margin-top:auto;padding-top:10px;
+  border-top:1px solid color-mix(in srgb,var(--accent) 14%,var(--line));
+  font-size:12px;color:var(--muted)}
+.qactions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.qretry{appearance:none;background:var(--field);color:var(--fg);
+  border:1px solid color-mix(in srgb,var(--fg) 18%,var(--line));border-radius:999px;
+  padding:4px 12px;font:inherit;font-size:12px;font-weight:600;cursor:pointer}
+.qretry:hover,.qretry:focus-visible{border-color:var(--accent);color:var(--accent);outline:none}
+.qretry:disabled{opacity:.6;cursor:wait}
+.qaction{color:var(--muted);text-decoration:underline;
+  text-decoration-color:color-mix(in srgb,var(--muted) 45%,transparent);
+  text-underline-offset:2px}
+.qaction:hover{color:var(--fg)}
+.qnoscript{margin:0 0 10px;font-size:12.5px;color:var(--muted)}
 .qsources{margin-top:11px;border-top:1px solid var(--line);padding-top:8px;font-size:12px}
 .qsources summary{cursor:pointer;color:var(--muted);min-height:28px;padding:4px 0;font-weight:500}
 .qsources summary:hover{color:var(--fg);text-decoration:underline;text-underline-offset:3px}
@@ -485,6 +508,143 @@ AUTOSUGGEST_JS = r"""
 """
 
 
+QUICK_ANSWER_JS = r"""
+(() => {
+  const buildCard = (query, label, prefsUrl, statusText, isLoading) => {
+    const aside = document.createElement('aside');
+    aside.className = isLoading ? 'quick qloading' : 'quick';
+    aside.setAttribute('aria-labelledby', 'quick-answer-title');
+    if (isLoading) aside.setAttribute('aria-busy', 'true');
+    aside.dataset.answerQuery = query;
+    aside.dataset.answerLabel = label;
+    aside.dataset.answerPrefs = prefsUrl;
+
+    const head = document.createElement('div');
+    head.className = 'qhead';
+    const h2 = document.createElement('h2');
+    h2.id = 'quick-answer-title';
+    h2.textContent = 'Quick answer';
+    const sep = document.createElement('span');
+    sep.className = 'qsep';
+    sep.setAttribute('aria-hidden', 'true');
+    sep.textContent = '·';
+    const eng = document.createElement('span');
+    eng.className = 'qengine';
+    eng.textContent = label;
+    const meta = document.createElement('span');
+    meta.className = 'qmeta';
+    meta.textContent = statusText;
+    head.append(h2, sep, eng, meta);
+    aside.append(head);
+    return aside;
+  };
+
+  const makeLoading = (query, label, prefsUrl) => {
+    const aside = buildCard(query, label, prefsUrl, 'Loading answer...', true);
+    const skel = document.createElement('div');
+    skel.className = 'qskel';
+    skel.setAttribute('aria-hidden', 'true');
+    for (const cls of ['qskel-line', 'qskel-line', 'qskel-line short']) {
+      const line = document.createElement('div');
+      line.className = cls;
+      skel.append(line);
+    }
+    const foot = document.createElement('div');
+    foot.className = 'qfoot';
+    const note = document.createElement('span');
+    note.textContent = 'Web results are ready below.';
+    const link = document.createElement('a');
+    link.className = 'qaction';
+    link.href = prefsUrl;
+    link.textContent = 'Switch provider';
+    foot.append(note, link);
+    aside.append(skel, foot);
+    return aside;
+  };
+
+  const makeError = (query, label, prefsUrl, message) => {
+    const aside = buildCard(query, label, prefsUrl, 'Unavailable', false);
+    const p = document.createElement('p');
+    p.className = 'qerror';
+    p.textContent = `${message} Web results are unaffected.`;
+    const foot = document.createElement('div');
+    foot.className = 'qfoot';
+    const actions = document.createElement('div');
+    actions.className = 'qactions';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'qretry';
+    retry.dataset.answerRetry = '1';
+    retry.textContent = 'Retry';
+    const link = document.createElement('a');
+    link.className = 'qaction';
+    link.href = prefsUrl;
+    link.textContent = 'Switch provider';
+    actions.append(retry, link);
+    foot.append(actions);
+    aside.append(p, foot);
+    return aside;
+  };
+
+  const replaceWithHtml = (current, html) => {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html.trim();
+    const next = tpl.content.firstElementChild;
+    if (next && next.matches('aside.quick')) {
+      current.replaceWith(next);
+      return true;
+    }
+    return false;
+  };
+
+  const loadAnswer = (card, forceNocache) => {
+    if (!card || card.dataset.answerLoading === '1') return;
+    const query = card.dataset.answerQuery || '';
+    if (!query) return;
+    const label = card.dataset.answerLabel || 'Quick answer';
+    const prefsUrl = card.dataset.answerPrefs || '/preferences';
+    const nocache = forceNocache || card.dataset.answerNocache === '1';
+
+    let active = card;
+    if (!card.classList.contains('qloading')) {
+      active = makeLoading(query, label, prefsUrl);
+      card.replaceWith(active);
+    }
+    active.dataset.answerLoading = '1';
+
+    const url = '/api/answer?q=' + encodeURIComponent(query) + (nocache ? '&nocache=1' : '');
+    fetch(url, {headers: {'Accept': 'application/json'}, credentials: 'same-origin'})
+      .then(async response => {
+        const isJson = (response.headers.get('content-type') || '').includes('application/json');
+        const data = isJson ? await response.json() : null;
+        if (response.ok && data && typeof data.html === 'string' && replaceWithHtml(active, data.html)) {
+          return;
+        }
+        const msg = (data && data.error)
+          || (response.status === 429
+            ? 'Too many requests. Wait a minute and try again.'
+            : 'Could not load the quick answer right now.');
+        active.replaceWith(makeError(query, label, prefsUrl, msg));
+      })
+      .catch(() => {
+        active.replaceWith(makeError(query, label, prefsUrl,
+          'Could not reach the server to load the quick answer.'));
+      });
+  };
+
+  const pending = document.querySelector('aside.quick[data-answer-pending="1"]');
+  if (pending) loadAnswer(pending, false);
+
+  document.addEventListener('click', event => {
+    const btn = event.target.closest && event.target.closest('button[data-answer-retry]');
+    if (!btn) return;
+    const card = btn.closest('aside.quick');
+    if (card) loadAnswer(card, true);
+  });
+})();
+"""
+
+
 def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> str:
     theme_attr = f' data-theme="{escape(theme)}"' if theme in ("light", "dark") else ""
     return f"""<!doctype html>
@@ -497,6 +657,7 @@ def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> s
 <style>{CSS}</style></head>
 <body data-imp="{escape(impression_id)}">{body}
 <script>{AUTOSUGGEST_JS}</script>
+<script>{QUICK_ANSWER_JS}</script>
 <script>
 // click beacon: send before navigation so the click is attributed to this
 // impression and position; capture phase runs before the anchor navigates
@@ -727,8 +888,32 @@ _ANSWER_TOKEN = re.compile(
     r"\[([^\]\n]{1,300})\]\((https?://[^\s)]+)\)|((?:\[\d{1,2}\])+)|(\*\*[^*\n]{1,300}\*\*)")
 
 
-def _answer_inline(text: str, citations: list, target: str) -> str:
-    """Escape vendor prose while preserving only links, [n] citations and bold."""
+def _canonical_citations(citations: list) -> tuple[list, dict[int, int]]:
+    """Build one canonical deduplicated list of safe citations and a 1-based index map."""
+    visible: list = []
+    index_map: dict[int, int] = {}
+    url_to_canon: dict[str, int] = {}
+    for orig_idx, citation in enumerate(citations, start=1):
+        safe = _safe_href(citation.url)
+        if safe == "#":
+            continue
+        if safe in url_to_canon:
+            index_map[orig_idx] = url_to_canon[safe]
+        else:
+            canon_idx = len(visible) + 1
+            url_to_canon[safe] = canon_idx
+            index_map[orig_idx] = canon_idx
+            visible.append(citation)
+    return visible, index_map
+
+
+def _answer_inline(text: str, citations: list, target: str,
+                   index_map: dict[int, int] | None = None) -> str:
+    """Escape vendor prose while preserving only links, renumbered [n] citations and bold."""
+    if index_map is None:
+        visible_sources, index_map = _canonical_citations(citations)
+    else:
+        visible_sources = citations
     out: list[str] = []
     pos = 0
     for match in _ANSWER_TOKEN.finditer(text):
@@ -739,17 +924,19 @@ def _answer_inline(text: str, citations: list, target: str) -> str:
             out.append(f'<a href="{escape(safe)}" rel="noopener"{target}>{escape(label)}</a>')
         elif number:
             cluster: list[str] = []
+            seen_in_cluster: set[int] = set()
             for marker in re.findall(r"\d{1,2}", number):
-                index = int(marker) - 1
-                if 0 <= index < len(citations) and _safe_href(citations[index].url) != "#":
-                    source = citations[index]
-                    cluster.append(
-                        f'<sup class="qcite"><a href="{escape(_safe_href(source.url))}" '
-                        f'rel="noopener"{target} aria-label="Source {marker}: {escape(source.title)}">'
-                        f'[{marker}]</a></sup>')
-                else:
-                    cluster.append(escape(f"[{marker}]"))
-            out.append(f'<span class="qcluster">{"".join(cluster)}</span>')
+                canon_idx = index_map.get(int(marker))
+                if canon_idx is None or canon_idx in seen_in_cluster:
+                    continue
+                seen_in_cluster.add(canon_idx)
+                source = visible_sources[canon_idx - 1]
+                cluster.append(
+                    f'<sup class="qcite"><a href="{escape(_safe_href(source.url))}" '
+                    f'rel="noopener"{target} aria-label="Source {canon_idx}: {escape(source.title)}">'
+                    f'[{canon_idx}]</a></sup>')
+            if cluster:
+                out.append(f'<span class="qcluster">{"".join(cluster)}</span>')
         elif bold:
             out.append(f"<strong>{escape(bold[2:-2])}</strong>")
         pos = match.end()
@@ -757,11 +944,42 @@ def _answer_inline(text: str, citations: list, target: str) -> str:
     return "".join(out)
 
 
-def _quick_answer(answer, new_tab: bool = False) -> str:
+def _answer_prefs_url(query: str = "") -> str:
+    return "/preferences?" + urlencode({"q": query}) if query else "/preferences"
+
+
+def _quick_answer_loading(engine: str, query: str, sync_url: str = "",
+                          nocache: bool = False) -> str:
+    spec = BY_NAME.get(engine)
+    label = spec.label if spec else engine
+    prefs_url = _answer_prefs_url(query)
+    noscript = (f'<noscript><p class="qnoscript">JavaScript is off. '
+                f'<a href="{escape(sync_url)}">Load quick answer</a></p></noscript>'
+                if sync_url else "")
+    head = (f'<div class="qhead"><h2 id="quick-answer-title">Quick answer</h2>'
+            f'<span class="qsep" aria-hidden="true">·</span>'
+            f'<span class="qengine">{escape(label)}</span>'
+            f'<span class="qmeta">Loading answer...</span></div>')
+    skel = ('<div class="qskel" aria-hidden="true">'
+            '<div class="qskel-line"></div>'
+            '<div class="qskel-line"></div>'
+            '<div class="qskel-line short"></div></div>')
+    foot = (f'<div class="qfoot"><span>Web results are ready below.</span>'
+            f'<a class="qaction" href="{escape(prefs_url)}">Switch provider</a></div>')
+    return (f'<aside class="quick qloading" aria-labelledby="quick-answer-title" aria-busy="true" '
+            f'data-answer-pending="1" data-answer-query="{escape(query)}" '
+            f'data-answer-nocache="{"1" if nocache else "0"}" '
+            f'data-answer-engine="{escape(engine)}" data-answer-label="{escape(label)}" '
+            f'data-answer-prefs="{escape(prefs_url)}">{head}{skel}{noscript}{foot}</aside>')
+
+
+def _quick_answer(answer, new_tab: bool = False, query: str = "",
+                  sync_url: str = "") -> str:
     if answer is None:
         return ""
     spec = BY_NAME.get(answer.engine)
     label = spec.label if spec else answer.engine
+    prefs_url = _answer_prefs_url(query)
     if answer.cached_age is not None:
         age = "just now" if answer.cached_age < 10 else f"{_human_age(answer.cached_age)} ago"
         timing = f"cached {age}"
@@ -775,20 +993,22 @@ def _quick_answer(answer, new_tab: bool = False) -> str:
             f'<span class="qengine">{escape(label)}</span>'
             f'<span class="qmeta" title="{timing_title}">{escape(timing)}</span></div>')
     if not answer.ok:
-        return (f'<aside class="quick" aria-labelledby="quick-answer-title">{head}'
-                f'<p class="qerror">{escape(label)} could not answer '
-                f'({escape(answer.error or "unknown error")}). Web results are unaffected.</p></aside>')
+        err_msg = answer.error or "The answer provider could not answer this question."
+        noscript = (f'<noscript><a class="qaction" href="{escape(sync_url)}">Retry without JavaScript</a></noscript>'
+                    if sync_url else "")
+        foot = (f'<div class="qfoot"><div class="qactions">'
+                f'<button type="button" class="qretry" data-answer-retry="1">Retry</button>'
+                f'<a class="qaction" href="{escape(prefs_url)}">Switch provider</a>'
+                f'{noscript}</div></div>')
+        return (f'<aside class="quick" aria-labelledby="quick-answer-title" '
+                f'data-answer-query="{escape(query)}" data-answer-engine="{escape(answer.engine)}" '
+                f'data-answer-label="{escape(label)}" data-answer-prefs="{escape(prefs_url)}">{head}'
+                f'<p class="qerror">{escape(err_msg)} Web results are unaffected.</p>{foot}</aside>')
+    visible_sources, index_map = _canonical_citations(answer.citations)
     paragraphs = re.split(r"\n\s*\n", answer.text.strip())
-    content = "".join(f'<p>{_answer_inline(p, answer.citations, target)}</p>'
+    content = "".join(f'<p>{_answer_inline(p, visible_sources, target, index_map)}</p>'
                       for p in paragraphs if p.strip())
     sources = ""
-    visible_sources = []
-    seen_urls = set()
-    for citation in answer.citations:
-        if _safe_href(citation.url) == "#" or citation.url in seen_urls:
-            continue
-        seen_urls.add(citation.url)
-        visible_sources.append(citation)
     if visible_sources:
         rows = "".join(
             f'<li><a href="{escape(_safe_href(c.url))}" rel="noopener"{target}>'
@@ -810,7 +1030,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  reps: dict | None = None,
                  new_tab: bool = False,
                  mode: str = "web", suggest: bool = False,
-                 quick_answer=None) -> str:
+                 quick_answer=None, quick_answer_pending: str = "",
+                 nocache: bool = False) -> str:
     by_name = {s.name: s for s in all_engines}
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
@@ -888,13 +1109,25 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
               f'<span class="pos">page {page}</span>'],
              [next_link or '<span class="side gap"></span>'])
 
+    sync_base = _page_url(q, page, engines_on, time_range, ss, per, mode) + "&answer_sync=1"
+    if quick_answer is not None:
+        quick_html = _quick_answer(quick_answer, new_tab, query=q,
+                                   sync_url=sync_base + "&nocache=1")
+    elif quick_answer_pending:
+        quick_html = _quick_answer_loading(
+            quick_answer_pending, q,
+            sync_url=sync_base + ("&nocache=1" if nocache else ""),
+            nocache=nocache)
+    else:
+        quick_html = ""
+
     body = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, mode, suggest=suggest)}
   <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
 </div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
 <div class="wrap">
-  {_quick_answer(quick_answer, new_tab)}
+  {quick_html}
   <div class="status">
     <span class="count">{count_plain}</span>
     <details class="diag">
