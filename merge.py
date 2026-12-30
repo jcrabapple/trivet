@@ -16,7 +16,7 @@ TRACKING_PREFIXES = ("utm_", "mc_", "hs_", "pk_", "oly_", "vero_",
                      "__cf_chl_", "__mp_", "wpappninja", "wpmobile")
 TRACKING_EXACT = {
     "fbclid", "gclid", "dclid", "msclkid", "yclid", "igshid", "twclid", "srsltid",
-    "ref", "ref_src", "referrer", "source", "src", "s", "si", "spm", "vl",
+    "ref", "ref_src", "referrer", "si", "spm", "vl",
     "share", "share_id", "cmpid", "campaign", "__twitter_impression",
     "utm", "trk", "highlight", "noredirect", "no_redirect",
     "test_uuid", "test_variant",
@@ -24,17 +24,28 @@ TRACKING_EXACT = {
 DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
+def host_of(url: str) -> str:
+    """Normalized hostname without scheme, userinfo, port, trailing dot, or www."""
+    try:
+        host = (urlsplit((url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
 def canonical_url(url: str) -> str:
     """Stable dedupe key: drop scheme drift, www, tracking params, fragments."""
     try:
         parts = urlsplit(url.strip())
+        port = parts.port
     except ValueError:
         return url.strip()
-    host = (parts.hostname or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
     if host.startswith("www."):
         host = host[4:]
-    port = parts.port
-    if port and DEFAULT_PORTS.get(parts.scheme) != str(port):
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if port and DEFAULT_PORTS.get(parts.scheme.lower()) != str(port):
         host = f"{host}:{port}"
 
     path = parts.path or "/"
@@ -95,8 +106,7 @@ class MergedHit:
 
     @property
     def domain(self) -> str:
-        host = urlsplit(self.url).netloc.lower()
-        return host[4:] if host.startswith("www.") else host
+        return host_of(self.url)
 
 
 def merge(results: list[EngineResult], k: int = 60,
@@ -146,8 +156,19 @@ def merge(results: list[EngineResult], k: int = 60,
                     entry.width, entry.height = hit.width, hit.height
             if res.name not in entry.engines:
                 entry.engines.append(res.name)
-            entry.sources.append({"e": res.name, "r": hit.rank, "s": hit.score})
-            entry.score += w / (k + hit.rank)
+                entry.sources.append({"e": res.name, "r": hit.rank, "s": hit.score})
+                entry.score += w / (k + hit.rank)
+            else:
+                # Same engine returned two URLs that canonicalize identically: never
+                # double-count RRF or fake multi-engine consensus; keep the better rank.
+                for src in entry.sources:
+                    if src["e"] == res.name:
+                        if hit.rank < src["r"]:
+                            entry.score += w / (k + hit.rank) - w / (k + src["r"])
+                            src["r"] = hit.rank
+                            if hit.score is not None:
+                                src["s"] = hit.score
+                        break
             entry.best_rank = min(entry.best_rank, hit.rank)
             if not entry.snippet and hit.snippet:
                 entry.snippet = hit.snippet
