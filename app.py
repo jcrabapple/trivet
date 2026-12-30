@@ -325,6 +325,12 @@ async def _run_specs(specs, query, fetch, opts, results_out, mode: str = "web"):
 MAX_QUERY = 512
 
 
+def _max_page(mode: str, per: int) -> int:
+    cap = 60 if mode == "images" else 50
+    per_eff = max(1, per)
+    return max(1, (cap + per_eff - 1) // per_eff)
+
+
 async def search(query: str, engine_names: list[str], page: int, per: int,
                  ss: str, time_range: str, use_cache: bool = True,
                  ranker: str = "v1", deep_policy: str = "auto",
@@ -332,6 +338,8 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     query = query[:MAX_QUERY]
     specs = [BY_NAME[n] for n in engine_names if n in BY_NAME]
     cap = 60 if mode == "images" else 50
+    max_page = _max_page(mode, per)
+    page = min(max(1, page), max_page)
     fetch = min(cap, max(per, page * per))
     key = cache.make_key(query, [s.name for s in specs], time_range, ss, fetch,
                          deep_policy, mode=mode)
@@ -547,6 +555,7 @@ async def search_page(
     ss_cur, per_cur, time_range = _prefs(request, ss, per, time)
     if mode == "images":
         per_cur = per if per in IMAGE_PER_CHOICES else IMAGE_PER_DEFAULT
+    page = min(page, _max_page(mode, per_cur))
 
     if not q:
         web_chosen = set(_pick_engines(request, None, pool=ENGINES))

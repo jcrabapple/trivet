@@ -1289,3 +1289,200 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+def test_results_page_errbox_renders_inside_main_outside_header(env):
+    render = _fresh("render")
+    providers = _fresh("providers")
+    spec = providers.BY_NAME["brave"]
+
+    html = render.results_page(
+        q="test", hits=[], page=1, per=10, total_unique=0, elapsed=0.12,
+        results=[providers.EngineResult(name="brave", ok=True, ms=120)],
+        engines_on={"brave"}, all_engines=[spec], time_range="any", ss="moderate",
+        error="Search temporarily unavailable",
+    )
+    header_end = html.index("</header>")
+    main_start = html.index('<main class="wrap">')
+    err_pos = html.index("Search temporarily unavailable")
+    status_pos = html.index('<div class="status">')
+
+    assert err_pos > header_end
+    assert main_start < err_pos < status_pos
+
+
+def test_results_page_maps_engine_errors_to_plain_language_with_recovery_links(env):
+    import re
+    render = _fresh("render")
+    providers = _fresh("providers")
+    merge_mod = _fresh("merge")
+
+    hit = merge_mod.MergedHit(
+        title="Example", url="https://example.org/test",
+        snippet="Example result snippet.", engines=["firecrawl"],
+        score=0.02, best_rank=1, sources=[{"e": "firecrawl", "r": 1}],
+    )
+    specs = [providers.BY_NAME["brave"], providers.BY_NAME["firecrawl"]]
+
+    cases = [
+        ("HTTP 401", "rejected the API key"),
+        ("HTTP 403", "denied access"),
+        ("HTTP 429", "rate-limited"),
+        ("HTTP 503", "temporary server error"),
+        ("timeout", "timed out"),
+        ("ConnectError", "could not be reached"),
+        ("JSONDecodeError", "could not complete the search"),
+    ]
+    for raw_err, expected_phrase in cases:
+        html = render.results_page(
+            q="test", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.52,
+            results=[
+                providers.EngineResult(name="brave", ok=False, ms=110, error=raw_err),
+                providers.EngineResult(name="firecrawl", ok=True, ms=410),
+            ],
+            engines_on={"brave", "firecrawl"}, all_engines=specs,
+            time_range="any", ss="moderate",
+        )
+        m = re.search(r'<div class="errbox"[^>]*>(.*?)</div>', html, re.S)
+        assert m is not None
+        errbox = m.group(1)
+        assert expected_phrase in errbox
+        assert raw_err not in errbox
+        assert "nocache=1" in errbox
+        assert ">Retry</a>" in errbox
+        assert 'href="/settings/keys"' in errbox
+        # Partial failure keeps returned hits visible
+        assert "https://example.org/test" in html
+
+
+def test_results_page_empty_states_cover_web_and_all_engines_failed(env):
+    render = _fresh("render")
+    providers = _fresh("providers")
+
+    # Web mode with no configured engines
+    no_engines_html = render.results_page(
+        q="python", hits=[], page=1, per=10, total_unique=0, elapsed=0.01,
+        results=[], engines_on=set(), all_engines=[],
+        time_range="any", ss="moderate", mode="web",
+    )
+    assert "No search engines are configured." in no_engines_html
+    assert 'href="/settings/keys"' in no_engines_html
+
+    # All active engines failed
+    spec = providers.BY_NAME["brave"]
+    all_failed_html = render.results_page(
+        q="python", hits=[], page=1, per=10, total_unique=0, elapsed=0.25,
+        results=[providers.EngineResult(name="brave", ok=False, ms=250, error="HTTP 401")],
+        engines_on={"brave"}, all_engines=[spec],
+        time_range="any", ss="moderate", mode="web",
+    )
+    assert "All search engines failed" in all_failed_html
+    assert 'href="/settings/keys"' in all_failed_html
+    assert "nocache=1" in all_failed_html
+
+
+def test_results_page_status_css_and_visible_refresh_link(env):
+    render = _fresh("render")
+    providers = _fresh("providers")
+    spec = providers.BY_NAME["brave"]
+
+    assert ".status .count span" in render.CSS
+    assert ".status .hit" in render.CSS
+    assert ".status .refresh" in render.CSS
+    assert ".meta .hit" not in render.CSS
+    assert ".meta .refresh" not in render.CSS
+
+    html = render.results_page(
+        q="trivet", hits=[], page=1, per=10, total_unique=0, elapsed=0.0,
+        results=[providers.EngineResult(name="brave", ok=True, ms=90)],
+        engines_on={"brave"}, all_engines=[spec],
+        time_range="any", ss="moderate", cached_age=42.0,
+    )
+    status_pos = html.index('<div class="status">')
+    refresh_pos = html.index('class="refresh"')
+    diag_pos = html.index('<details class="diag">')
+
+    assert status_pos < refresh_pos < diag_pos
+    assert "↻ refresh" in html[status_pos:diag_pos]
+    assert "nocache=1" in html[status_pos:diag_pos]
+    assert '<span class="hit">cached ' in html[status_pos:diag_pos]
+
+
+def test_results_page_pagination_bounds_and_search_page_clamping(env, monkeypatch):
+    from fastapi.testclient import TestClient
+    render = _fresh("render")
+    providers = _fresh("providers")
+    merge_mod = _fresh("merge")
+    spec = providers.BY_NAME["brave"]
+
+    def make_hits(n: int):
+        return [
+            merge_mod.MergedHit(
+                title=f"Hit {i}", url=f"https://example.org/{i}",
+                snippet="snippet", engines=["brave"],
+                score=0.01, best_rank=i + 1, sources=[{"e": "brave", "r": i + 1}],
+            )
+            for i in range(n)
+        ]
+
+    # Partial page: no Next or page=2 links
+    partial = render.results_page(
+        q="test", hits=make_hits(4), page=1, per=10, total_unique=4, elapsed=0.2,
+        results=[providers.EngineResult(name="brave", ok=True, ms=200)],
+        engines_on={"brave"}, all_engines=[spec], time_range="any", ss="moderate",
+    )
+    assert "page=2" not in partial
+    assert "Next →" not in partial
+
+    # Full page below cap: show page=2 and Next, but drop dead page=3
+    full_p1 = render.results_page(
+        q="test", hits=make_hits(10), page=1, per=10, total_unique=10, elapsed=0.2,
+        results=[providers.EngineResult(name="brave", ok=True, ms=200)],
+        engines_on={"brave"}, all_engines=[spec], time_range="any", ss="moderate",
+    )
+    assert "page=2" in full_p1
+    assert "Next →" in full_p1
+    assert "page=3" not in full_p1
+
+    # At web cap (50 / 10 = 5): no page=6 or Next even when len(hits) == per
+    at_web_cap = render.results_page(
+        q="test", hits=make_hits(10), page=5, per=10, total_unique=50, elapsed=0.2,
+        results=[providers.EngineResult(name="brave", ok=True, ms=200)],
+        engines_on={"brave"}, all_engines=[spec], time_range="any", ss="moderate",
+    )
+    assert "page=6" not in at_web_cap
+    assert "Next →" not in at_web_cap
+    assert "← Previous" in at_web_cap
+
+    # At image cap (60 / 24 -> max_page = 3): no page=4 or Next
+    at_img_cap = render.results_page(
+        q="cats", hits=make_hits(24), page=3, per=24, total_unique=60, elapsed=0.2,
+        results=[providers.EngineResult(name="brave", ok=True, ms=200)],
+        engines_on={"brave"}, all_engines=[spec], time_range="any", ss="moderate",
+        mode="images",
+    )
+    assert "page=4" not in at_img_cap
+    assert "Next →" not in at_img_cap
+
+    # search_page clamps direct ?page=20 URLs to max_page (5 for web, per=10)
+    import base64
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    seen_pages: list[int] = []
+
+    async def fake_search(query, engine_names, page, per, ss, time_range, **kwargs):
+        seen_pages.append(page)
+        return {
+            "results": [], "merged": [], "ranked": [], "reps": {},
+            "window": [], "elapsed": 0.05, "fetch": 50, "cached_age": None,
+        }
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client = TestClient(app_mod.app)
+    resp = client.get("/search?q=test&page=20", headers=headers)
+    assert resp.status_code == 200
+    assert seen_pages == [5]
+    assert '<span class="cur">5</span>' in resp.text
+    assert "page=6" not in resp.text
+

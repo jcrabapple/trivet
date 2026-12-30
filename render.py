@@ -118,6 +118,8 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   color:var(--muted);font-size:12.5px;margin:14px 0 2px;flex-wrap:wrap}
 .status .count{color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;
   text-overflow:ellipsis}
+.status-right{display:flex;align-items:baseline;justify-content:flex-end;gap:12px;
+  flex-wrap:wrap;margin-left:auto}
 .diag{margin:0;flex:0 0 auto}
 .diag summary{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
   color:var(--muted);font-size:12.5px;list-style:none;white-space:nowrap;
@@ -146,11 +148,12 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .diaglinks a:hover{color:var(--fg)}
 /* only the phrases inside the count line are unbreakable; the count line itself
    must wrap, or a 320px viewport overflows by its width */
-.meta .count span{white-space:nowrap}
-.meta .hit{color:var(--ok)}
-.meta .refresh{color:var(--muted);text-decoration:underline;
+.status .count span{white-space:nowrap}
+.status .hit{color:var(--ok)}
+.status .refresh{color:var(--muted);text-decoration:underline;
   text-decoration-color:color-mix(in srgb,var(--muted) 55%,transparent);
-  text-underline-offset:2px;font-size:12px}
+  text-underline-offset:2px;font-size:12px;white-space:nowrap}
+.status .refresh:hover{color:var(--fg)}
 /* desktop wraps when all 10 web engines are configured so mouse users can reach
    every chip; phones switch to a single swipeable strip below 640px */
 .filters{position:relative;display:flex;gap:6px 14px;align-items:center;
@@ -247,9 +250,11 @@ html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}
 }
 .pages .side{display:inline-flex;align-items:center;min-height:40px;min-width:40px;
   justify-content:center}
-.errbox{border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin:14px 0;
-  font-size:12.5px;color:var(--muted)}
+.errbox{border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin:12px 0;
+  font-size:13px;color:var(--fg)}
 .errbox b{color:var(--danger);font-weight:600}
+.errbox a{color:var(--link);text-decoration:underline;text-underline-offset:2px}
+.errbox .sep{color:var(--muted);margin:0 4px}
 .none{padding:40px 0;color:var(--muted)}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
   color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
@@ -273,7 +278,8 @@ footer a{color:var(--muted)}
   form.search input[type=search]{flex:1 1 100%;min-width:0;font-size:16px;
     padding:11px 44px 11px 16px;border-radius:22px}
   header.top form.search button{width:38px;height:38px}
-  .status{margin:10px 0 0;font-size:12px;gap:8px;flex-wrap:nowrap}
+  .status{margin:10px 0 0;font-size:12px;gap:8px;flex-wrap:wrap}
+  .status-right{gap:8px}
   .diag summary{font-size:12px;gap:5px}
   /* the word costs the count its space on a phone; the + still opens the panel */
   .diag .dtxt{display:none}
@@ -801,6 +807,28 @@ def _quick_answer(answer, new_tab: bool = False) -> str:
             f'<div class="qbody">{content}</div>{sources}</aside>')
 
 
+def _describe_engine_error(label: str, error: str) -> str:
+    """Translate raw provider errors (HTTP codes, exception names) into plain language."""
+    err = (error or "").strip()
+    low = err.lower()
+    if low == "http 401":
+        return f"{label} rejected the API key."
+    if low == "http 403":
+        return f"{label} denied access."
+    if low == "http 429":
+        return f"{label} is rate-limited right now."
+    if low.startswith("http "):
+        code = low.split(None, 1)[1]
+        if code.isdigit() and 500 <= int(code) < 600:
+            return f"{label} had a temporary server error."
+        return f"{label} returned an error."
+    if low == "timeout" or "timeout" in low:
+        return f"{label} timed out."
+    if any(tok in low for tok in ("connect", "network", "readerror", "remoteprotocol", "proxy", "ssl")):
+        return f"{label} could not be reached."
+    return f"{label} could not complete the search."
+
+
 def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  total_unique: int, elapsed: float, results: list[EngineResult],
                  engines_on: set[str], all_engines: list[Spec], time_range: str,
@@ -814,12 +842,24 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     by_name = {s.name: s for s in all_engines}
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
+    refresh_url = _page_url(q, page, engines_on, time_range, ss, per, mode) + "&nocache=1"
 
     fail_box = ""
     if failed:
-        fail_box = '<div class="errbox"><b>Unavailable:</b> ' + " · ".join(
-            f'{escape(by_name[r.name].label if r.name in by_name else r.name)} ({escape(r.error)})'
-            for r in failed) + "</div>"
+        msgs = " ".join(
+            escape(_describe_engine_error(
+                by_name[r.name].label if r.name in by_name else r.name,
+                r.error,
+            ))
+            for r in failed
+        )
+        fail_box = (
+            f'<div class="errbox" role="status"><b>Unavailable:</b> {msgs} '
+            f'Check your key or retry this search. '
+            f'<a href="{escape(refresh_url)}">Retry</a>'
+            f'<span class="sep">·</span>'
+            f'<a href="/settings/keys">API key settings</a></div>'
+        )
 
     noun = "engine" if len(ok) == 1 else "engines"
     answered = (f'all {len(ok)} {noun} answered' if len(ok) == len(engines_on)
@@ -839,14 +879,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     count_plain = f"{total_unique:,} {unit}"
     answer_hint = answered
 
-    pager_bits = []
-    if page > 1:
-        pager_bits.append(f"page {page}")
-    pager_bits.append(
-        f'<a class="refresh" href="'
-        f'{escape(_page_url(q, page, engines_on, time_range, ss, per, mode) + chr(38) + "nocache=1")}" '
-        f'title="Search the engines again instead of using the cache">↻ refresh</a>')
-    pager_html = f'<span class="pager">{" · ".join(pager_bits)}</span>'
+    refresh_link = (
+        f'<a class="refresh" href="{escape(refresh_url)}" '
+        f'title="Search the engines again instead of using the cache">↻ refresh</a>'
+    )
+    pager_html = f'<span class="pager">page {page}</span>' if page > 1 else ""
 
     reps = reps or {}
     if mode == "images":
@@ -858,9 +895,19 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                                     new_tab, mode=mode)
                             for i, h in enumerate(hits, start=1))
     if not body_hits:
-        if mode in ("images", "news") and not all_engines:
-            body_hits = (f'<div class="none">No {mode}-capable engines are configured. '
-                         f'<a href="/settings/keys">Add an API key</a>.</div>')
+        if not all_engines:
+            if mode in ("images", "news"):
+                body_hits = (f'<div class="none">No {mode}-capable engines are configured. '
+                             f'<a href="/settings/keys">Add an API key</a>.</div>')
+            else:
+                body_hits = ('<div class="none">No search engines are configured. '
+                             '<a href="/settings/keys">Add an API key</a>.</div>')
+        elif failed and not ok:
+            body_hits = (
+                f'<div class="none">All search engines failed for <b>{escape(q)}</b>. '
+                f'<a href="{escape(refresh_url)}">Retry</a> · '
+                f'<a href="/settings/keys">API key settings</a></div>'
+            )
         else:
             kind = {"images": "images", "news": "news articles"}.get(mode, "results")
             body_hits = (f'<div class="none">No {kind} for <b>{escape(q)}</b>. '
@@ -869,18 +916,22 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     # pagination
     # three parts: previous, the number strip, next. Phones drop the strip and keep
     # the position plus Next, which is the only control you actually press there.
+    cap = 60 if mode == "images" else 50
+    max_page = max(1, (cap + max(1, per) - 1) // max(1, per))
+    has_next = len(hits) == per and page < max_page
     prev_link = next_link = ""
     nums: list[str] = []
     if hits or page > 1:
         if page > 1:
             prev_link = (f'<a class="side" rel="prev" href="'
                          f'{escape(_page_url(q, page - 1, engines_on, time_range, ss, per, mode))}">← Previous</a>')
-        for p in range(max(1, page - 2), page + 3):
+        last_num = page + 1 if has_next else page
+        for p in range(max(1, page - 2), last_num + 1):
             if p == page:
                 nums.append(f'<span class="cur">{p}</span>')
-            elif p == 1 or p <= page + 2:
+            else:
                 nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode))}">{p}</a>')
-        if len(hits) == per:
+        if has_next:
             next_link = (f'<a class="side" rel="next" href="'
                          f'{escape(_page_url(q, page + 1, engines_on, time_range, ss, per, mode))}">Next →</a>')
     pages = ([prev_link or '<span class="side gap"></span>'],
@@ -888,26 +939,32 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
               f'<span class="pos">page {page}</span>'],
              [next_link or '<span class="side gap"></span>'])
 
+    top_err = f'<div class="errbox" role="alert">{escape(error)}</div>' if error else ""
     body = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, mode, suggest=suggest)}
   <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
 </div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
-<div class="wrap">
+<main class="wrap">
+  {top_err}
   {_quick_answer(quick_answer, new_tab)}
   <div class="status">
     <span class="count">{count_plain}</span>
-    <details class="diag">
-      <summary aria-label="Search details: {answer_hint}">{timing}<span class="dtxt">details</span><span class="plus" aria-hidden="true">+</span></summary>
-      <div class="diagbody">
-        <div class="diagline">{answered}</div>
-        {_timings_grid(results, cached_age, {s.name: s.label for s in all_engines})}
-        <div class="diaglinks">{pager_html}
-          {_report_link(q, hits, page=page, per=per, results=results, engines_on=engines_on,
-                        time_range=time_range, ss=ss, cached_age=cached_age,
-                        labels={s.name: s.label for s in all_engines}, mode=mode)}</div>
-      </div>
-    </details>
+    <div class="status-right">
+      {timing}
+      {refresh_link}
+      <details class="diag">
+        <summary aria-label="Search details: {answer_hint}"><span class="dtxt">details</span><span class="plus" aria-hidden="true">+</span></summary>
+        <div class="diagbody">
+          <div class="diagline">{answered}</div>
+          {_timings_grid(results, cached_age, {s.name: s.label for s in all_engines})}
+          <div class="diaglinks">{pager_html}
+            {_report_link(q, hits, page=page, per=per, results=results, engines_on=engines_on,
+                          time_range=time_range, ss=ss, cached_age=cached_age,
+                          labels={s.name: s.label for s in all_engines}, mode=mode)}</div>
+        </div>
+      </details>
+    </div>
   </div>
   {fail_box}
   {_filters(q, engines_on, all_engines, time_range, ss, per, mode)}
@@ -916,9 +973,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   <footer><span>trivet</span><span>{len(all_engines)} engines available</span>
     <span>RRF fusion</span><a href="/preferences">Preferences</a>
     <a href="/stats">Engine stats</a></footer>
-</div>"""
-    if error:
-        body = body.replace('<div class="wrap">', f'<div class="wrap"><div class="errbox">{escape(error)}</div>', 1)
+</main>"""
     return layout(f"{q} · trivet" if q else "trivet", body, theme,
                   impression_id)
 
