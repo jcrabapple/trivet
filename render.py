@@ -139,37 +139,37 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   background:color-mix(in srgb,var(--warn) 8%,var(--bg));
   font-size:13px;line-height:1.45;color:var(--fg)}
 .setup-banner a{color:var(--accent);font-weight:600;white-space:nowrap}
-.status{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
-  gap:4px 12px;color:var(--muted);font-size:12.5px;margin:14px 0 6px}
-.status .count{color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;
-  text-overflow:ellipsis}
+.status{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;
+  gap:6px 10px;color:var(--muted);font-size:12px;margin:10px 0 4px}
+.status-main{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 6px;min-width:0}
+.status .count{color:var(--muted);min-width:0}
 .status .count span{white-space:nowrap}
-.status .hit{color:var(--ok)}
-.status .refresh{color:var(--muted);text-decoration:none;font-size:12px;white-space:nowrap;
-  display:inline-flex;align-items:center;min-height:28px;padding:2px 6px;border-radius:6px}
+.status .ssep{color:var(--muted);opacity:.6}
+.status .hit{color:var(--ok);white-space:nowrap}
+.status .refresh{position:relative;color:var(--muted);text-decoration:none;font-size:12px;
+  white-space:nowrap;display:inline-flex;align-items:center;gap:3px;min-height:26px;
+  padding:2px 6px;border-radius:6px}
 .status .refresh:hover{color:var(--fg);background:var(--chip);text-decoration:none}
-.status-meta{display:inline-flex;align-items:center;justify-content:flex-end;gap:10px;
-  flex-wrap:wrap;margin-left:auto}
 .status .hidden-note{color:var(--muted)}
 .status .hidden-note a{color:var(--link);text-decoration:underline;text-underline-offset:2px}
 .diag{display:contents}
-.diag summary{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
-  color:var(--muted);font-size:12.5px;list-style:none;white-space:nowrap;
-  min-height:30px;padding:3px 10px;border:1px solid var(--line);border-radius:99px;
-  background:color-mix(in srgb,var(--chip) 65%,transparent)}
-.diag summary:hover .dtxt,.diag summary:hover .plus{color:var(--fg)}
-.diag .dtxt{font-size:12px;font-weight:500;color:var(--fg);opacity:.85;letter-spacing:.01em}
+.diag summary{position:relative;display:inline-flex;align-items:center;gap:5px;cursor:pointer;
+  color:var(--muted);font-size:12px;list-style:none;white-space:nowrap;
+  min-height:26px;padding:2px 8px;border:1px solid var(--line);border-radius:99px;
+  background:transparent}
 .diag summary::-webkit-details-marker{display:none}
-.diag summary:hover{color:var(--fg);border-color:color-mix(in srgb,var(--fg) 24%,var(--line))}
+.diag summary:hover,.diag[open] summary{color:var(--fg);background:var(--chip);
+  border-color:color-mix(in srgb,var(--fg) 22%,var(--line))}
+.diag .dtxt{font-size:12px;font-weight:500;color:inherit}
 .diag .plus{display:inline-flex;align-items:center;justify-content:center;
-  width:16px;height:16px;border:1px solid color-mix(in srgb,var(--fg) 22%,transparent);
-  border-radius:50%;font-size:12px;line-height:1;color:var(--muted)}
+  width:14px;height:14px;border:1px solid color-mix(in srgb,var(--fg) 22%,transparent);
+  border-radius:50%;font-size:11px;line-height:1;color:var(--muted)}
 .diag .plus::before{content:"+"}
-.diag[open] .plus::before{content:"\2212"}
-.diag summary:hover .plus{border-color:var(--accent)}
-.diag[open] .plus{background:var(--chip)}
-.diagbody{grid-column:1 / -1;margin-top:6px;padding:10px 12px;border:1px solid var(--line);
-  border-radius:9px;background:color-mix(in srgb,var(--chip) 60%,transparent);width:100%}
+.diag[open] .plus::before{content:"\u2212"}
+.diag::details-content{grid-column:1 / -1;grid-row:2}
+.diagbody{grid-column:1 / -1;grid-row:2;margin-top:4px;padding:10px 12px;
+  border:1px solid var(--line);border-radius:9px;
+  background:color-mix(in srgb,var(--chip) 60%,transparent);width:100%}
 .diagline{color:var(--muted);font-size:11.5px;margin-bottom:6px}
 .tgrid{display:grid;grid-template-columns:1fr auto;gap:3px 14px;font-size:12px;
   font-variant-numeric:tabular-nums}
@@ -182,8 +182,8 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .diaglinks a{color:var(--muted)}
 .diaglinks a:hover{color:var(--fg)}
 /* compact dropdown filters: Capsule, Time, and Engines */
-.filters{position:relative;display:flex;gap:8px;align-items:center;
-  flex-wrap:wrap;margin:8px 0 14px;padding-bottom:11px;
+.filters{position:relative;display:flex;gap:7px;align-items:center;
+  flex-wrap:wrap;margin:10px 0 0;padding-bottom:10px;
   border-bottom:1px solid var(--line);font-size:13px}
 .fdd{position:relative;flex:0 0 auto}
 .fdd summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:6px;
@@ -245,12 +245,12 @@ dialog.ipreview .ipprov{font-size:11.5px;color:var(--muted)}
 dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
 .pers-toggle{display:inline-flex;align-items:center;gap:6px;min-height:30px;
   padding:4px 11px;border-radius:16px;font-size:12.5px;line-height:1.25;
-  border:1px solid var(--line);background:var(--field);color:var(--muted);
-  text-decoration:none;white-space:nowrap}
+  border:1px solid var(--line);background:var(--field);color:var(--fg);
+  font-weight:500;text-decoration:none;white-space:nowrap}
 .pers-toggle:hover{border-color:color-mix(in srgb,var(--fg) 28%,var(--line));
   background:var(--chip);color:var(--fg);text-decoration:none}
-.pers-toggle.on{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
-  background:color-mix(in srgb,var(--accent) 8%,var(--bg));color:var(--accent);font-weight:600}
+.pers-toggle.is-off{border-color:color-mix(in srgb,var(--warn) 45%,var(--line));
+  background:color-mix(in srgb,var(--warn) 8%,var(--bg));color:var(--warn);font-weight:600}
 .sw-badge{font-size:10.5px;border-radius:9px;padding:0 6px;line-height:1.6;white-space:nowrap;
   border:1px solid color-mix(in srgb,var(--ok) 38%,transparent);
   color:var(--ok);background:color-mix(in srgb,var(--ok) 8%,transparent)}
@@ -472,16 +472,14 @@ footer a{color:var(--muted)}
   form.search input[type=search]{flex:1 1 100%;min-width:0;font-size:16px;
     padding:11px 44px 11px 16px;border-radius:22px}
   header.top form.search button{width:38px;height:38px}
-  .status{margin:10px 0 6px;font-size:12.5px;gap:6px 8px}
-  .status-meta{gap:6px}
-  .diag summary{font-size:12px;gap:6px;min-height:44px;min-width:44px;padding:8px 12px}
+  .status{margin:8px 0 2px;font-size:12px;gap:6px 8px}
+  .status .refresh::after,.diag summary::after{content:"";position:absolute;inset:-8px -4px}
   /* compact dropdown bar wraps cleanly on phones; open menus span full width so
      they never clip past a 320-390px viewport edge */
-  .filters{gap:7px;margin:6px 0 12px;padding-bottom:10px}
+  .filters{gap:6px;margin:8px 0 0;padding-bottom:9px}
   .fdd{position:static}
-  .fdd summary{min-height:34px;padding:5px 11px;font-size:13px}
-  .pers-toggle{min-height:34px;padding:5px 11px;font-size:13px}
-  .qa-btn{margin-left:0;min-height:34px;padding:5px 11px;font-size:13px}
+  .fdd summary,.pers-toggle,.qa-btn{min-height:30px;padding:4px 10px;font-size:12.5px}
+  .qa-btn{margin-left:0}
   .qa-btn kbd{display:none}
   .fdd-menu{left:0;right:0;min-width:0;max-width:none;top:calc(100% - 2px)}
   .fdd-menu a,.fdd-check{min-height:38px}
@@ -1357,7 +1355,8 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
              time_range: str, ss: str, per: int, mode: str = "web",
              capsule=None, all_capsules: list | None = None,
              extra_html: str = "", img_size: str = "",
-             web_override: bool = False, personalized: bool = True) -> str:
+             web_override: bool = False, personalized: bool = True,
+             show_personalized: bool = False) -> str:
     cap_slug = getattr(capsule, "slug", "") if capsule else ""
     time_map = dict(TIME_LABELS)
 
@@ -1504,16 +1503,19 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         f'</form></div></details>'
     )
 
-    pers_href = base(personalized="" if not personalized else "0")
-    pers_cls = "pers-toggle on" if personalized else "pers-toggle"
-    pers_pressed = "true" if personalized else "false"
-    pers_title = ("Personal domain rules are active — click to show unpersonalized results"
-                  if personalized else "Showing unpersonalized results — click to re-enable domain rules")
-    pers_html = (
-        f'<a class="{pers_cls}" href="{escape(pers_href)}" '
-        f'aria-pressed="{pers_pressed}" title="{escape(pers_title)}">'
-        f'<span>Personalized</span></a>'
-    )
+    pers_html = ""
+    if show_personalized:
+        pers_href = base(personalized="" if not personalized else "0")
+        pers_cls = "pers-toggle on" if personalized else "pers-toggle is-off"
+        pers_pressed = "true" if personalized else "false"
+        pers_label = "Personalized" if personalized else "Personalized: Off"
+        pers_title = ("Personal domain rules are active — click to show unpersonalized results"
+                      if personalized else "Showing unpersonalized results — click to re-enable domain rules")
+        pers_html = (
+            f'<a class="{pers_cls}" href="{escape(pers_href)}" '
+            f'aria-pressed="{pers_pressed}" title="{escape(pers_title)}">'
+            f'<span>{pers_label}</span></a>'
+        )
     return f'<div class="filters">{"".join(dropdowns)}{pers_html}{extra_html}</div>'
 
 
@@ -2239,7 +2241,12 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     instant_html = _instant_card(instant_answer, web_url=web_fallback_url)
     diag_open = " open" if (total_unique == 0 or (results and not ok)) else ""
     status_html = "" if instant_only else f"""  <div class="status">
-    <span class="count">{count_plain}</span>
+    <div class="status-main">
+      <span class="count">{count_plain}</span>
+      <span class="ssep" aria-hidden="true">·</span>
+      {timing}
+    </div>
+    {refresh_link}
     <details class="diag"{diag_open}>
       <summary aria-label="Search details: {answer_hint}">
         <span class="dtxt">Details</span><span class="plus" aria-hidden="true"></span>
@@ -2253,7 +2260,6 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                         labels={s.name: s.label for s in all_engines}, mode=mode)}</div>
       </div>
     </details>
-    <div class="status-meta">{timing}{refresh_link}</div>
   </div>"""
     pages_html = "" if instant_only else f'<nav class="pages" aria-label="Result pages">{"".join(pages[0] + pages[1] + pages[2])}</nav>'
 
@@ -2333,12 +2339,12 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 </div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized)}</div></header>
 <main class="wrap">
   {top_err}
-  {instant_html}
-  <div id="qa-slot" aria-live="polite">{qa_slot_inner}</div>
+  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized))}
+  {ops_html}
 {status_html}
   {fail_box}
-  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, web_override=web_override, personalized=personalized)}
-  {ops_html}
+  {instant_html}
+  <div id="qa-slot" aria-live="polite">{qa_slot_inner}</div>
   {body_hits}
   {img_dialog}
   {pages_html}

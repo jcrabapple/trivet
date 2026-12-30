@@ -2947,6 +2947,26 @@ def test_pr4_pr8_results_layout_pagination_and_empty_recovery(env, monkeypatch):
     assert "page 3 / 3" in html
     assert "↻ Refresh" in html
     assert "Manage API keys" in html
+    assert html.index('class="filters"') < html.index('class="status"')
+    assert 'class="status-main"' in html
+    assert 'class="status-meta"' not in html
+    assert 'class="pers-toggle' not in html
+
+    with_rules = render.results_page(
+        q="rust", hits=hits, page=1, per=10, total_unique=10, elapsed=0.2,
+        results=[EngineResult("brave", True, ms=200)],
+        engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        user_rules={"example.com": "raise"},
+    )
+    assert 'class="pers-toggle on"' in with_rules
+    unpers_html = render.results_page(
+        q="rust", hits=hits, page=1, per=10, total_unique=10, elapsed=0.2,
+        results=[EngineResult("brave", True, ms=200)],
+        engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        personalized=False,
+    )
+    assert 'class="pers-toggle is-off"' in unpers_html
+    assert "Personalized: Off" in unpers_html
 
     # Exhausted page (page=5 on 20 results) shows Back to page 2 recovery pill.
     exhausted = render.results_page(
