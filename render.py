@@ -2748,9 +2748,10 @@ def feedback_page(totals: dict[str, int], positions: list[dict],
         exp_txt = ", ".join(ev.get("expected") or [])
         notes = ev.get("notes") or ""
         q_str = ev.get("query") or ""
+        notes_html = f'<div class="sub">{escape(notes)}</div>' if notes else ""
         eval_rows.append(
             f"<tr><td><a href='/debug/rank?{urlencode({'q': q_str})}'><b>{escape(q_str)}</b></a>"
-            f"{f'<div class=\"sub\">{escape(notes)}</div>' if notes else ''}</td>"
+            f"{notes_html}</td>"
             f"<td class='mono'>{escape(exp_txt)}</td>"
             f"<td><form method='post' action='/debug/eval' style='margin:0'>"
             f"<input type='hidden' name='csrf' value='{escape(csrf)}'>"
