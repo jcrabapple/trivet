@@ -92,25 +92,46 @@ def load_infisical(envs: tuple[str, ...] = ("dev", "prod"),
     return out
 
 
-def load_env() -> dict[str, str]:
+def load_env_with_sources() -> tuple[dict[str, str], dict[str, str]]:
     """Layer env files, keys entered in the web UI, then the process environment.
+
+    Returns ``(env, sources)`` where ``sources`` maps each key to its effective
+    origin: ``".env"``, ``"saved"``, ``"infisical"``, or ``"env"``.
 
     Precedence is deliberate: a key typed into Settings beats a stale line in a
     dotfile, and an explicit export beats both. Stored keys that cannot be
     decrypted (rotated secret) are skipped, so the remaining sources still apply.
     """
     env: dict[str, str] = {}
+    sources: dict[str, str] = {}
     for path in ([os.path.expanduser(".env"), os.path.expanduser("~/.config/trivet/trivet.env")]
                  + sorted(glob.glob(os.path.expanduser("~/.config/environment.d/*.conf")))):
+        before = set(env)
         _read_env_file(env, path)
+        for k in set(env) - before:
+            sources[k] = ".env"
     try:
         import secrets_store
-        env.update({k: v for k, v in secrets_store.load().items() if v})
+        for k, v in secrets_store.load().items():
+            if v:
+                env[k] = v
+                sources[k] = "saved"
     except Exception:  # noqa: BLE001 - no cryptography or no DB is not fatal
         pass
-    env.update(load_infisical())
-    env.update({k: v for k, v in os.environ.items()
-                if k.endswith(("_API_KEY", "_API_TOKEN")) and v})
+    for k, v in load_infisical().items():
+        if v:
+            env[k] = v
+            sources[k] = "infisical"
+    for k, v in os.environ.items():
+        if k.endswith(("_API_KEY", "_API_TOKEN")) and v:
+            env[k] = v
+            sources[k] = "env"
+    return env, sources
+
+
+def load_env() -> dict[str, str]:
+    """Layer env files, keys entered in the web UI, then the process environment."""
+    env, _ = load_env_with_sources()
     return env
 
 

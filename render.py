@@ -1356,21 +1356,38 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 
 def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
               csrf: str, message: str = "", theme: str = "",
-              suggest: bool = False) -> str:
+              suggest: bool = False, message_kind: str = "saved") -> str:
     """API keys: write-only in the UI, encrypted at rest by secrets_store."""
+    source_labels = {
+        "env": "Environment",
+        ".env": ".env file",
+        "infisical": "Infisical",
+    }
+
     def row(spec: Spec) -> str:
         key_name = spec.env[0] if spec.env else ""
         info = status.get(key_name)
+        stored = bool(info and info.get("stored", True))
         if info:
-            state = (f'<span class="kstate ok">set ···{escape(info["last4"])}</span>'
-                     f'<span class="ksub">{_human_age(time.time() - info["updated_at"])} ago</span>')
+            source = info.get("source", "saved")
+            last4 = escape(info["last4"])
+            if source == "saved":
+                updated_at = info.get("updated_at")
+                sub = (f"{_human_age(time.time() - updated_at)} ago · database"
+                       if updated_at is not None else "database")
+                state = (f'<span class="kstate ok">Saved ···{last4}</span>'
+                         f'<span class="ksub">{escape(sub)}</span>')
+            else:
+                tag = source_labels.get(source, source)
+                state = (f'<span class="kstate ok">Active ···{last4}</span>'
+                         f'<span class="ktag">{escape(tag)}</span>')
         else:
             state = '<span class="kstate off">not set</span>'
         disabled = "" if can_store else " disabled"
         remove = (f'<button class="kdel" name="action" value="delete" formnovalidate'
                   f' onclick="return confirm(\'Remove this key? The engine stops working '
                   f'until a new one is saved.\')"{disabled}>Remove</button>'
-                  if info else "")
+                  if stored else "")
         return f"""<form class="krow" method="post" action="/settings/keys" autocomplete="off">
       <input type="hidden" name="csrf" value="{escape(csrf)}">
       <input type="hidden" name="key" value="{escape(key_name)}">
@@ -1388,9 +1405,23 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
     rows = "".join(row(s) for s in engines)
     banner = ""
     if not can_store:
-        banner = ('<p class="warn">Storage is disabled: no <code>TRIVET_SECRET_KEY</code> is set. '
-                  'Keys can still come from environment variables or a <code>.env</code> file.</p>')
-    msg = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
+        setup_cmd = "export TRIVET_SECRET_KEY=\"$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')\""
+        banner = (
+            '<div class="warn" role="status">'
+            '<p>Storage is disabled: no <code>TRIVET_SECRET_KEY</code> is set. '
+            'Keys can still come from environment variables or a <code>.env</code> file. '
+            'To enable encrypted storage, run this command and restart Trivet:</p>'
+            f'<pre class="cmd"><code>{escape(setup_cmd)}</code></pre>'
+            '</div>'
+        )
+    msg = ""
+    if message:
+        if message_kind == "error":
+            msg = f'<p class="err-msg" role="alert">{escape(message)}</p>'
+        elif message_kind == "removed":
+            msg = f'<p class="rm-msg" role="status">{escape(message)}</p>'
+        else:
+            msg = f'<p class="ok-msg" role="status">{escape(message)}</p>'
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
@@ -1410,26 +1441,39 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
 </div></div>"""
     extra = """
 .keys{display:flex;flex-direction:column;gap:10px;margin-top:12px}
-.krow{display:grid;grid-template-columns:1.1fr .9fr 1.4fr auto;gap:10px;align-items:center;
+.krow{display:grid;grid-template-columns:1.1fr .95fr 1.35fr auto;gap:10px;align-items:center;
   border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0}
 .kname{display:flex;flex-direction:column;gap:2px}
 .ksub{color:var(--muted);font-size:11px;font-family:ui-monospace,SFMono-Regular,monospace}
-.kstate-cell{display:flex;flex-direction:column;gap:2px}
-.kstate{font-size:12.5px;font-variant-numeric:tabular-nums}
+.kstate-cell{display:flex;flex-direction:column;gap:3px;align-items:flex-start}
+.kstate{font-size:12.5px;font-weight:500;font-variant-numeric:tabular-nums}
 .kstate.ok{color:var(--fg)}
-.kstate.off{color:var(--muted)}
+.kstate.off{color:var(--muted);font-weight:400}
+.ktag{display:inline-block;padding:1px 7px;border-radius:5px;font-size:11px;font-weight:500;
+  color:var(--muted);background:var(--chip);border:1px solid var(--line);line-height:1.45}
 .kinput{width:100%;min-width:0;border:1px solid var(--line);border-radius:7px;
   background:var(--field);color:var(--fg);padding:7px 9px;font:inherit;font-size:13px;
   -webkit-text-security:disc}
-.kacts{display:flex;gap:6px}
+.kacts{display:flex;gap:6px;align-items:center}
 .krow button{border:1px solid var(--line);background:var(--chip);color:var(--fg);
   border-radius:7px;padding:6px 10px;font:inherit;font-size:12.5px;cursor:pointer}
 .krow button[value=save]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-.kdel{color:var(--danger);border-color:color-mix(in srgb, var(--danger) 40%, transparent)}
-.warn{margin:10px 0 0;padding:9px 11px;border-left:2px solid #b45309;border-radius:0 8px 8px 0;
-  background:color-mix(in srgb, #b45309 10%, transparent);font-size:12.5px;color:var(--muted)}
-.ok-msg{margin:10px 0 0;padding:9px 11px;border-left:2px solid var(--accent);border-radius:0 8px 8px 0;
-  background:color-mix(in srgb, var(--accent) 8%, transparent);font-size:12.5px}
+.krow button.kdel{order:-1;background:transparent;color:var(--danger);
+  border-color:color-mix(in srgb, var(--danger) 45%, transparent)}
+.krow button.kdel:hover:not(:disabled){background:color-mix(in srgb, var(--danger) 8%, transparent)}
+.krow button:disabled,.kinput:disabled{opacity:.5;cursor:not-allowed}
+.warn{margin:10px 0 0;padding:10px 12px;border-left:3px solid #b45309;border-radius:0 8px 8px 0;
+  background:color-mix(in srgb, #b45309 10%, transparent);font-size:12.5px;color:var(--fg)}
+.warn p{margin:0;color:var(--muted)}
+.warn .cmd{margin:8px 0 0;padding:8px 10px;border-radius:6px;border:1px solid var(--line);
+  background:var(--field);color:var(--fg);font-size:12px;overflow-x:auto;
+  font-family:ui-monospace,SFMono-Regular,monospace;user-select:all}
+.ok-msg{margin:10px 0 0;padding:9px 12px;border-left:3px solid var(--accent);border-radius:0 8px 8px 0;
+  background:color-mix(in srgb, var(--accent) 8%, transparent);font-size:12.5px;color:var(--fg)}
+.rm-msg{margin:10px 0 0;padding:9px 12px;border-left:3px solid var(--muted);border-radius:0 8px 8px 0;
+  background:var(--chip);font-size:12.5px;color:var(--fg)}
+.err-msg{margin:10px 0 0;padding:9px 12px;border-left:3px solid var(--danger);border-radius:0 8px 8px 0;
+  background:color-mix(in srgb, var(--danger) 10%, transparent);font-size:12.5px;color:var(--danger)}
 @media (max-width:640px){
   .krow{grid-template-columns:1fr;gap:8px}
   .kacts{justify-content:flex-start}

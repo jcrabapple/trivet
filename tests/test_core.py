@@ -1289,3 +1289,214 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ------------------------------------------- local CSRF, banners & key sources
+def test_local_loopback_keys_csrf_save_and_delete(env):
+    import re
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+
+    # GET /settings/keys sets a signed HttpOnly SameSite=Lax tv_csrf cookie
+    # and populates every form's hidden csrf input.
+    page = client.get("/settings/keys")
+    assert page.status_code == 200
+    set_cookie = page.headers.get("set-cookie", "")
+    assert "tv_csrf=" in set_cookie
+    assert "httponly" in set_cookie.lower()
+    assert "samesite=lax" in set_cookie.lower()
+    tokens = re.findall(r'name="csrf" value="([^"]+)"', page.text)
+    assert tokens and len(tokens) == len(app_mod.SPECS)
+    assert len(set(tokens)) == 1
+    csrf = tokens[0]
+
+    # Save a valid key in local no-auth mode -> stores ciphertext, reloads engines, redirects to ?saved=
+    saved = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "value": "exa-secret-value-4b1e", "action": "save"},
+        headers={"Origin": "http://testserver"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303
+    assert saved.headers["location"] == "/settings/keys?saved=EXA_API_KEY"
+    assert any(s.name == "exa" for s in app_mod.ENGINES)
+    assert app_mod.secrets_store.load()["EXA_API_KEY"] == "exa-secret-value-4b1e"
+
+    after_save = client.get(saved.headers["location"])
+    assert '<p class="ok-msg" role="status">Saved EXA_API_KEY. The engine is available now.</p>' in after_save.text
+    assert "Saved ···4b1e" in after_save.text
+    assert "database" in after_save.text
+    assert "exa-secret-value" not in after_save.text
+
+    # Delete the key -> removes SQLite row, reloads engines, redirects to ?removed= with accurate copy
+    deleted = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "action": "delete"},
+        headers={"Origin": "http://testserver"},
+        follow_redirects=False,
+    )
+    assert deleted.status_code == 303
+    assert deleted.headers["location"] == "/settings/keys?removed=EXA_API_KEY"
+    assert "EXA_API_KEY" not in app_mod.secrets_store.load()
+    assert not any(s.name == "exa" for s in app_mod.ENGINES)
+
+    after_delete = client.get(deleted.headers["location"])
+    assert '<p class="rm-msg" role="status">Removed EXA_API_KEY from saved keys.</p>' in after_delete.text
+    assert "The engine is available now." not in after_delete.text
+    assert "Saved EXA_API_KEY removed" not in after_delete.text
+
+
+def test_keys_post_rejects_bad_csrf_cross_origin_and_short_key_with_err_banner(env):
+    import re
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+
+    page = client.get("/settings/keys")
+    csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+
+    # Bad CSRF token -> redirects to ?error=... and renders inside .err-msg
+    bad_csrf = client.post(
+        "/settings/keys",
+        data={"csrf": "wrong-token", "key": "EXA_API_KEY", "value": "exa-secret-value-4b1e", "action": "save"},
+        follow_redirects=False,
+    )
+    assert bad_csrf.status_code == 303
+    assert bad_csrf.headers["location"].startswith("/settings/keys?error=")
+    err_page = client.get(bad_csrf.headers["location"])
+    assert '<p class="err-msg" role="alert">Bad or expired form token.</p>' in err_page.text
+    assert 'class="ok-msg"' not in err_page.text
+
+    # Cross-origin Origin header is rejected even with valid CSRF token
+    cross_origin = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "value": "exa-secret-value-4b1e", "action": "save"},
+        headers={"Origin": "https://evil.example"},
+        follow_redirects=False,
+    )
+    assert cross_origin.status_code == 303
+    assert "Cross-site" in cross_origin.headers["location"]
+
+    # Cross-origin Referer header is also rejected
+    cross_referer = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "value": "exa-secret-value-4b1e", "action": "save"},
+        headers={"Referer": "https://evil.example/attack"},
+        follow_redirects=False,
+    )
+    assert cross_referer.status_code == 303
+    assert "Cross-site" in cross_referer.headers["location"]
+
+    # Short key -> redirects to ?error=... and renders inside .err-msg
+    short_key = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "value": "short", "action": "save"},
+        headers={"Origin": "http://testserver"},
+        follow_redirects=False,
+    )
+    assert short_key.status_code == 303
+    assert short_key.headers["location"].startswith("/settings/keys?error=")
+    short_page = client.get(short_key.headers["location"])
+    assert 'class="err-msg" role="alert"' in short_page.text
+    assert "Key looks too short to be real." in short_page.text
+    assert 'class="ok-msg"' not in short_page.text
+
+
+def test_keys_post_still_blocks_unauthenticated_non_loopback_and_keeps_auth_csrf(env):
+    from fastapi.testclient import TestClient
+
+    # Non-loopback without auth must stay blocked
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "0.0.0.0")
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+    page = client.get("/settings/keys")
+    assert "tv_csrf=" not in page.headers.get("set-cookie", "")
+    post = client.post(
+        "/settings/keys",
+        data={"csrf": "", "key": "EXA_API_KEY", "value": "exa-secret-value-4b1e", "action": "save"},
+        follow_redirects=False,
+    )
+    assert post.status_code == 303
+    assert "Key%20changes%20require%20authentication." in post.headers["location"]
+
+    # Authenticated mode continues using session-bound CSRF and does not issue tv_csrf
+    env.setenv("TRIVET_USER", "admin")
+    env.setenv("TRIVET_PASS", "hunter2")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    auth_mod = _fresh("auth")
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+    session_tok = auth_mod.issue_token("admin")
+    client.cookies.set(auth_mod.COOKIE_NAME, session_tok)
+    authed = client.get("/settings/keys")
+    assert authed.status_code == 200
+    assert "tv_csrf=" not in authed.headers.get("set-cookie", "")
+    expected = app_mod._csrf_token_for(session_tok)
+    assert f'name="csrf" value="{expected}"' in authed.text
+
+
+def test_keys_page_shows_env_and_dotenv_sources_and_hides_remove_for_non_db(env, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    env.setenv("EXA_API_KEY", "exa-from-env-4b1e")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("BRAVE_API_KEY=brave-from-dotenv-8c2a\n")
+    monkeypatch.chdir(tmp_path)
+
+    store = _fresh("secrets_store")
+    store.save("KEENABLE_API_KEY", "keenable-in-sqlite-9f4c")
+    _fresh("providers")
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+
+    html = client.get("/settings/keys").text
+    # Saved in SQLite: shows Saved + last4 + database + Remove button
+    assert "Saved ···9f4c" in html
+    assert "database" in html
+    # Environment key: shows Active + last4 + Environment tag, no full key
+    assert "Active ···4b1e" in html
+    assert '<span class="ktag">Environment</span>' in html
+    # .env file key: shows Active + last4 + .env file tag, no full key
+    assert "Active ···8c2a" in html
+    assert '<span class="ktag">.env file</span>' in html
+    # Never expose full key values in HTML
+    assert "exa-from-env" not in html
+    assert "brave-from-dotenv" not in html
+    assert "keenable-in-sqlite" not in html
+    # Only the single SQLite-backed key has a Remove button
+    assert html.count('value="delete"') == 1
+
+
+def test_keys_page_shows_setup_command_when_secret_unset(env):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.delenv("TRIVET_SECRET_KEY")
+    env.delenv("TRIVET_SESSION_SECRET")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+
+    html = client.get("/settings/keys").text
+    assert 'class="warn"' in html
+    assert "export TRIVET_SECRET_KEY=" in html
+    assert "secrets.token_urlsafe(32)" in html
+

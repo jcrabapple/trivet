@@ -14,6 +14,7 @@ import base64
 import binascii
 import hmac
 import os
+import secrets
 import sys
 import threading
 import time
@@ -41,7 +42,8 @@ import secrets_store
 import thumb_proxy
 from merge import MergedHit, engine_consensus, merge
 from providers import (BY_NAME, DEFAULT_ENGINES, SPECS, EngineResult, QueryOpts,
-                       available, load_env, parse_age_hours, run_engine)
+                       available, load_env, load_env_with_sources, parse_age_hours,
+                       run_engine)
 
 PER_CHOICES = (10, 20, 30)
 IMAGE_PER_DEFAULT = 24
@@ -252,12 +254,66 @@ def _rate_ok(bucket: str, limit: int = RATE_LIMIT) -> bool:
     return True
 
 
-def _csrf(request: Request) -> str:
-    """Token bound to the session, so a cross-site POST cannot add or drop a key."""
-    tok = _session(request)
-    if not tok:
-        return ""
+_LOCAL_CSRF_COOKIE = "tv_csrf"
+_LOCAL_CSRF_SECRET = secrets.token_bytes(32)
+
+
+def _local_csrf_enabled() -> bool:
+    return not (AUTH_USER and AUTH_PASS) and _loopback(BIND_HOST)
+
+
+def _sign_local_csrf(nonce: str) -> str:
+    return hmac.new(_LOCAL_CSRF_SECRET, f"tv-csrf:{nonce}".encode(), "sha256").hexdigest()[:32]
+
+
+def _issue_local_csrf() -> str:
+    nonce = secrets.token_urlsafe(24)
+    return f"{nonce}.{_sign_local_csrf(nonce)}"
+
+
+def _verify_local_csrf(cookie_val: str) -> bool:
+    if not cookie_val or "." not in cookie_val:
+        return False
+    nonce, _, sig = cookie_val.rpartition(".")
+    if not nonce or not sig:
+        return False
+    return hmac.compare_digest(_sign_local_csrf(nonce), sig)
+
+
+def _csrf_token_for(tok: str) -> str:
     return hmac.new(tok.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+
+def _same_origin(request: Request) -> bool:
+    """Verify Origin or Referer matches this server when supplied by the client."""
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    if not origin and not referer:
+        return True
+    candidate = origin or referer
+    if candidate.lower() == "null":
+        return False
+    req_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    req_scheme = (request.headers.get("x-forwarded-proto")
+                  or request.url.scheme or "http").split(",")[0].strip().lower()
+    parts = urlsplit(candidate)
+    return (bool(parts.scheme and parts.netloc)
+            and parts.scheme.lower() == req_scheme
+            and parts.netloc.lower() == req_host)
+
+
+def _csrf(request: Request) -> str:
+    """Token bound to the session, or a signed loopback cookie in local no-auth mode."""
+    if AUTH_USER and AUTH_PASS:
+        tok = _session(request)
+        if not tok:
+            return ""
+        return _csrf_token_for(tok)
+    if _loopback(BIND_HOST):
+        tok = request.cookies.get(_LOCAL_CSRF_COOKIE, "")
+        if _verify_local_csrf(tok):
+            return _csrf_token_for(tok)
+    return ""
 
 
 def _session(request: Request) -> str:
@@ -670,20 +726,73 @@ async def preferences(request: Request) -> Response:
                                            answer_engine=_answer_engine(request)))
 
 
+def _key_status() -> dict[str, dict[str, Any]]:
+    """Combine SQLite metadata with effective active key sources (last 4 chars only)."""
+    db_status = secrets_store.status()
+    env, sources = load_env_with_sources()
+    combined: dict[str, dict[str, Any]] = {}
+    all_keys = {name for spec in SPECS for name in spec.env} | set(db_status)
+    for name in all_keys:
+        db_info = db_status.get(name)
+        val = env.get(name, "")
+        src = sources.get(name, "")
+        if val and src:
+            entry: dict[str, Any] = {
+                "last4": val[-4:],
+                "source": src,
+                "stored": db_info is not None,
+            }
+            if db_info is not None:
+                entry["updated_at"] = db_info["updated_at"]
+            combined[name] = entry
+        elif db_info is not None:
+            combined[name] = {
+                "last4": db_info["last4"],
+                "source": "saved",
+                "stored": True,
+                "updated_at": db_info["updated_at"],
+            }
+    return combined
+
+
 @app.get("/settings/keys", response_class=HTMLResponse)
 async def keys_get(request: Request, saved: str | None = Query(None),
+                   removed: str | None = Query(None),
                    error: str | None = Query(None)) -> HTMLResponse:
     message = ""
+    message_kind = "saved"
     if saved:
         message = f"Saved {saved}. The engine is available now."
+        message_kind = "saved"
+    elif removed:
+        message = f"Removed {removed} from saved keys."
+        message_kind = "removed"
     elif error:
         message = error
+        message_kind = "error"
+
+    local_cookie = ""
+    if _local_csrf_enabled():
+        existing = request.cookies.get(_LOCAL_CSRF_COOKIE, "")
+        local_cookie = existing if _verify_local_csrf(existing) else _issue_local_csrf()
+        csrf_token = _csrf_token_for(local_cookie)
+    else:
+        csrf_token = _csrf(request)
+
     # every declared engine, not just the ones already keyed: this page is where
     # an unkeyed engine becomes available
-    return HTMLResponse(render.keys_page(
-        SPECS, secrets_store.status(), secrets_store.available(),
-        _csrf(request), message, _cookie(request, "theme"),
-        suggest=_suggest_enabled(request)))
+    resp = HTMLResponse(render.keys_page(
+        SPECS, _key_status(), secrets_store.available(),
+        csrf_token, message, _cookie(request, "theme"),
+        suggest=_suggest_enabled(request), message_kind=message_kind))
+    if local_cookie:
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+        resp.set_cookie(
+            _LOCAL_CSRF_COOKIE, local_cookie,
+            httponly=True, samesite="lax", secure=(proto == "https"),
+            path="/settings/keys",
+        )
+    return resp
 
 
 @app.post("/settings/keys")
@@ -693,6 +802,9 @@ async def keys_post(request: Request) -> Response:
         return RedirectResponse(
             "/settings/keys?error=" + quote("Key changes require authentication."),
             status_code=303)
+    if not _same_origin(request):
+        return RedirectResponse("/settings/keys?error=" + quote("Cross-site request blocked."),
+                                status_code=303)
     form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
     expected = _csrf(request)
     if not expected or not hmac.compare_digest(form.get("csrf", ""), expected):
@@ -708,7 +820,7 @@ async def keys_post(request: Request) -> Response:
         if action == "delete":
             secrets_store.delete(key)
             _reload_engines()
-            return RedirectResponse("/settings/keys?saved=" + quote(key + " removed"),
+            return RedirectResponse("/settings/keys?removed=" + quote(key),
                                     status_code=303)
         value = form.get("value", "").strip()
         if not value:
