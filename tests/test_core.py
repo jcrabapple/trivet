@@ -1289,3 +1289,97 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ------------------------------------------- dark mode tokens, contrast & theme
+def test_dark_mode_tokens_and_contrast_rules(env):
+    import re
+    render = _fresh("render")
+    css = render.CSS
+
+    root_block = re.search(r":root\{[^}]+\}", css)
+    dark_block = re.search(r'html\[data-theme="dark"\]\{[^}]+\}', css)
+    media_block = re.search(
+        r'@media \(prefers-color-scheme:dark\)\{\s*html:not\(\[data-theme="light"\]\)\{[^}]+\}',
+        css,
+    )
+    assert root_block and "--card:#fff;" in root_block.group(0)
+    assert dark_block and "--card:#1d2027;" in dark_block.group(0)
+    assert media_block and "--card:#1d2027;" in media_block.group(0)
+
+    assert 'html[data-theme="dark"] .flag[data-cat="ads"]' in css
+    assert 'html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}' in css
+    assert re.search(
+        r'@media \(prefers-color-scheme:dark\)\{\s*'
+        r'html:not\(\[data-theme="light"\]\) \.flag\[data-cat="ads"\],\s*'
+        r'html:not\(\[data-theme="light"\]\) \.flag\[data-cat="suspicious"\]\{color:#e0a458\}',
+        css,
+    )
+
+    keys_html = render.keys_page([], {}, True, "csrf-token", theme="dark")
+    assert 'data-theme="dark"' in keys_html
+    assert 'html[data-theme="dark"] .krow button[value=save]{color:#0b0d10}' in keys_html
+    assert re.search(
+        r'@media \(prefers-color-scheme:dark\)\{\s*'
+        r'html:not\(\[data-theme="light"\]\) \.krow button\[value=save\]\{color:#0b0d10\}',
+        keys_html,
+    )
+
+
+def test_theme_cookie_propagates_to_login_stats_and_debug_rank(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    render = _fresh("render")
+    ranking = _fresh("ranking")
+    app_mod = _fresh("app")
+
+    # Backwards-compatible defaults omit data-theme when theme is not provided.
+    assert '<html lang="en">' in render.login()
+    assert '<html lang="en">' in render.stats_page([], 24)
+    assert '<html lang="en">' in render.rank_debug("q", [], [], ranking.DEFAULT_CONFIG, False)
+    assert '<html lang="en" data-theme="dark">' in render.login(theme="dark")
+    assert '<html lang="en" data-theme="light">' in render.stats_page([], 24, theme="light")
+    assert '<html lang="en" data-theme="dark">' in render.rank_debug(
+        "q", [], [], ranking.DEFAULT_CONFIG, False, theme="dark"
+    )
+
+    async def fake_search(q, chosen, page, per, ss, time_range, use_cache=True, ranker="v1"):
+        return {"ranked": [], "cached_age": None, "reps": {}}
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Without cookie, data-theme is omitted.
+    assert '<html lang="en">' in client.get("/login").text
+    assert '<html lang="en">' in client.get("/stats", headers=headers).text
+    assert '<html lang="en">' in client.get("/debug/rank?q=test", headers=headers).text
+
+    # With tv_theme=dark cookie, all routes emit data-theme="dark".
+    client.cookies.set("tv_theme", "dark")
+    assert '<html lang="en" data-theme="dark">' in client.get("/login").text
+    assert '<html lang="en" data-theme="dark">' in client.get("/stats", headers=headers).text
+    assert '<html lang="en" data-theme="dark">' in client.get("/debug/rank?q=test", headers=headers).text
+
+    # All three error branches of POST /login preserve tv_theme.
+    bad_pw = client.post("/login", data={"password": "wrong", "next": "/"})
+    assert bad_pw.status_code == 401
+    assert '<html lang="en" data-theme="dark">' in bad_pw.text
+
+    monkeypatch.setattr(app_mod.auth, "blocked", lambda ip: True)
+    blocked = client.post("/login", data={"password": "hunter2", "next": "/"})
+    assert blocked.status_code == 429
+    assert '<html lang="en" data-theme="dark">' in blocked.text
+
+    monkeypatch.setattr(app_mod.auth, "blocked", lambda ip: False)
+    monkeypatch.setattr(app_mod.auth, "issue_token", lambda user: "")
+    no_secret = client.post("/login", data={"password": "hunter2", "next": "/"})
+    assert no_secret.status_code == 500
+    assert '<html lang="en" data-theme="dark">' in no_secret.text
+
+    # Invalid tv_theme falls back to system preference (omits data-theme).
+    client.cookies.set("tv_theme", "sepia")
+    assert '<html lang="en">' in client.get("/stats", headers=headers).text
+

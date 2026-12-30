@@ -475,7 +475,7 @@ def _safe_next(raw: str) -> str:
 async def login_page(request: Request, next: str = Query("/")) -> HTMLResponse:
     if auth.verify_token(_session(request)):
         return RedirectResponse(_safe_next(next), status_code=303)
-    return HTMLResponse(render.login(_safe_next(next)))
+    return HTMLResponse(render.login(_safe_next(next), theme=_cookie(request, "theme")))
 
 
 @app.post("/login", response_class=HTMLResponse)
@@ -485,19 +485,21 @@ async def login_submit(request: Request) -> Response:
     password = str(form.get("password", ""))
     user = str(form.get("user", AUTH_USER)) or AUTH_USER
     ip = _client_ip(request)
+    theme = _cookie(request, "theme")
 
     if auth.blocked(ip):
-        return HTMLResponse(render.login(nxt, "Too many attempts. Wait 15 minutes."),
+        return HTMLResponse(render.login(nxt, "Too many attempts. Wait 15 minutes.", theme=theme),
                             status_code=429)
     if not (hmac.compare_digest(user, AUTH_USER) and hmac.compare_digest(password, AUTH_PASS)):
         auth.record_failure(ip)
-        return HTMLResponse(render.login(nxt, "Wrong password."), status_code=401)
+        return HTMLResponse(render.login(nxt, "Wrong password.", theme=theme), status_code=401)
 
     auth.clear_failures(ip)
     token = auth.issue_token(AUTH_USER)
     if not token:
         return HTMLResponse(
-            render.login(nxt, "Cannot sign a session: no session secret is configured."),
+            render.login(nxt, "Cannot sign a session: no session secret is configured.",
+                         theme=theme),
             status_code=500)
     resp = RedirectResponse(nxt, status_code=303)
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
@@ -727,7 +729,7 @@ async def stats_page(request: Request, hours: int = Query(24)) -> HTMLResponse:
     hours = 168 if hours > 24 else 24
     return HTMLResponse(render.stats_page(
         stats.summary(hours), hours, {s.name: s.label for s in ENGINES},
-        suggest=_suggest_enabled(request)))
+        suggest=_suggest_enabled(request), theme=_cookie(request, "theme")))
 
 
 @app.get("/about", response_class=HTMLResponse)
@@ -778,7 +780,8 @@ async def debug_rank(request: Request, q: str = Query("", max_length=512),
                                           rrf["ranked"][:20],
                                           ranking.load_config(),
                                           data["cached_age"] is not None,
-                                          data.get("reps") or {}))
+                                          data.get("reps") or {},
+                                          theme=_cookie(request, "theme")))
 
 
 @app.post("/api/click")

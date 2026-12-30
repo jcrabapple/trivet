@@ -24,18 +24,18 @@ TIME_LABELS = (("any", "Any time"), ("day", "Past day"), ("week", "Past week"),
 
 CSS = """
 :root{
-  --bg:#fff; --fg:#1b1d21; --muted:#6b7280; --line:#e3e6ea; --field:#fff;
+  --bg:#fff; --fg:#1b1d21; --muted:#6b7280; --line:#e3e6ea; --field:#fff; --card:#fff;
   --link:#1a4fd6; --visited:#6b3fb5; --chip:#f3f5f8; --accent:#1a4fd6;
   --danger:#b42318; --ok:#127a4b;
 }
 html[data-theme="dark"]{
-  --bg:#15171b; --fg:#e7e9ee; --muted:#9aa3b2; --line:#2a2f38; --field:#1d2027;
+  --bg:#15171b; --fg:#e7e9ee; --muted:#9aa3b2; --line:#2a2f38; --field:#1d2027; --card:#1d2027;
   --link:#8ab4f8; --visited:#c0a8f0; --chip:#1f232b; --accent:#8ab4f8;
   --danger:#ff9a9a; --ok:#6ee7a8;
 }
 @media (prefers-color-scheme:dark){
   html:not([data-theme="light"]){
-    --bg:#15171b; --fg:#e7e9ee; --muted:#9aa3b2; --line:#2a2f38; --field:#1d2027;
+    --bg:#15171b; --fg:#e7e9ee; --muted:#9aa3b2; --line:#2a2f38; --field:#1d2027; --card:#1d2027;
     --link:#8ab4f8; --visited:#c0a8f0; --chip:#1f232b; --accent:#8ab4f8;
     --danger:#ff9a9a; --ok:#6ee7a8;
   }
@@ -211,6 +211,10 @@ article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1
   border-color:color-mix(in srgb,#b45309 40%,transparent)}
 html[data-theme="dark"] .flag[data-cat="ads"],
 html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="light"]) .flag[data-cat="ads"],
+  html:not([data-theme="light"]) .flag[data-cat="suspicious"]{color:#e0a458}
+}
 .dupes{font-size:11.5px;color:var(--muted);margin-top:6px}
 .igrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));
   gap:16px 14px;margin:12px 0 8px}
@@ -969,7 +973,7 @@ def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web") -> st
     return "/search?" + urlencode({k: v for k, v in params.items() if v})
 
 
-def login(next_path: str = "/", error: str = "") -> str:
+def login(next_path: str = "/", error: str = "", theme: str = "") -> str:
     err = (f'<p class="err">{escape(error)}</p>' if error else "")
     body = f"""<div class="wrap"><div class="home" style="padding-top:14vh">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
@@ -1002,7 +1006,7 @@ html[data-theme="dark"] .login button.solid{color:#0b0d10}
 .home .err{color:var(--danger);font-size:13px;margin-top:14px}
 .home .hint{color:var(--muted);font-size:12px;margin-top:22px}
 """
-    return layout("Sign in · trivet", body, "").replace("</style>", extra + "</style>")
+    return layout("Sign in · trivet", body, theme).replace("</style>", extra + "</style>")
 
 
 # --- "report a problem" ------------------------------------------------------
@@ -1116,7 +1120,7 @@ def _timings_line(results: list, cached_age: float | None,
 
 
 def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = None,
-               suggest: bool = False) -> str:
+               suggest: bool = False, theme: str = "") -> str:
     window = "last 24 hours" if hours <= 24 else "last 7 days"
     if not rows:
         body_rows = ('<tr><td colspan="7" style="color:var(--muted)">'
@@ -1171,11 +1175,11 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
 .report a{color:var(--muted)}
 .report a:hover{color:var(--fg)}
 """
-    return layout(f"Engine speed · trivet", body, "").replace("</style>", extra + "</style>")
+    return layout(f"Engine speed · trivet", body, theme).replace("</style>", extra + "</style>")
 
 
 def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
-               reps: dict | None = None) -> str:
+               reps: dict | None = None, theme: str = "") -> str:
     """Side-by-side of the v1 ranker against raw RRF, with every feature exposed.
 
     Without this table, "the ordering is wrong" is an opinion. With it, the weight
@@ -1223,7 +1227,7 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
 .rank .d{color:var(--muted);font-size:11.5px;margin-top:2px}
 .rank .up{color:var(--ok)} .rank .down{color:var(--danger)}
 """
-    return layout("Ranking debug", body, "").replace("</style>", extra + "</style>")
+    return layout("Ranking debug", body, theme).replace("</style>", extra + "</style>")
 
 
 def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
@@ -1425,6 +1429,10 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
 .krow button{border:1px solid var(--line);background:var(--chip);color:var(--fg);
   border-radius:7px;padding:6px 10px;font:inherit;font-size:12.5px;cursor:pointer}
 .krow button[value=save]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+html[data-theme="dark"] .krow button[value=save]{color:#0b0d10}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="light"]) .krow button[value=save]{color:#0b0d10}
+}
 .kdel{color:var(--danger);border-color:color-mix(in srgb, var(--danger) 40%, transparent)}
 .warn{margin:10px 0 0;padding:9px 11px;border-left:2px solid #b45309;border-radius:0 8px 8px 0;
   background:color-mix(in srgb, #b45309 10%, transparent);font-size:12.5px;color:var(--muted)}
