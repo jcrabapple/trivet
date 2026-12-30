@@ -114,25 +114,28 @@ header.top .nav a{color:var(--muted)}
 }
 html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   background:hsl(var(--h) 60% 60% / .16);border-color:hsl(var(--h) 60% 60% / .28)}
-.status{display:flex;justify-content:space-between;align-items:baseline;gap:12px;
-  color:var(--muted);font-size:12.5px;margin:14px 0 2px;flex-wrap:wrap}
+.status{display:flex;justify-content:space-between;align-items:center;gap:12px;
+  color:var(--muted);font-size:12.5px;margin:14px 0 6px;flex-wrap:wrap}
 .status .count{color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;
   text-overflow:ellipsis}
-.diag{margin:0;flex:0 0 auto}
+.diag{margin:0 0 0 auto;flex:0 0 auto;max-width:100%;text-align:right}
 .diag summary{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
   color:var(--muted);font-size:12.5px;list-style:none;white-space:nowrap;
-  min-height:26px;padding:0 2px;border-radius:6px}
+  min-height:30px;padding:3px 10px;border:1px solid var(--line);border-radius:99px;
+  background:color-mix(in srgb,var(--chip) 65%,transparent);
+  transition:background-color .12s,border-color .12s,color .12s}
+.diag summary:hover{color:var(--fg);background:var(--chip)}
 .diag summary:hover .dtxt,.diag summary:hover .plus{color:var(--fg)}
-.diag .dtxt{font-size:11.5px;letter-spacing:.01em}
+.diag .dtxt{font-size:12px;font-weight:500;color:var(--fg);opacity:.85;letter-spacing:.01em}
 .diag summary::-webkit-details-marker{display:none}
-.diag summary:hover{color:var(--fg)}
 .diag .plus{display:inline-flex;align-items:center;justify-content:center;
   width:17px;height:17px;border:1px solid color-mix(in srgb,var(--fg) 22%,transparent);
   border-radius:50%;font-size:12px;line-height:1;color:var(--muted)}
 .diag summary:hover .plus{border-color:var(--accent)}
 .diag[open] .plus{background:var(--chip)}
 .diagbody{margin-top:8px;padding:9px 11px;border:1px solid var(--line);border-radius:9px;
-  background:color-mix(in srgb,var(--chip) 60%,transparent);max-width:420px}
+  background:color-mix(in srgb,var(--chip) 60%,transparent);
+  max-width:min(420px,calc(100vw - 28px));text-align:left}
 .diagline{color:var(--muted);font-size:11.5px;margin-bottom:6px}
 .tgrid{display:grid;grid-template-columns:1fr auto;gap:3px 14px;font-size:12px;
   font-variant-numeric:tabular-nums}
@@ -151,17 +154,17 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .meta .refresh{color:var(--muted);text-decoration:underline;
   text-decoration-color:color-mix(in srgb,var(--muted) 55%,transparent);
   text-underline-offset:2px;font-size:12px}
-/* desktop wraps when all 10 web engines are configured so mouse users can reach
-   every chip; phones switch to a single swipeable strip below 640px */
-.filters{position:relative;display:flex;gap:6px 14px;align-items:center;
-  flex-wrap:wrap;margin:8px 0 14px;padding-bottom:11px;
+/* TIME and ENGINES stack as two full-width wrapping rows on both desktop and
+   phones so chips never clip mid-word or drift across Web, Images, and News */
+.filters{position:relative;display:flex;flex-direction:column;gap:7px;
+  margin:8px 0 14px;padding-bottom:12px;
   border-bottom:1px solid var(--line);font-size:13px}
-.fgroup{display:flex;align-items:center;gap:5px;flex:0 0 auto}
-.fgroup .strip{display:flex;flex-wrap:wrap;gap:3px;align-items:center}
-.filters .lbl{color:var(--fg);opacity:.55;margin-right:3px;font-size:11.5px;
-  line-height:1;text-transform:uppercase;letter-spacing:.04em}
-.filters a{padding:4px 9px;border-radius:14px;color:var(--muted);
-  border:1px solid transparent}
+.fgroup{display:flex;align-items:baseline;gap:8px;width:100%;min-width:0}
+.fgroup .strip{display:flex;flex-wrap:wrap;gap:4px;align-items:center;flex:1 1 auto;min-width:0}
+.filters .lbl{flex:0 0 56px;color:var(--fg);opacity:.55;font-size:11px;
+  line-height:1;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
+.filters a{padding:4px 10px;border-radius:99px;color:var(--muted);
+  border:1px solid transparent;white-space:nowrap}
 .filters a:hover{background:var(--chip);text-decoration:none}
 .filters a.on{background:var(--chip);color:var(--fg);font-weight:600;
   border-color:var(--line)}
@@ -273,24 +276,14 @@ footer a{color:var(--muted)}
   form.search input[type=search]{flex:1 1 100%;min-width:0;font-size:16px;
     padding:11px 44px 11px 16px;border-radius:22px}
   header.top form.search button{width:38px;height:38px}
-  .status{margin:10px 0 0;font-size:12px;gap:8px;flex-wrap:nowrap}
-  .diag summary{font-size:12px;gap:5px}
-  /* the word costs the count its space on a phone; the + still opens the panel */
-  .diag .dtxt{display:none}
-  /* one strip for both filter groups: the container scrolls, so the two groups
-     stay on the same line instead of each taking a row of its own */
-  .filters{overflow-x:auto;flex-wrap:nowrap;scrollbar-width:none;
-    -webkit-overflow-scrolling:touch;gap:0;margin:6px 0 12px;padding-bottom:6px}
-  .filters::-webkit-scrollbar{display:none}
-  .filters::after{content:"";position:sticky;right:0;flex:0 0 32px;align-self:stretch;
-    margin-left:-32px;pointer-events:none;
-    background:linear-gradient(to right,color-mix(in srgb,var(--bg) 0%,transparent),var(--bg))}
-  .fgroup{margin-right:12px;gap:5px}
-  .fgroup:last-child{margin-right:0}
-  .fgroup .lbl{flex:0 0 auto;margin:0;font-size:10.5px}
-  .fgroup .strip{overflow:visible;flex:0 0 auto;flex-wrap:nowrap;gap:4px}
-  .filters a{flex:0 0 auto;display:inline-flex;align-items:center;min-height:34px;
-    padding:0 11px;font-size:13px}
+  .status{margin:10px 0 6px;font-size:12.5px;gap:8px;flex-wrap:wrap}
+  .diag summary{font-size:12px;gap:6px;min-height:44px;min-width:44px;padding:8px 12px}
+  .filters{gap:8px;margin:6px 0 12px;padding-bottom:12px}
+  .fgroup{gap:8px}
+  .fgroup .lbl{flex:0 0 54px;font-size:10.5px}
+  .fgroup .strip{gap:4px 6px}
+  .filters a{display:inline-flex;align-items:center;min-height:32px;
+    padding:4px 10px;font-size:13px}
   article.res{padding:15px 0 16px}
   article.res h2{font-size:18px;line-height:1.3}
   article.res p{font-size:14px;
@@ -536,17 +529,32 @@ def _engine_pill(spec: Spec) -> str:
             f'{escape(spec.label)}</span>')
 
 
-def _search_form(q: str, mode: str = "web", suggest: bool = False) -> str:
+def _search_form(q: str, mode: str = "web", suggest: bool = False, *,
+                 time_range: str = "any", ss: str = "moderate",
+                 engines_on: set[str] | None = None,
+                 per: int | None = None) -> str:
     # The submit stays a real button so Enter and keyboard users work with JS off;
     # autocomplete only enhances that form when both the preference and Serper exist.
-    tab_input = (f'<input type="hidden" name="tab" value="{escape(mode)}">'
-                 if mode in ("images", "news") else "")
+    hidden: list[str] = []
+    if mode in ("images", "news"):
+        hidden.append(f'<input type="hidden" name="tab" value="{escape(mode)}">')
+    if time_range and time_range != "any":
+        hidden.append(f'<input type="hidden" name="time" value="{escape(time_range)}">')
+    if ss and ss != "moderate":
+        hidden.append(f'<input type="hidden" name="ss" value="{escape(ss)}">')
+    if engines_on:
+        hidden.append(
+            f'<input type="hidden" name="engines" value="{escape(",".join(sorted(engines_on)))}">')
+    default_per = 24 if mode == "images" else 10
+    if per is not None and per != default_per:
+        hidden.append(f'<input type="hidden" name="per" value="{int(per)}">')
+    hidden_inputs = "".join(hidden)
     combo_attrs = (' role="combobox" aria-autocomplete="list" aria-expanded="false"'
                    ' aria-controls="query-suggestions"' if suggest else "")
     popup = ('<div id="query-suggestions" class="suggestions" role="listbox"'
              ' aria-label="Search suggestions" hidden></div>' if suggest else "")
     enabled = ' data-suggest="1"' if suggest else ""
-    return f"""<form class="search" action="/search" method="get" role="search"{enabled}>{tab_input}
+    return f"""<form class="search" action="/search" method="get" role="search"{enabled}>{hidden_inputs}
   <div class="sb">
     <input type="search" name="q" value="{escape(q)}" placeholder="Search, or !bang a site"
            autocomplete="off" spellcheck="false" aria-label="Search query"{combo_attrs}>
@@ -890,7 +898,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 
     body = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form(q, mode, suggest=suggest)}
+  {_search_form(q, mode, suggest=suggest, time_range=time_range, ss=ss, engines_on=engines_on, per=per)}
   <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
 </div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
 <div class="wrap">
@@ -898,7 +906,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   <div class="status">
     <span class="count">{count_plain}</span>
     <details class="diag">
-      <summary aria-label="Search details: {answer_hint}">{timing}<span class="dtxt">details</span><span class="plus" aria-hidden="true">+</span></summary>
+      <summary aria-label="Search details: {answer_hint}">{timing}<span class="dtxt">Details</span><span class="plus" aria-hidden="true">+</span></summary>
       <div class="diagbody">
         <div class="diagline">{answered}</div>
         {_timings_grid(results, cached_age, {s.name: s.label for s in all_engines})}
@@ -1116,10 +1124,10 @@ def _timings_line(results: list, cached_age: float | None,
 
 
 def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = None,
-               suggest: bool = False) -> str:
+               suggest: bool = False, theme: str = "") -> str:
     window = "last 24 hours" if hours <= 24 else "last 7 days"
     if not rows:
-        body_rows = ('<tr><td colspan="7" style="color:var(--muted)">'
+        body_rows = ('<tr><td colspan="9" style="color:var(--muted)">'
                      'No samples yet in this window.</td></tr>')
         peak = 1
     else:
@@ -1147,19 +1155,37 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
   <h1>Engine speed · {window}</h1>
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
     Wall-clock per engine call, measured server-side. Bar is p95 relative to the slowest engine.</p>
-  <div class="tablewrap"><table class="stats"><thead><tr><th>Engine</th><th>calls</th>
+  <div class="tablewrap" tabindex="0" role="region" aria-label="Engine latency statistics"><table class="stats"><thead><tr><th>Engine</th><th>calls</th>
     <th>p50</th><th>p95</th><th>mean</th><th>max</th><th>success</th><th>p95</th>
     <th>last error</th></tr></thead><tbody>{body_rows}</tbody></table></div>
   <p style="margin-top:14px;font-size:13px">
     <a href="/stats?hours={other}">Show {other_label}</a></p>
 </div></div>"""
     extra = """
-/* nine columns will not fit a phone; scroll the table rather than squeeze it */
-.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
-.stats{border-collapse:collapse;width:100%;min-width:640px;font-size:13px;
+/* nine columns will not fit a phone; scroll the table while pinning Engine and
+   showing a subtle right-edge shadow cue when more columns lie off-screen */
+.tablewrap{position:relative;overflow-x:auto;-webkit-overflow-scrolling:touch;
+  background:
+    linear-gradient(to left,var(--bg) 30%,transparent) right center/28px 100% no-repeat local,
+    radial-gradient(farthest-side at 100% 50%,rgba(0,0,0,.14),transparent) right center/14px 100% no-repeat scroll}
+html[data-theme="dark"] .tablewrap{
+  background:
+    linear-gradient(to left,var(--bg) 30%,transparent) right center/28px 100% no-repeat local,
+    radial-gradient(farthest-side at 100% 50%,rgba(0,0,0,.55),transparent) right center/16px 100% no-repeat scroll}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="light"]) .tablewrap{
+    background:
+      linear-gradient(to left,var(--bg) 30%,transparent) right center/28px 100% no-repeat local,
+      radial-gradient(farthest-side at 100% 50%,rgba(0,0,0,.55),transparent) right center/16px 100% no-repeat scroll}
+}
+.tablewrap:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+.stats{border-collapse:separate;border-spacing:0;width:100%;min-width:640px;font-size:13px;
   font-variant-numeric:tabular-nums}
 .stats th{text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);padding:6px 8px}
 .stats td{padding:7px 8px;border-bottom:1px solid var(--line)}
+.stats th:first-child,.stats td:first-child:not([colspan]){position:sticky;left:0;z-index:2;
+  background:var(--bg);white-space:nowrap;box-shadow:inset -1px 0 0 var(--line)}
+.stats th:first-child{z-index:3}
 .stats td.err{color:var(--danger);font-size:11.5px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .stats td.bar{width:120px;border-bottom:1px solid var(--line)}
 .stats td.bar span{display:block;height:7px;border-radius:4px;background:var(--accent);opacity:.75}
@@ -1171,7 +1197,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
 .report a{color:var(--muted)}
 .report a:hover{color:var(--fg)}
 """
-    return layout(f"Engine speed · trivet", body, "").replace("</style>", extra + "</style>")
+    return layout(f"Engine speed · trivet", body, theme).replace("</style>", extra + "</style>")
 
 
 def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,

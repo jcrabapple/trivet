@@ -1289,3 +1289,72 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ------------------------------------ stacked filters, query persistence, mobile
+def test_search_form_preserves_active_filters_without_js(env):
+    render = _fresh("render")
+
+    # Default values emit no extra hidden inputs (keeps home/default URLs clean).
+    plain = render._search_form("test", mode="web", time_range="any", ss="moderate", per=10)
+    assert 'name="tab"' not in plain
+    assert 'name="time"' not in plain
+    assert 'name="ss"' not in plain
+    assert 'name="engines"' not in plain
+    assert 'name="per"' not in plain
+
+    # Non-default filter values and active engine selection emit hidden inputs.
+    filtered = render._search_form(
+        "test", mode="news", time_range="week", ss="strict",
+        engines_on={"firecrawl", "brave"}, per=20,
+    )
+    assert '<input type="hidden" name="tab" value="news">' in filtered
+    assert '<input type="hidden" name="time" value="week">' in filtered
+    assert '<input type="hidden" name="ss" value="strict">' in filtered
+    assert '<input type="hidden" name="engines" value="brave,firecrawl">' in filtered
+    assert '<input type="hidden" name="per" value="20">' in filtered
+
+    # Images tab uses 24 as its default page size.
+    img_default = render._search_form("red panda", mode="images", per=24)
+    assert '<input type="hidden" name="tab" value="images">' in img_default
+    assert 'name="per"' not in img_default
+    img_custom = render._search_form("red panda", mode="images", per=48)
+    assert '<input type="hidden" name="per" value="48">' in img_custom
+
+
+def test_results_page_passes_filters_to_form_and_keeps_tabs_clean(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+    specs = list(providers.SPECS[:4])
+    html = render.results_page(
+        q="test", hits=[_hit(0)], page=1, per=20, total_unique=1, elapsed=0.35,
+        results=[_R("firecrawl"), _R("brave")], engines_on={"firecrawl", "brave"},
+        all_engines=specs, time_range="week", ss="strict", mode="web",
+    )
+    # Header search form preserves all active filters.
+    assert '<input type="hidden" name="time" value="week">' in html
+    assert '<input type="hidden" name="ss" value="strict">' in html
+    assert '<input type="hidden" name="engines" value="brave,firecrawl">' in html
+    assert '<input type="hidden" name="per" value="20">' in html
+    # Tab switcher still drops per-tab engines and per overrides as designed.
+    assert 'href="/search?q=test&amp;tab=images&amp;time=week&amp;ss=strict"' in html
+    assert 'href="/search?q=test&amp;tab=news&amp;time=week&amp;ss=strict"' in html
+    # Details trigger keeps visible label and 44x44px mobile touch target.
+    assert '<span class="dtxt">Details</span>' in html
+    assert ".diag .dtxt{display:none}" not in html
+    assert "min-height:44px;min-width:44px" in html
+    # Filters stack into two full-width rows without horizontal nowrap clipping.
+    assert "flex-direction:column" in html
+    assert ".filters{overflow-x:auto" not in html
+
+
+def test_stats_page_empty_colspan_sticky_column_and_theme(env):
+    render = _fresh("render")
+    empty_html = render.stats_page([], hours=24, theme="dark")
+    assert 'colspan="9"' in empty_html
+    assert 'colspan="7"' not in empty_html
+    assert 'data-theme="dark"' in empty_html
+    assert 'class="tablewrap" tabindex="0"' in empty_html
+    assert "position:sticky;left:0" in empty_html
+    assert "radial-gradient(" in empty_html
+

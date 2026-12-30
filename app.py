@@ -727,7 +727,7 @@ async def stats_page(request: Request, hours: int = Query(24)) -> HTMLResponse:
     hours = 168 if hours > 24 else 24
     return HTMLResponse(render.stats_page(
         stats.summary(hours), hours, {s.name: s.label for s in ENGINES},
-        suggest=_suggest_enabled(request)))
+        suggest=_suggest_enabled(request), theme=_cookie(request, "theme")))
 
 
 @app.get("/about", response_class=HTMLResponse)
