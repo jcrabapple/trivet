@@ -758,11 +758,11 @@ BY_NAME = {s.name: s for s in SPECS}
 # consensus without diluting Brave/Serper/Parallel precision — lifting the 5-engine
 # set to 0.788 nDCG@10 (0.774 holdout) and 0.756 MRR in ~1.2s mean wall time.
 RECOMMENDED = ("keenable", "brave", "serper", "parallel", "perplexity")
-RECOMMENDED_NOTE = ("0.788 nDCG@10 and 0.756 MRR in ~1.2s mean wall time (26 labelled queries); "
-                    "Brave + Parallel alone hits 0.760 nDCG in ~0.7s.")
-RECOMMENDED_CAVEAT = ("Weighted RRF lets Perplexity (~260ms) and Keenable (~220ms) add recall "
-                      "without drowning out Brave, Serper, and Parallel. Tavily and Linkup add "
-                      "latency without recall; Firecrawl rate-limits on back-to-back calls.")
+RECOMMENDED_NOTE = ("A balanced set for everyday web search—good coverage in about a second. "
+                    "Brave + Parallel alone is a faster two-engine setup.")
+RECOMMENDED_CAVEAT = ("Perplexity and Keenable add extra coverage quickly alongside Brave, "
+                      "Google (Serper), and Parallel. Tavily and Linkup are slower for general "
+                      "search, and Firecrawl can rate-limit back-to-back searches.")
 DEFAULT_ENGINES = RECOMMENDED
 
 

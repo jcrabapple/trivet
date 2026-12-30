@@ -739,14 +739,15 @@ def test_preference_save_cannot_enable_suggest_without_serper(env):
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
 
     app_mod.ENGINES = []
-    saved = client.get("/preferences?save=1&suggest=1", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences", data={"suggest": "1"}, headers=headers,
+                        follow_redirects=False)
     assert saved.status_code == 303
     assert saved.cookies["tv_suggest"] == "0"
 
     app_mod.ENGINES = [app_mod.BY_NAME["serper"]]
-    saved = client.get("/preferences?save=1&suggest=1", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences", data={"suggest": "1"}, headers=headers,
+                        follow_redirects=False)
+    assert saved.status_code == 303
     assert saved.cookies["tv_suggest"] == "1"
 
 
@@ -876,14 +877,16 @@ def test_answer_preference_save_requires_a_supported_key(env):
     client = TestClient(app_mod.app)
     headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
     app_mod.ENGINES = []
-    saved = client.get("/preferences?save=1&answer=1&answer_engine=exa", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences", data={"answer": "1", "answer_engine": "exa"},
+                        headers=headers, follow_redirects=False)
+    assert saved.status_code == 303
     assert saved.cookies["tv_answer"] == "0"
     assert saved.cookies["tv_answer_engine"].strip('"') == ""
 
     app_mod.ENGINES = [app_mod.BY_NAME["exa"], app_mod.BY_NAME["tavily"]]
-    saved = client.get("/preferences?save=1&answer=1&answer_engine=tavily", headers=headers,
-                       follow_redirects=False)
+    saved = client.post("/preferences", data={"answer": "1", "answer_engine": "tavily"},
+                        headers=headers, follow_redirects=False)
+    assert saved.status_code == 303
     assert saved.cookies["tv_answer"] == "1"
     assert saved.cookies["tv_answer_engine"] == "tavily"
 
@@ -1289,3 +1292,141 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ------------------------------------------------------------ preferences UX
+def test_preferences_copy_callout_and_deep_policy_grouping(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+
+    for term in ("nDCG", "MRR", "Weighted RRF", "labelled queries"):
+        assert term not in providers.RECOMMENDED_NOTE
+        assert term not in providers.RECOMMENDED_CAVEAT
+
+    # Zero recommended engines configured: no broken "Start here: ." prompt
+    only_firecrawl = [providers.BY_NAME["firecrawl"]]
+    no_rec_html = render.preferences(only_firecrawl, {"firecrawl"}, "", "moderate", 10)
+    assert "Start here: ." not in no_rec_html
+    assert "Start here:" not in no_rec_html
+    assert 'href="/settings/keys"' in no_rec_html
+    assert "No recommended fast engines have API keys yet." in no_rec_html
+    for term in ("nDCG", "MRR", "Weighted RRF", "labelled queries"):
+        assert term not in no_rec_html
+
+    # Recommended engines configured: listed cleanly without benchmark jargon
+    with_rec = [providers.BY_NAME["brave"], providers.BY_NAME["parallel"],
+                providers.BY_NAME["valyu"]]
+    rec_html = render.preferences(with_rec, {"brave", "parallel"}, "", "moderate", 10)
+    assert "<b>Start here:</b> Brave, Parallel." in rec_html
+    assert "Start here: ." not in rec_html
+    for term in ("nDCG", "MRR", "Weighted RRF", "labelled queries"):
+        assert term not in rec_html
+
+    # Deep engines policy selector sits inside Engines fieldset, not Search fieldset
+    engines_fs = rec_html.split("<fieldset><legend>Engines</legend>")[1].split("</fieldset>")[0]
+    search_fs = rec_html.split("<fieldset><legend>Search</legend>")[1].split("</fieldset>")[0]
+    assert 'name="deep"' in engines_fs
+    assert 'name="deep"' not in search_fs
+    assert "under Search" not in rec_html
+    assert 'method="post"' in rec_html
+
+
+def test_preferences_post_save_preserves_search_context_and_get_is_readonly(env, monkeypatch):
+    import base64
+    from urllib.parse import quote
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["firecrawl"]]
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    async def fake_search(query, *args, **kwargs):
+        return {"results": [], "merged": [], "ranked": [], "window": [],
+                "elapsed": 0.01, "cached_age": None}
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+
+    # Search page preserves full query, tab, and filters in header and footer /preferences links
+    search_url = "/search?q=test&tab=news&time=week"
+    search_resp = client.get(search_url, headers=headers)
+    assert search_resp.status_code == 200
+    expected_href = f'/preferences?next={quote(search_url, safe="")}'
+    assert search_resp.text.count(f'href="{expected_href}"') == 2
+
+    # GET /preferences?save=1&per=30 is strictly read-only and never mutates cookies
+    get_save = client.get("/preferences?save=1&per=30", headers=headers,
+                          follow_redirects=False)
+    assert get_save.status_code == 200
+    assert "set-cookie" not in {k.lower() for k in get_save.headers.keys()}
+
+    # POST /preferences writes cookies and redirects 303 to /preferences?saved=1&next=...
+    post_resp = client.post(
+        "/preferences",
+        data={"engines": ["firecrawl"], "per": "20", "ss": "strict",
+              "deep": "always", "next": search_url},
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert post_resp.status_code == 303
+    assert post_resp.cookies["tv_per"] == "20"
+    assert post_resp.cookies["tv_ss"] == "strict"
+    assert post_resp.cookies["tv_deep"] == "always"
+    location = post_resp.headers["location"]
+    assert location.startswith("/preferences?")
+    assert "saved=1" in location
+    assert quote(search_url, safe="") in location
+
+    # Following redirect shows inline confirmation banner with "Back to search results" link
+    saved_page = client.get(location, headers=headers)
+    assert saved_page.status_code == 200
+    assert "Preferences saved." in saved_page.text
+    assert 'href="/search?q=test&amp;tab=news&amp;time=week">Back to search results</a>' in saved_page.text
+
+    # Unsafe next values are rejected (no open redirect)
+    for bad_next in ("https://evil.com/phish", "//evil.com", "/\\evil.com"):
+        bad_post = client.post(
+            "/preferences",
+            data={"per": "10", "next": bad_next},
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert bad_post.status_code == 303
+        assert bad_post.headers["location"] == "/preferences?saved=1"
+        bad_get = client.get(f"/preferences?saved=1&next={quote(bad_next, safe='')}",
+                             headers=headers)
+        assert bad_get.status_code == 200
+        assert "Preferences saved." in bad_get.text
+        assert "Back to search results" not in bad_get.text
+        assert "evil.com" not in bad_get.text
+
+
+def test_malformed_per_cookie_falls_back_to_default_without_500(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["firecrawl"]]
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    async def fake_search(query, *args, **kwargs):
+        return {"results": [], "merged": [], "ranked": [], "window": [],
+                "elapsed": 0.01, "cached_age": None}
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+
+    for cookie_name in ("tv_per", "ms_per"):
+        bad_headers = {**headers, "Cookie": f"{cookie_name}=abc"}
+        prefs_resp = client.get("/preferences", headers=bad_headers)
+        assert prefs_resp.status_code == 200
+        assert '<option value="10" selected>10 per page</option>' in prefs_resp.text
+
+        search_resp = client.get("/search?q=test", headers=bad_headers)
+        assert search_resp.status_code == 200
+
+        api_resp = client.get("/api/search?q=test", headers=bad_headers)
+        assert api_resp.status_code == 200
+

@@ -810,7 +810,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  reps: dict | None = None,
                  new_tab: bool = False,
                  mode: str = "web", suggest: bool = False,
-                 quick_answer=None) -> str:
+                 quick_answer=None, current_url: str = "") -> str:
     by_name = {s.name: s for s in all_engines}
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
@@ -888,10 +888,13 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
               f'<span class="pos">page {page}</span>'],
              [next_link or '<span class="side gap"></span>'])
 
+    next_url = current_url or (_page_url(q, page, engines_on, time_range, ss, per, mode) if q else "")
+    prefs_href = f"/preferences?{urlencode({'next': next_url})}" if next_url else "/preferences"
+
     body = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, mode, suggest=suggest)}
-  <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
+  <div class="nav"><a href="{escape(prefs_href)}">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
 </div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
 <div class="wrap">
   {_quick_answer(quick_answer, new_tab)}
@@ -914,7 +917,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   {body_hits}
   <nav class="pages" aria-label="Result pages">{''.join(pages[0] + pages[1] + pages[2])}</nav>
   <footer><span>trivet</span><span>{len(all_engines)} engines available</span>
-    <span>RRF fusion</span><a href="/preferences">Preferences</a>
+    <span>RRF fusion</span><a href="{escape(prefs_href)}">Preferences</a>
     <a href="/stats">Engine stats</a></footer>
 </div>"""
     if error:
@@ -1230,7 +1233,8 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
                 per: int, q: str = "", new_tab: bool = False,
                 deep: str = "auto", serper_available: bool = False,
                 suggest: bool = False, answer_engines: list[Spec] | None = None,
-                answer: bool = False, answer_engine: str = "") -> str:
+                answer: bool = False, answer_engine: str = "",
+                next_path: str = "", saved: bool = False) -> str:
     def _group(specs: list[Spec]) -> str:
         out = []
         for spec in specs:
@@ -1244,11 +1248,23 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 
     fast_specs = [s for s in engines if s.tier != "deep"]
     deep_specs = [s for s in engines if s.tier == "deep"]
+    rec_fast = [s for s in fast_specs if s.name in RECOMMENDED]
+    if rec_fast:
+        rec_names = ", ".join(escape(s.label) for s in rec_fast)
+        reco_html = (f'<p class="reco"><b>Start here:</b> {rec_names}. '
+                     f'{escape(RECOMMENDED_NOTE)}'
+                     f'<span class="caveat">{escape(RECOMMENDED_CAVEAT)}</span></p>')
+    else:
+        reco_html = (
+            '<p class="reco">No recommended fast engines have API keys yet. '
+            'Add keys for Brave, Parallel, or Google (Serper) to get faster, more complete web results. '
+            '<a href="/settings/keys">Manage API keys</a></p>'
+        )
     fast_tip = ("Indexed web search. Queries a search index and returns links in well under a "
                 "second, so these run on every search.")
     deep_tip = ("Agentic retrieval. These read pages before they answer, so a cold call takes "
                 "several seconds. They run only when the fast engines come up short, unless you "
-                "choose \u201calways\u201d under Search.")
+                "choose \u201calways\u201d below.")
 
     theme_sel = "".join(
         f'<label><input type="radio" name="theme" value="{v}"'
@@ -1267,24 +1283,38 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     if not answer_engines:
         answer_sel = '<option value="">No supported API key</option>'
 
+    back_link = (f'<a href="{escape(next_path)}">Back to search results</a>'
+                 if next_path else "")
+    saved_banner = (
+        '<div class="saved-banner" role="status">'
+        '<span class="saved-msg">'
+        '<svg class="saved-icon" viewBox="0 0 20 20" aria-hidden="true">'
+        '<path fill-rule="evenodd" clip-rule="evenodd" d="M16.704 5.29a1 1 0 010 1.414l-7.25 7.25a1 1 0 01-1.414 0l-3.25-3.25a1 1 0 111.414-1.414l2.543 2.543 6.543-6.543a1 1 0 011.414 0z"/>'
+        '</svg>Preferences saved.</span>'
+        f'{back_link}</div>'
+    ) if saved else ""
+
     body = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, suggest=suggest and serper_available)}
   <div class="nav"><a href="/about">About</a></div>
 </div></header>
-<div class="wrap"><form class="prefs" action="/preferences" method="get">
+<div class="wrap"><form class="prefs" action="/preferences" method="post">
   <h1>Preferences</h1>
+  {saved_banner}
+  {f'<input type="hidden" name="next" value="{escape(next_path)}">' if next_path else ''}
   <fieldset><legend>Engines</legend>
     <div class="egroup"><h2 class="egt">Fast engines
       <span class="help" tabindex="0" role="note" aria-label="What fast engines are: {escape(fast_tip)}">?<span class="tip">{escape(fast_tip)}</span></span>
     </h2>{_group(fast_specs)}
-      <p class="reco"><b>Start here:</b> {', '.join(escape(s.label) for s in fast_specs if s.name in RECOMMENDED)}.
-        {escape(RECOMMENDED_NOTE)}<span class="caveat">{escape(RECOMMENDED_CAVEAT)}</span></p></div>
+      {reco_html}</div>
     <div class="egroup"><h2 class="egt">Deep engines
       <span class="help" tabindex="0" role="note" aria-label="What deep engines are: {escape(deep_tip)}">?<span class="tip">{escape(deep_tip)}</span></span>
-    </h2>{_group(deep_specs)}</div>
-    <input type="hidden" name="save" value="1">
-    {f'<input type="hidden" name="q" value="{escape(q)}">' if q else ''}
+    </h2>{_group(deep_specs)}
+      <label class="deep-policy">Run deep engines <span class="sub"><select name="deep">
+        <option value="auto"{' selected' if deep != "always" else ''}>only when needed</option>
+        <option value="always"{' selected' if deep == "always" else ''}>always</option>
+      </select></span></label></div>
   </fieldset>
   <fieldset><legend>Appearance</legend>
     <label>Theme</label><div style="display:flex;gap:16px">{theme_sel}</div>
@@ -1299,17 +1329,26 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     <label class="suggest-pref"><input type="checkbox" name="answer" value="1"{' checked' if answer and answer_engines else ''}{'' if answer_engines else ' disabled'}>
       Quick answer <span class="sub">{'end a query with ?' if answer_engines else 'requires a supported API key'}</span></label>
     <label>Answer engine <span class="sub"><select name="answer_engine"{'' if answer_engines else ' disabled'}>{answer_sel}</select></span></label>
-    <label>Deep engines <span class="sub"><select name="deep">
-      <option value="auto"{' selected' if deep != "always" else ''}>only when needed</option>
-      <option value="always"{' selected' if deep == "always" else ''}>always</option>
-    </select></span></label>
   </fieldset>
-  <button type="submit">Save preferences</button>
+  <div class="prefs-actions">
+    <button type="submit">Save preferences</button>
+    <span class="keys-link"><a href="/settings/keys">API keys</a>
+      <span class="sub">encrypted at rest, write-only</span></span>
+  </div>
 </form>
-<p style="margin-top:14px;font-size:13px"><a href="/settings/keys">API keys →</a>
-  <span class="sub" style="display:inline">encrypted at rest, write-only</span></p>
 </div>"""
     extra = """
+.saved-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  flex-wrap:wrap;margin:0 0 16px;padding:10px 13px;border-radius:8px;font-size:13.5px;
+  border:1px solid color-mix(in srgb,var(--ok) 35%,transparent);
+  background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--ok)}
+.saved-banner .saved-msg{display:inline-flex;align-items:center;gap:8px;font-weight:500}
+.saved-banner .saved-icon{width:16px;height:16px;flex:0 0 auto;fill:currentColor}
+.saved-banner a{color:var(--link);font-weight:500;white-space:nowrap}
+.prefs .deep-policy{margin-top:8px}
+.prefs-actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.prefs-actions .keys-link{display:inline-flex;align-items:baseline;gap:8px;font-size:13px;flex-wrap:wrap}
+.prefs-actions .keys-link .sub{margin-left:0}
 .prefs .suggest-pref{flex-wrap:wrap}
 .prefs .suggest-pref .sub{flex:1 1 auto;text-align:right}
 @media (max-width:480px){
@@ -1334,10 +1373,11 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 .rec{font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;
   color:var(--accent);border:1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   border-radius:99px;padding:1px 6px;margin-left:2px;vertical-align:1px}
-.reco{margin:8px 0 2px;padding:8px 11px;border-left:2px solid var(--accent);
+.reco{margin:8px 0 2px;padding:8px 11px;border-left:3px solid var(--accent);
   background:color-mix(in srgb, var(--accent) 7%, transparent);border-radius:0 8px 8px 0;
   font-size:12.5px;color:var(--muted);line-height:1.5}
 .reco b{color:var(--fg)}
+.reco a{font-weight:500}
 .reco .caveat{display:block;margin-top:4px;opacity:.85;font-size:11.5px}
 /* tie the callout to the rows it talks about */
 .prefs label.is-rec{background:color-mix(in srgb, var(--accent) 5%, transparent);

@@ -284,7 +284,11 @@ def _prefs(request: Request, ss: str | None, per: int | None,
     ss = ss or _cookie(request, "ss", "moderate")
     if ss not in ("off", "moderate", "strict"):
         ss = "moderate"
-    per = per or int(_cookie(request, "per", "10") or 10)
+    if not per:
+        try:
+            per = int(_cookie(request, "per", "10") or 10)
+        except ValueError:
+            per = 10
     if per not in PER_CHOICES:
         per = 10
     time_range = time_range or _cookie(request, "time", "any")
@@ -471,6 +475,16 @@ def _safe_next(raw: str) -> str:
     return raw
 
 
+def _safe_prefs_next(raw: str) -> str:
+    """Return a validated same-site return path (other than bare '/'), or ''."""
+    if not raw:
+        return ""
+    safe = _safe_next(raw)
+    if safe != raw or safe == "/":
+        return ""
+    return safe
+
+
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, next: str = Query("/")) -> HTMLResponse:
     if auth.verify_token(_session(request)):
@@ -574,6 +588,7 @@ async def search_page(
         feedback.log_impression(impression_id, q, rank, chosen,
                                 data["ranked"][(page - 1) * per_cur: page * per_cur],
                                 start_position=(page - 1) * per_cur + 1)
+    current_url = request.url.path + (f"?{request.url.query}" if request.url.query else "")
     return HTMLResponse(render.results_page(
         q=q, hits=data["window"], page=page, per=per_cur,
         total_unique=len(data["merged"]), elapsed=data["elapsed"],
@@ -581,7 +596,8 @@ async def search_page(
         time_range=time_range, ss=ss_cur, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
-        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer))
+        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
+        current_url=current_url))
 
 
 @app.get("/img")
@@ -610,53 +626,11 @@ async def image_proxy(
 
 
 @app.get("/preferences", response_class=HTMLResponse)
-async def preferences(request: Request) -> Response:
+async def preferences(request: Request) -> HTMLResponse:
     params = request.query_params
-    save, q = params.get("save", ""), params.get("q", "")
-    theme, ss = params.get("theme", ""), params.get("ss", "moderate")
-    try:
-        per = int(params.get("per", "10"))
-    except ValueError:
-        per = 10
-    # the form posts one checkbox value per engine; filter links use a comma list
-    raw_engines = params.getlist("engines")
-    if len(raw_engines) == 1 and "," in raw_engines[0]:
-        raw_engines = raw_engines[0].split(",")
-    if save:
-        valid = {s.name for s in ENGINES}
-        chosen = [e for e in raw_engines if e in valid]
-        target = f"/search?{urlencode({'q': q})}" if q else "/"
-        resp = RedirectResponse(target, status_code=303)
-        resp.set_cookie("tv_engines", ",".join(chosen), max_age=COOKIE_MAX_AGE,
-                        httponly=True, samesite="lax")
-        resp.set_cookie("tv_theme", theme if theme in ("light", "dark") else "",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_ss", ss if ss in ("off", "moderate", "strict") else "moderate",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_per", str(per if per in PER_CHOICES else 10),
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        # a checkbox that is unchecked never reaches the query string
-        resp.set_cookie("tv_newtab", "1" if params.get("newtab") else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        # A forged query string cannot enable a provider whose key is absent.
-        suggest_on = params.get("suggest") == "1" and _serper_available()
-        resp.set_cookie("tv_suggest", "1" if suggest_on else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        answer_providers = {s.name for s in _answer_specs()}
-        answer_engine = params.get("answer_engine", "")
-        if answer_engine not in answer_providers:
-            answer_engine = _answer_engine(request)
-        answer_on = params.get("answer") == "1" and answer_engine in answer_providers
-        resp.set_cookie("tv_answer", "1" if answer_on else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_answer_engine", answer_engine,
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        # "auto" keeps a 6s deep engine off the critical path unless the fast tier
-        # cannot fill a page; "always" is the old behaviour, for when you want it
-        resp.set_cookie("tv_deep", "always" if params.get("deep") == "always" else "auto",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        return resp
-
+    q = params.get("q", "")
+    next_path = _safe_prefs_next(params.get("next", ""))
+    saved = params.get("saved") == "1"
     ss_cur, per_cur, _ = _prefs(request, None, None, None)
     return HTMLResponse(render.preferences(ENGINES, set(_pick_engines(request, None)),
                                            _cookie(request, "theme"),
@@ -667,7 +641,61 @@ async def preferences(request: Request) -> Response:
                                            suggest=_suggest_enabled(request),
                                            answer_engines=_answer_specs(),
                                            answer=_answer_enabled(request),
-                                           answer_engine=_answer_engine(request)))
+                                           answer_engine=_answer_engine(request),
+                                           next_path=next_path,
+                                           saved=saved))
+
+
+@app.post("/preferences")
+async def preferences_save(request: Request) -> Response:
+    form = await request.form()
+    theme = str(form.get("theme", ""))
+    ss = str(form.get("ss", "moderate"))
+    try:
+        per = int(str(form.get("per", "10")))
+    except ValueError:
+        per = 10
+    # the form posts one checkbox value per engine; accept comma-separated too
+    raw_engines = [v for v in form.getlist("engines") if isinstance(v, str)]
+    if len(raw_engines) == 1 and "," in raw_engines[0]:
+        raw_engines = raw_engines[0].split(",")
+    valid = {s.name for s in ENGINES}
+    chosen = [e for e in raw_engines if e in valid]
+
+    next_path = _safe_prefs_next(str(form.get("next", "")))
+    redirect_params = {"saved": "1"}
+    if next_path:
+        redirect_params["next"] = next_path
+    resp = RedirectResponse(f"/preferences?{urlencode(redirect_params)}", status_code=303)
+    resp.set_cookie("tv_engines", ",".join(chosen), max_age=COOKIE_MAX_AGE,
+                    httponly=True, samesite="lax")
+    resp.set_cookie("tv_theme", theme if theme in ("light", "dark") else "",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_ss", ss if ss in ("off", "moderate", "strict") else "moderate",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_per", str(per if per in PER_CHOICES else 10),
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    # a checkbox that is unchecked never reaches the form payload
+    resp.set_cookie("tv_newtab", "1" if form.get("newtab") else "0",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    # A forged form payload cannot enable a provider whose key is absent.
+    suggest_on = str(form.get("suggest", "")) == "1" and _serper_available()
+    resp.set_cookie("tv_suggest", "1" if suggest_on else "0",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    answer_providers = {s.name for s in _answer_specs()}
+    answer_engine = str(form.get("answer_engine", ""))
+    if answer_engine not in answer_providers:
+        answer_engine = _answer_engine(request)
+    answer_on = str(form.get("answer", "")) == "1" and answer_engine in answer_providers
+    resp.set_cookie("tv_answer", "1" if answer_on else "0",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    resp.set_cookie("tv_answer_engine", answer_engine,
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    # "auto" keeps a 6s deep engine off the critical path unless the fast tier
+    # cannot fill a page; "always" is the old behaviour, for when you want it
+    resp.set_cookie("tv_deep", "always" if str(form.get("deep", "")) == "always" else "auto",
+                    max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
+    return resp
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
