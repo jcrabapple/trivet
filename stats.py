@@ -1,65 +1,145 @@
-"""Per-engine timing history, so "which engine is slow" is a measurement.
+"""Per-engine timing, cost, and monthly quota history in SQLite.
 
-The results page already shows one query's timings; this keeps them so the app can
-answer the aggregate question too (p50/p95, success rate) over the last day and week.
-One row per engine per search: a few thousand rows a month at this volume.
+Tracks latency (p50/p95/mean/max), success rate, actual/estimated spend, and
+calendar-month call counts across web, news, images, autocomplete, and quick
+answers. All rows live in TRIVET_DB (owner-only 0600, WAL mode, 45-day retention).
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
+
 RETENTION_DAYS = 45
+_WRITE_COUNT = 0
+
+# Conservative per-1,000-call USD estimates used only when a provider does not
+# report an exact per-call cost (Valyu reports exact `total_deduction_dollars`).
+DEFAULT_COST_PER_1K: dict[str, float] = {
+    "serper": 0.50,
+    "brave": 5.00,
+    "exa": 5.00,
+    "tavily": 8.00,
+    "linkup": 5.00,
+    "parallel": 5.00,
+    "perplexity": 5.00,
+    "keenable": 3.00,
+    "firecrawl": 2.00,
+    "valyu": 10.00,
+}
+
+# Common free/starter monthly call allowances; override with TRIVET_QUOTAS JSON.
+DEFAULT_MONTHLY_QUOTAS: dict[str, int] = {
+    "tavily": 1000,
+    "serper": 2500,
+    "brave": 2000,
+}
 
 
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
-
-def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    _harden(conn, DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=2000")
+def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS engine_timings (
-            id     INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts     REAL NOT NULL,
-            engine TEXT NOT NULL,
-            ms     INTEGER NOT NULL,
-            ok     INTEGER NOT NULL,
-            error  TEXT
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts       REAL NOT NULL,
+            engine   TEXT NOT NULL,
+            ms       INTEGER NOT NULL,
+            ok       INTEGER NOT NULL,
+            error    TEXT,
+            cost_usd REAL,
+            kind     TEXT NOT NULL DEFAULT 'web'
         )""")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(engine_timings)").fetchall()}
+    if "cost_usd" not in cols:
+        conn.execute("ALTER TABLE engine_timings ADD COLUMN cost_usd REAL")
+    if "kind" not in cols:
+        conn.execute("ALTER TABLE engine_timings ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_eng_ts ON engine_timings(ts)")
-    return conn
 
 
-def record(results: Iterable[Any]) -> None:
+def _conn():
+    return db.open_db("engine_timings", _init_schema)
+
+
+def _quotas() -> dict[str, int]:
+    out = dict(DEFAULT_MONTHLY_QUOTAS)
+    raw = os.environ.get("TRIVET_QUOTAS", "").strip()
+    if raw:
+        try:
+            extra = json.loads(raw)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if isinstance(k, str) and isinstance(v, (int, float)) and v > 0:
+                        out[k.lower()] = int(v)
+        except ValueError:
+            pass
+    return out
+
+
+def _estimate_cost(engine: str, ok: bool, reported: float | None, kind: str = "web") -> float:
+    if reported is not None and reported >= 0:
+        return float(reported)
+    if not ok:
+        return 0.0
+    if kind == "suggest":
+        # Autocomplete endpoints are free/included or much cheaper than full web search.
+        return (DEFAULT_COST_PER_1K.get(engine, 0.0) * 0.1) / 1000.0
+    return DEFAULT_COST_PER_1K.get(engine, 0.0) / 1000.0
+
+
+def record(results: Iterable[Any], kind: str = "web") -> None:
     """Store one row per engine. Never raises: telemetry must not break a search."""
+    global _WRITE_COUNT
     rows = []
     now = time.time()
     for r in results:
         if getattr(r, "skipped", False):
             continue          # not a measurement: the call never happened
-        rows.append((now, r.name, int(r.ms), 1 if r.ok else 0, r.error))
+        err = getattr(r, "error", None)
+        if err and (err == "no key" or str(err).startswith("cooldown")):
+            continue          # unkeyed or circuit breaker short-circuit: no upstream call made
+        rows.append((
+            now, r.name, int(r.ms), 1 if r.ok else 0, err,
+            getattr(r, "cost_usd", None), kind,
+        ))
     if not rows:
         return
+    _WRITE_COUNT += 1
     try:
         with _conn() as conn:
             conn.executemany(
-                "INSERT INTO engine_timings (ts, engine, ms, ok, error) VALUES (?,?,?,?,?)",
+                "INSERT INTO engine_timings (ts, engine, ms, ok, error, cost_usd, kind) "
+                "VALUES (?,?,?,?,?,?,?)",
                 rows)
-            conn.execute("DELETE FROM engine_timings WHERE ts < ?",
-                         (now - RETENTION_DAYS * 86400,))
+            if _WRITE_COUNT % 50 == 0:
+                conn.execute("DELETE FROM engine_timings WHERE ts < ?",
+                             (now - RETENTION_DAYS * 86400,))
+    except sqlite3.Error:
+        pass
+
+
+def record_call(engine: str, ms: int, ok: bool, error: str | None = None,
+                kind: str = "answer", cost_usd: float | None = None) -> None:
+    """Record a single non-search upstream call (autocomplete or quick answer)."""
+    global _WRITE_COUNT
+    if not engine:
+        return
+    now = time.time()
+    _WRITE_COUNT += 1
+    try:
+        with _conn() as conn:
+            conn.execute(
+                "INSERT INTO engine_timings (ts, engine, ms, ok, error, cost_usd, kind) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (now, engine, int(ms), 1 if ok else 0, error or None, cost_usd, kind),
+            )
+            if _WRITE_COUNT % 50 == 0:
+                conn.execute("DELETE FROM engine_timings WHERE ts < ?",
+                             (now - RETENTION_DAYS * 86400,))
     except sqlite3.Error:
         pass
 
@@ -73,35 +153,29 @@ def _percentile(values: list[int], pct: float) -> int:
 
 
 def summary(hours: int = 24) -> list[dict[str, Any]]:
-    """Per-engine stats over the window, newest engines first by sample count."""
+    """Per-engine latency and reliability stats over the window."""
     since = time.time() - hours * 3600
     out: list[dict[str, Any]] = []
     try:
         with _conn() as conn:
             rows = conn.execute(
-                "SELECT id, ts, engine, ms, ok, error FROM engine_timings WHERE ts >= ? "
-                "ORDER BY ts ASC, id ASC",
+                "SELECT engine, ms, ok, error FROM engine_timings WHERE ts >= ? ORDER BY ts ASC, id ASC",
                 (since,)).fetchall()
     except sqlite3.Error:
         return out
     by_engine: dict[str, dict[str, Any]] = {}
-    for row_id, ts, engine, ms, ok, error in rows:
+    for engine, ms, ok, error in rows:
         agg = by_engine.setdefault(engine, {"engine": engine, "samples": 0, "fails": 0,
-                                            "times": [], "last_error": "",
-                                            "last_error_key": None})
+                                            "times": [], "last_error": ""})
         agg["samples"] += 1
         if ok:
             agg["times"].append(int(ms))
         else:
             agg["fails"] += 1
             if error:
-                err_key = (float(ts), int(row_id))
-                if agg["last_error_key"] is None or err_key >= agg["last_error_key"]:
-                    agg["last_error_key"] = err_key
-                    agg["last_error"] = error
+                agg["last_error"] = str(error)
     for agg in by_engine.values():
         times = agg.pop("times")
-        agg.pop("last_error_key")
         agg["p50"] = _percentile(times, 50)
         agg["p95"] = _percentile(times, 95)
         agg["mean"] = int(sum(times) / len(times)) if times else 0
@@ -111,6 +185,60 @@ def summary(hours: int = 24) -> list[dict[str, Any]]:
         out.append(agg)
     out.sort(key=lambda a: (-a["samples"], a["engine"]))
     return out
+
+
+def latest_health(hours: int = 24) -> dict[str, dict[str, Any]]:
+    return {row["engine"]: row for row in summary(hours=hours)}
+
+
+def monthly_summary(now: datetime | None = None) -> dict[str, Any]:
+    """Calendar-month call counts, breakdown by mode, estimated spend, and quota bars."""
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    month_start = ref.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+    quotas = _quotas()
+    by_eng: dict[str, dict[str, Any]] = {}
+    try:
+        with _conn() as conn:
+            rows = conn.execute(
+                "SELECT engine, ok, cost_usd, kind FROM engine_timings WHERE ts >= ?",
+                (month_start,),
+            ).fetchall()
+    except sqlite3.Error:
+        rows = []
+
+    for engine, ok, cost_usd, kind in rows:
+        agg = by_eng.setdefault(engine, {
+            "engine": engine, "calls": 0, "ok_calls": 0,
+            "by_kind": {"web": 0, "news": 0, "images": 0, "suggest": 0, "answer": 0},
+            "est_cost_usd": 0.0, "reported_cost": False,
+        })
+        agg["calls"] += 1
+        if ok:
+            agg["ok_calls"] += 1
+        k = kind if kind in agg["by_kind"] else "web"
+        agg["by_kind"][k] += 1
+        if cost_usd is not None:
+            agg["reported_cost"] = True
+        agg["est_cost_usd"] += _estimate_cost(engine, bool(ok), cost_usd, kind=k)
+
+    items: list[dict[str, Any]] = []
+    total_calls = 0
+    total_cost = 0.0
+    for agg in by_eng.values():
+        q_lim = quotas.get(agg["engine"])
+        agg["quota"] = q_lim
+        agg["quota_pct"] = round(min(100.0, 100.0 * agg["calls"] / q_lim), 1) if q_lim else None
+        agg["est_cost_usd"] = round(agg["est_cost_usd"], 4)
+        total_calls += agg["calls"]
+        total_cost += agg["est_cost_usd"]
+        items.append(agg)
+    items.sort(key=lambda r: (-r["calls"], r["engine"]))
+    return {
+        "month": ref.strftime("%B %Y"),
+        "total_calls": total_calls,
+        "total_est_cost_usd": round(total_cost, 4),
+        "engines": items,
+    }
 
 
 def recent(limit: int = 50) -> list[dict[str, Any]]:
