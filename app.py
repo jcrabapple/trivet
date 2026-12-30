@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict
-from typing import Any
+from typing import Annotated, Any
 from xml.sax.saxutils import escape as xml_escape
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -472,7 +472,7 @@ def _safe_next(raw: str) -> str:
 
 
 @app.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, next: str = Query("/")) -> HTMLResponse:
+async def login_page(request: Request, next: Annotated[str, Query()] = "/") -> HTMLResponse:
     if auth.verify_token(_session(request)):
         return RedirectResponse(_safe_next(next), status_code=303)
     return HTMLResponse(render.login(_safe_next(next)))
@@ -526,15 +526,15 @@ async def index(request: Request) -> HTMLResponse:
 @app.get("/search", response_class=HTMLResponse)
 async def search_page(
     request: Request,
-    q: str = Query("", max_length=512, description="query"),
-    page: int = Query(1, ge=1, le=20),
-    time: str | None = Query(None),
-    ss: str | None = Query(None),
-    per: int | None = Query(None),
-    engines: str | None = Query(None),
-    tab: str = Query("web"),
-    nocache: int = Query(0),
-    rank: str = Query("v1"),
+    q: Annotated[str, Query(max_length=512, description="query")] = "",
+    page: Annotated[int, Query(ge=1, le=20)] = 1,
+    time: Annotated[str | None, Query()] = None,
+    ss: Annotated[str | None, Query()] = None,
+    per: Annotated[int | None, Query()] = None,
+    engines: Annotated[str | None, Query()] = None,
+    tab: Annotated[str, Query()] = "web",
+    nocache: Annotated[int, Query()] = 0,
+    rank: Annotated[str, Query()] = "v1",
 ) -> HTMLResponse:
     q = q.strip()
     mode = tab if tab in ("images", "news") else "web"
@@ -586,8 +586,8 @@ async def search_page(
 
 @app.get("/img")
 async def image_proxy(
-    u: str = Query(..., max_length=2048),
-    sig: str = Query(..., max_length=64),
+    u: Annotated[str, Query(max_length=2048)],
+    sig: Annotated[str, Query(max_length=64)],
 ) -> Response:
     """Same-origin thumbnail proxy. Requires both auth and a valid server HMAC."""
     if not thumb_proxy.verify_sig(u, sig):
@@ -671,8 +671,8 @@ async def preferences(request: Request) -> Response:
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
-async def keys_get(request: Request, saved: str | None = Query(None),
-                   error: str | None = Query(None)) -> HTMLResponse:
+async def keys_get(request: Request, saved: Annotated[str | None, Query()] = None,
+                   error: Annotated[str | None, Query()] = None) -> HTMLResponse:
     message = ""
     if saved:
         message = f"Saved {saved}. The engine is available now."
@@ -723,7 +723,7 @@ async def keys_post(request: Request) -> Response:
 
 
 @app.get("/stats", response_class=HTMLResponse)
-async def stats_page(request: Request, hours: int = Query(24)) -> HTMLResponse:
+async def stats_page(request: Request, hours: Annotated[int, Query()] = 24) -> HTMLResponse:
     hours = 168 if hours > 24 else 24
     return HTMLResponse(render.stats_page(
         stats.summary(hours), hours, {s.name: s.label for s in ENGINES},
@@ -762,9 +762,9 @@ async def favicon() -> Response:
 
 
 @app.get("/debug/rank", response_class=HTMLResponse)
-async def debug_rank(request: Request, q: str = Query("", max_length=512),
-                     engines: str | None = Query(None),
-                     nocache: int = Query(0)) -> HTMLResponse:
+async def debug_rank(request: Request, q: Annotated[str, Query(max_length=512)] = "",
+                     engines: Annotated[str | None, Query()] = None,
+                     nocache: Annotated[int, Query()] = 0) -> HTMLResponse:
     if not q.strip():
         return HTMLResponse("<p style='font-family:system-ui;padding:2rem'>"
                             "Add ?q=your+query</p>")
@@ -798,7 +798,7 @@ async def api_click(request: Request) -> JSONResponse:
 
 @app.get("/api/suggest")
 async def api_suggest(request: Request,
-                      q: str = Query("", max_length=200)) -> JSONResponse:
+                      q: Annotated[str, Query(max_length=200)] = "") -> JSONResponse:
     """Same-origin, preference-gated proxy for Serper query completions."""
     if not _suggest_enabled(request):
         return JSONResponse({"ok": False, "error": "autosuggest requires Serper and the preference"},
@@ -833,15 +833,15 @@ async def healthz() -> dict[str, Any]:
 
 
 @app.get("/api/search")
-async def api_search(request: Request, q: str = Query(..., min_length=1, max_length=512),
-                     page: int = Query(1, ge=1, le=20),
-                     limit: int | None = Query(None, ge=1, le=50),
+async def api_search(request: Request, q: Annotated[str, Query(min_length=1, max_length=512)],
+                     page: Annotated[int, Query(ge=1, le=20)] = 1,
+                     limit: Annotated[int | None, Query(ge=1, le=50)] = None,
                      time: str | None = None, ss: str | None = None,
                      engines: str | None = None,
-                     tab: str = Query("web"),
-                     nocache: int = Query(0),
-                     rank: str = Query("v1"),
-                     explain: int = Query(0)) -> JSONResponse:
+                     tab: Annotated[str, Query()] = "web",
+                     nocache: Annotated[int, Query()] = 0,
+                     rank: Annotated[str, Query()] = "v1",
+                     explain: Annotated[int, Query()] = 0) -> JSONResponse:
     if not _rate_ok(_session(request) or _client_ip(request)):
         return JSONResponse({"ok": False, "error": "rate limited"},
                             status_code=429, headers={"Retry-After": "60"})

@@ -1289,3 +1289,146 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ---------------------------------------------- Annotated Query parameter migration
+def test_migrated_query_handlers_expose_plain_python_defaults(env):
+    import inspect
+    from fastapi.params import Param
+
+    app_mod = _fresh("app")
+    empty = inspect.Parameter.empty
+    expected = {
+        app_mod.login_page: {"next": "/"},
+        app_mod.search_page: {
+            "q": "",
+            "page": 1,
+            "time": None,
+            "ss": None,
+            "per": None,
+            "engines": None,
+            "tab": "web",
+            "nocache": 0,
+            "rank": "v1",
+        },
+        app_mod.image_proxy: {"u": empty, "sig": empty},
+        app_mod.keys_get: {"saved": None, "error": None},
+        app_mod.stats_page: {"hours": 24},
+        app_mod.debug_rank: {"q": "", "engines": None, "nocache": 0},
+        app_mod.api_suggest: {"q": ""},
+        app_mod.api_search: {
+            "q": empty,
+            "page": 1,
+            "limit": None,
+            "time": None,
+            "ss": None,
+            "engines": None,
+            "tab": "web",
+            "nocache": 0,
+            "rank": "v1",
+            "explain": 0,
+        },
+    }
+
+    for handler, defaults in expected.items():
+        sig = inspect.signature(handler)
+        for name, default in defaults.items():
+            param = sig.parameters[name]
+            assert not isinstance(param.default, Param), (handler.__name__, name)
+            assert param.default == default, (handler.__name__, name)
+
+
+def test_migrated_query_routes_enforce_validation_constraints(env):
+    import base64
+    from fastapi.testclient import TestClient
+
+    app_mod = _fresh("app")
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Required query parameters
+    assert client.get("/img", headers=headers).status_code == 422
+    assert client.get("/img?u=https://example.com/a.jpg", headers=headers).status_code == 422
+    assert client.get("/img?sig=abc", headers=headers).status_code == 422
+    assert client.get("/api/search", headers=headers).status_code == 422
+
+    # Length and range constraints
+    assert client.get("/api/search?q=", headers=headers).status_code == 422
+    assert client.get(f"/api/search?q={'a' * 513}", headers=headers).status_code == 422
+    assert client.get("/api/search?q=test&page=0", headers=headers).status_code == 422
+    assert client.get("/api/search?q=test&page=21", headers=headers).status_code == 422
+    assert client.get("/api/search?q=test&limit=0", headers=headers).status_code == 422
+    assert client.get("/api/search?q=test&limit=51", headers=headers).status_code == 422
+    assert client.get(f"/search?q={'a' * 513}", headers=headers).status_code == 422
+    assert client.get("/search?page=0", headers=headers).status_code == 422
+    assert client.get("/search?page=21", headers=headers).status_code == 422
+    assert client.get(f"/img?u={'a' * 2049}&sig=abc", headers=headers).status_code == 422
+    assert client.get(f"/img?u=https://example.com/a.jpg&sig={'a' * 65}", headers=headers).status_code == 422
+    assert client.get(f"/debug/rank?q={'a' * 513}", headers=headers).status_code == 422
+    assert client.get(f"/api/suggest?q={'a' * 201}", headers=headers).status_code == 422
+
+
+def test_migrated_query_routes_preserve_openapi_schemas(env):
+    app_mod = _fresh("app")
+    paths = app_mod.app.openapi()["paths"]
+
+    def params_for(route: str) -> dict[str, dict]:
+        return {p["name"]: p for p in paths[route]["get"]["parameters"]}
+
+    login_p = params_for("/login")
+    assert login_p["next"]["in"] == "query"
+    assert login_p["next"]["required"] is False
+    assert login_p["next"]["schema"]["default"] == "/"
+
+    search_p = params_for("/search")
+    assert search_p["q"]["required"] is False
+    assert search_p["q"]["description"] == "query"
+    assert search_p["q"]["schema"]["maxLength"] == 512
+    assert search_p["q"]["schema"]["default"] == ""
+    assert search_p["page"]["schema"]["minimum"] == 1
+    assert search_p["page"]["schema"]["maximum"] == 20
+    assert search_p["page"]["schema"]["default"] == 1
+    assert search_p["tab"]["schema"]["default"] == "web"
+    assert search_p["nocache"]["schema"]["default"] == 0
+    assert search_p["rank"]["schema"]["default"] == "v1"
+
+    img_p = params_for("/img")
+    assert img_p["u"]["required"] is True
+    assert img_p["u"]["schema"]["maxLength"] == 2048
+    assert img_p["sig"]["required"] is True
+    assert img_p["sig"]["schema"]["maxLength"] == 64
+
+    keys_p = params_for("/settings/keys")
+    assert keys_p["saved"]["required"] is False
+    assert keys_p["error"]["required"] is False
+
+    stats_p = params_for("/stats")
+    assert stats_p["hours"]["required"] is False
+    assert stats_p["hours"]["schema"]["default"] == 24
+
+    debug_p = params_for("/debug/rank")
+    assert debug_p["q"]["required"] is False
+    assert debug_p["q"]["schema"]["maxLength"] == 512
+    assert debug_p["nocache"]["schema"]["default"] == 0
+
+    suggest_p = params_for("/api/suggest")
+    assert suggest_p["q"]["required"] is False
+    assert suggest_p["q"]["schema"]["maxLength"] == 200
+    assert suggest_p["q"]["schema"]["default"] == ""
+
+    api_search_p = params_for("/api/search")
+    assert api_search_p["q"]["required"] is True
+    assert api_search_p["q"]["schema"]["minLength"] == 1
+    assert api_search_p["q"]["schema"]["maxLength"] == 512
+    assert api_search_p["page"]["schema"]["minimum"] == 1
+    assert api_search_p["page"]["schema"]["maximum"] == 20
+    assert api_search_p["page"]["schema"]["default"] == 1
+    assert api_search_p["limit"]["required"] is False
+    limit_int = next(s for s in api_search_p["limit"]["schema"]["anyOf"] if s.get("type") == "integer")
+    assert limit_int["minimum"] == 1
+    assert limit_int["maximum"] == 50
+    assert api_search_p["tab"]["schema"]["default"] == "web"
+    assert api_search_p["nocache"]["schema"]["default"] == 0
+    assert api_search_p["rank"]["schema"]["default"] == "v1"
+    assert api_search_p["explain"]["schema"]["default"] == 0
+
