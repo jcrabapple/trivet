@@ -19,13 +19,14 @@ Redis: one user, one process.
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import sqlite3
 import time
 from typing import Any, Iterable
 
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
+
+DB_PATH = db.resolve_db_path()
 
 # Prior CTR and pseudo-count for smoothing: a domain with 1 impression should not
 # swing between 0% and 100%. 0.35/~8 matches the click-through rate of a decent
@@ -34,21 +35,8 @@ PRIOR_CTR = 0.35
 PRIOR_WEIGHT = 8.0
 
 
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
-
 def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    _harden(conn, DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=3000")
+    conn = db.connect(DB_PATH, busy_timeout_ms=3000, timeout=5)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS impressions (
             impression_id TEXT NOT NULL,

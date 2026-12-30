@@ -1289,3 +1289,63 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# --------------------------------------------------------------- sqlite helper
+def test_db_helper_connects_hardens_and_handles_empty_parent(tmp_path, monkeypatch):
+    import stat
+    import db
+
+    monkeypatch.delenv("TRIVET_DB", raising=False)
+    assert db.resolve_db_path() == os.path.expanduser(db.DEFAULT_DB_PATH)
+
+    nested = tmp_path / "nested" / "sub" / "trivet.db"
+    monkeypatch.setenv("TRIVET_DB", str(nested))
+    assert db.resolve_db_path() == str(nested)
+
+    with db.connect(str(nested), busy_timeout_ms=2500, timeout=5.0) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        busy = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert mode.lower() == "wal"
+    assert busy == 2500
+    assert stat.S_IMODE(os.stat(nested).st_mode) == 0o600
+
+    # Relative path with empty dirname should not fail on os.makedirs("")
+    monkeypatch.chdir(tmp_path)
+    with db.connect("relative.db") as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 3000
+    assert stat.S_IMODE(os.stat(tmp_path / "relative.db").st_mode) == 0o600
+
+
+def test_reputation_hardens_db_and_fresh_reloads_all_storage_modules(tmp_path, monkeypatch):
+    import stat
+    import db
+
+    db_a = tmp_path / "a.db"
+    monkeypatch.setenv("TRIVET_DB", str(db_a))
+
+    # Even if reputation creates the database first, permissions must be 0o600.
+    rep = _fresh("reputation")
+    assert rep.DB_PATH == str(db_a)
+    with rep._conn() as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
+    assert stat.S_IMODE(os.stat(db_a).st_mode) == 0o600
+
+    # Reloading storage modules after changing TRIVET_DB without reloading db.py
+    # must pick up the new path in every module.
+    db_b = tmp_path / "b.db"
+    monkeypatch.setenv("TRIVET_DB", str(db_b))
+    cache = _fresh("cache")
+    feedback = _fresh("feedback")
+    stats = _fresh("stats")
+    secrets_store = _fresh("secrets_store")
+    rep2 = _fresh("reputation")
+
+    assert cache.CACHE_PATH == str(db_b)
+    assert cache.CACHE_DIR == str(tmp_path)
+    assert feedback.DB_PATH == str(db_b)
+    assert stats.DB_PATH == str(db_b)
+    assert secrets_store.DB_PATH == str(db_b)
+    assert rep2.DB_PATH == str(db_b)
+    assert db.resolve_db_path() == str(db_b)
+

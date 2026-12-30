@@ -27,6 +27,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+import db
+
 # Optional: point these at any AdGuard Home instance to use its filter lists as a
 # reputation source. Unset means reputation falls back to the local lists and the
 # structural heuristics only.
@@ -34,7 +36,7 @@ AGH_URL = os.environ.get("TRIVET_ADGUARD_URL", "").rstrip("/")
 AGH_PASSWORD_FILE = os.path.expanduser(
     os.environ.get("TRIVET_ADGUARD_PASSWORD_FILE", "~/.config/trivet/adguard-password"))
 OVERRIDE_FILE = os.path.expanduser("~/.config/trivet/domains.json")
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+DB_PATH = db.resolve_db_path()
 CACHE_TTL = 7 * 86400          # reputation changes slowly; a week is plenty
 CHECK_TIMEOUT = 1.2
 
@@ -60,10 +62,7 @@ class Reputation:
 
 
 def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=2000")
+    conn = db.connect(DB_PATH, busy_timeout_ms=2000, timeout=5)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS domain_rep (
             domain     TEXT PRIMARY KEY,

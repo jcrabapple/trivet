@@ -6,30 +6,18 @@ One row per engine per search: a few thousand rows a month at this volume.
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 import time
 from typing import Any, Iterable
 
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
+
+DB_PATH = db.resolve_db_path()
 RETENTION_DAYS = 45
 
 
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
-
 def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    _harden(conn, DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=2000")
+    conn = db.connect(DB_PATH, busy_timeout_ms=2000, timeout=5)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS engine_timings (
             id     INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -17,28 +17,17 @@ import sqlite3
 import time
 from typing import Any
 
-CACHE_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
+
+CACHE_PATH = db.resolve_db_path()
 CACHE_DIR = os.path.dirname(CACHE_PATH)
 TTL_SECONDS = int(os.environ.get("TRIVET_CACHE_TTL", "900"))        # 15 min
 NEWS_TTL_SECONDS = int(os.environ.get("TRIVET_NEWS_CACHE_TTL", "300"))  # 5 min
 MAX_ROWS = 1000
 
 
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
-
 def _connect() -> sqlite3.Connection:
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    conn = sqlite3.connect(CACHE_PATH, timeout=5)
-    _harden(conn, CACHE_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=3000")
+    conn = db.connect(CACHE_PATH, busy_timeout_ms=3000, timeout=5)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS queries (
             key        TEXT PRIMARY KEY,

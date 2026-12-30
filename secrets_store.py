@@ -18,22 +18,15 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
+
+DB_PATH = db.resolve_db_path()
 SALT = b"trivet-api-keys-v1"
 
 
 class NoSecret(RuntimeError):
     """Raised when no secret is configured, so nothing can be encrypted safely."""
 
-
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
 
 def _secret() -> str:
     """Key-encryption secret.
@@ -61,11 +54,7 @@ def _aead() -> AESGCM:
 
 
 def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    _harden(conn, DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=2000")
+    conn = db.connect(DB_PATH, busy_timeout_ms=2000, timeout=5)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS api_keys (
             name       TEXT PRIMARY KEY,
