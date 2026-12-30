@@ -1289,3 +1289,124 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# -------------------------------------------- pagination & empty-state recovery
+def test_pagination_bounds_page_numbers_and_exact_multiple_last_page(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+    specs = [providers.BY_NAME[n] for n in ("keenable", "exa", "brave", "valyu")]
+    hits = [_hit(i) for i in range(10)]
+
+    # Exact multiple: 30 results with per=10 on page 3 has 10 hits on the page,
+    # but there is no page 4.
+    last_html = render.results_page(
+        q="best android browser", hits=hits, page=3, per=10, total_unique=30,
+        elapsed=0.45, results=[_R("exa")], engines_on={"exa"}, all_engines=specs,
+        time_range="any", ss="moderate",
+    )
+    assert '<span class="pos">page 3 / 3</span>' in last_html
+    assert 'rel="prev"' in last_html
+    assert 'page=2' in last_html
+    assert 'rel="next"' not in last_html
+    assert 'Next →' not in last_html
+    assert 'page=4' not in last_html
+    assert '<span class="cur">3</span>' in last_html
+
+    # Middle page: 25 results with per=10 -> 3 pages total.
+    mid_html = render.results_page(
+        q="best android browser", hits=hits, page=2, per=10, total_unique=25,
+        elapsed=0.45, results=[_R("exa")], engines_on={"exa"}, all_engines=specs,
+        time_range="any", ss="moderate",
+    )
+    assert '<span class="pos">page 2 / 3</span>' in mid_html
+    assert 'rel="prev"' in mid_html
+    assert 'rel="next"' in mid_html
+    assert 'page=3' in mid_html
+    assert 'page=4' not in mid_html
+
+
+def test_pagination_exhaustion_shows_back_link_and_bounded_pages(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+    specs = [providers.BY_NAME[n] for n in ("keenable", "exa", "brave", "valyu")]
+
+    # Page 4 and bookmarked page 8 on a 3-page result set both recover to page 3.
+    for req_page in (4, 8):
+        html = render.results_page(
+            q="best android browser", hits=[], page=req_page, per=10,
+            total_unique=30, elapsed=0.31, results=[_R("keenable"), _R("exa")],
+            engines_on={"keenable", "exa"}, all_engines=specs,
+            time_range="day", ss="moderate",
+        )
+        assert "No more results for <b>best android browser</b>." in html
+        assert "Back to page 3</a>" in html
+        assert 'class="none-actions"' in html
+        assert f'<span class="pos">page {req_page} / 3</span>' in html
+        nav = html.split('<nav class="pages"')[1].split('</nav>')[0]
+        assert 'rel="next"' not in nav
+        assert 'Next →' not in nav
+        assert f'page={req_page}' not in nav
+        assert 'page=4' not in nav
+        assert 'page=1' in nav and 'page=2' in nav and 'page=3' in nav
+        assert 'time=any' in html
+        assert 'engines=brave%2Cexa%2Ckeenable%2Cvalyu' in html
+        assert 'nocache=1' in html
+
+
+def test_empty_state_page_one_recovery_links_and_tab_messages(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+    specs = [providers.BY_NAME[n] for n in ("keenable", "exa", "brave", "valyu")]
+
+    # Page-1 zero results with active time filter and subset of engines.
+    filtered = render.results_page(
+        q="obscure query", hits=[], page=1, per=10, total_unique=0,
+        elapsed=0.22, results=[_R("exa")], engines_on={"exa"}, all_engines=specs,
+        time_range="week", ss="moderate",
+    )
+    assert "No results for <b>obscure query</b>." in filtered
+    assert "No more results" not in filtered
+    assert "Back to page" not in filtered
+    assert '>Any time</a>' in filtered
+    assert 'time=any' in filtered
+    assert '>All engines</a>' in filtered
+    assert 'engines=brave%2Cexa%2Ckeenable%2Cvalyu' in filtered
+    assert '>Refresh results</a>' in filtered
+    assert 'nocache=1' in filtered
+    assert '<span class="pos">page 1 / 1</span>' in filtered
+    assert 'rel="next"' not in filtered
+    assert 'page=2' not in filtered
+
+    # When time_range is already "any" and all engines are enabled, only Refresh appears.
+    unfiltered = render.results_page(
+        q="obscure query", hits=[], page=1, per=10, total_unique=0,
+        elapsed=0.22, results=[_R(s.name) for s in specs],
+        engines_on={s.name for s in specs}, all_engines=specs,
+        time_range="any", ss="moderate",
+    )
+    assert '>Any time</a>' not in unfiltered.split('class="none-actions"')[1]
+    assert '>All engines</a>' not in unfiltered.split('class="none-actions"')[1]
+    assert '>Refresh results</a>' in unfiltered.split('class="none-actions"')[1]
+
+    # Unconfigured image/news tabs keep their existing API-key message unchanged.
+    no_img_engines = render.results_page(
+        q="red panda", hits=[], page=1, per=24, total_unique=0,
+        elapsed=0.01, results=[], engines_on=set(), all_engines=[],
+        time_range="any", ss="moderate", mode="images",
+    )
+    assert "No images-capable engines are configured." in no_img_engines
+    assert '/settings/keys' in no_img_engines
+    assert 'class="none-actions"' not in no_img_engines
+
+    # Configured news tab preserves tab=news in recovery links.
+    news_specs = [s for s in providers.SPECS if s.news_fn is not None]
+    news_empty = render.results_page(
+        q="linux kernel", hits=[], page=2, per=10, total_unique=10,
+        elapsed=0.20, results=[_R("brave")], engines_on={"brave"},
+        all_engines=news_specs, time_range="day", ss="moderate", mode="news",
+    )
+    assert "No more news articles for <b>linux kernel</b>." in news_empty
+    assert "tab=news" in news_empty.split('class="none-actions"')[1]
+    assert "Back to page 1</a>" in news_empty
+

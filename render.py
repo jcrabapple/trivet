@@ -6,6 +6,7 @@ URL you can bookmark or share, and there is no build step.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -237,12 +238,12 @@ html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}
   margin:26px 0 12px;font-size:14px}
 .pages a,.pages span{padding:8px 14px;border-radius:8px;border:1px solid var(--line)}
 .pages .cur{background:var(--chip);font-weight:600;border-color:transparent}
-.pages .nums{display:flex;gap:6px;flex:1;justify-content:center}
-.pages .pos{display:none;flex:1;text-align:center;color:var(--muted)}
+.pages .nums{display:flex;gap:6px;flex:1;justify-content:center;border:0;padding:0}
+.pages .pos{display:none;flex:1;text-align:center;color:var(--muted);border:0;padding:0}
 .pages .side.gap{visibility:hidden}
 @media (max-width:480px){
   .pages .nums{display:none}
-  .pages .pos{display:block}
+  .pages .pos{display:flex;align-items:center;justify-content:center}
   .pages a.side,.pages span.side{min-height:44px;min-width:44px}
 }
 .pages .side{display:inline-flex;align-items:center;min-height:40px;min-width:40px;
@@ -250,7 +251,26 @@ html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}
 .errbox{border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin:14px 0;
   font-size:12.5px;color:var(--muted)}
 .errbox b{color:var(--danger);font-weight:600}
-.none{padding:40px 0;color:var(--muted)}
+.none{padding:36px 0;color:var(--muted)}
+.none.exhausted{border-bottom:1px solid var(--line)}
+.none .none-title{margin:0;font-size:16px;font-weight:500;color:var(--muted)}
+.none .none-title b{color:var(--fg);font-weight:600}
+.none .none-hint{margin:6px 0 0;font-size:14px;color:var(--muted)}
+.none-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:18px}
+.none-actions a{display:inline-flex;align-items:center;min-height:34px;padding:6px 14px;
+  border-radius:99px;border:1px solid var(--line);background:var(--field);
+  color:var(--fg);font-size:13px;font-weight:500;text-decoration:none;
+  transition:background-color .12s,border-color .12s}
+.none-actions a:hover{background:var(--chip);text-decoration:none}
+.none-actions a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.none-actions a:visited{color:var(--fg)}
+.none-actions a.primary{color:var(--accent);
+  border-color:color-mix(in srgb,var(--accent) 35%,var(--line));
+  background:color-mix(in srgb,var(--accent) 7%,var(--bg))}
+.none-actions a.primary:visited{color:var(--accent)}
+.none-actions a.primary:hover{
+  background:color-mix(in srgb,var(--accent) 13%,var(--bg));
+  border-color:color-mix(in srgb,var(--accent) 55%,var(--line))}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
   color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
 footer a{color:var(--muted)}
@@ -304,6 +324,8 @@ footer a{color:var(--muted)}
   .pages{gap:8px;margin:22px 0 8px}
   .pages a,.pages span{min-width:40px;min-height:40px;display:inline-flex;
     align-items:center;justify-content:center;padding:0 10px}
+  .none{padding:28px 0}
+  .none-actions a{min-height:40px;padding:8px 15px}
   .prefs{margin:20px auto 40px}
   .prefs label{padding:9px 0;gap:10px}
   .prefs select{font-size:16px}          /* iOS zooms any focused control under 16px */
@@ -857,14 +879,43 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         body_hits = "".join(_result(h, by_name, (page - 1) * per + i, reps.get(h.domain),
                                     new_tab, mode=mode)
                             for i, h in enumerate(hits, start=1))
+    total_pages = max(1, math.ceil(total_unique / max(1, per)))
     if not body_hits:
         if mode in ("images", "news") and not all_engines:
             body_hits = (f'<div class="none">No {mode}-capable engines are configured. '
                          f'<a href="/settings/keys">Add an API key</a>.</div>')
         else:
             kind = {"images": "images", "news": "news articles"}.get(mode, "results")
-            body_hits = (f'<div class="none">No {kind} for <b>{escape(q)}</b>. '
-                         f'Try fewer words or a wider time range.</div>')
+            all_engine_names = {s.name for s in all_engines}
+            actions: list[str] = []
+            if page > 1:
+                back_page = min(page - 1, total_pages)
+                back_url = _page_url(q, back_page, engines_on, time_range, ss, per, mode)
+                actions.append(
+                    f'<a class="primary" href="{escape(back_url)}">Back to page {back_page}</a>')
+                title_html = f'No more {kind} for <b>{escape(q)}</b>.'
+                if total_unique > 0:
+                    hint_html = (f'You are past page {total_pages} of {total_pages}. '
+                                 f'Try returning to the last page or broadening your search.')
+                else:
+                    hint_html = 'Try returning to page 1 or broadening your search.'
+                none_cls = "none exhausted"
+            else:
+                title_html = f'No {kind} for <b>{escape(q)}</b>.'
+                hint_html = 'Try fewer words, a wider time range, or more engines.'
+                none_cls = "none"
+            if time_range and time_range != "any":
+                any_url = _page_url(q, 1, engines_on, "any", ss, per, mode)
+                actions.append(f'<a href="{escape(any_url)}">Any time</a>')
+            if all_engine_names - engines_on:
+                all_url = _page_url(q, 1, all_engine_names, time_range, ss, per, mode)
+                actions.append(f'<a href="{escape(all_url)}">All engines</a>')
+            refresh_url = _page_url(q, 1, engines_on, time_range, ss, per, mode) + "&nocache=1"
+            actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
+            body_hits = (f'<div class="{none_cls}">'
+                         f'<p class="none-title">{title_html}</p>'
+                         f'<p class="none-hint">{hint_html}</p>'
+                         f'<div class="none-actions">{"".join(actions)}</div></div>')
 
     # pagination
     # three parts: previous, the number strip, next. Phones drop the strip and keep
@@ -873,19 +924,22 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     nums: list[str] = []
     if hits or page > 1:
         if page > 1:
+            prev_page = min(page - 1, total_pages)
             prev_link = (f'<a class="side" rel="prev" href="'
-                         f'{escape(_page_url(q, page - 1, engines_on, time_range, ss, per, mode))}">← Previous</a>')
-        for p in range(max(1, page - 2), page + 3):
+                         f'{escape(_page_url(q, prev_page, engines_on, time_range, ss, per, mode))}">← Previous</a>')
+        start = max(1, min(page, total_pages) - 2)
+        end = min(total_pages, page + 2)
+        for p in range(start, end + 1):
             if p == page:
                 nums.append(f'<span class="cur">{p}</span>')
-            elif p == 1 or p <= page + 2:
+            else:
                 nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode))}">{p}</a>')
-        if len(hits) == per:
+        if page < total_pages:
             next_link = (f'<a class="side" rel="next" href="'
                          f'{escape(_page_url(q, page + 1, engines_on, time_range, ss, per, mode))}">Next →</a>')
     pages = ([prev_link or '<span class="side gap"></span>'],
              [f'<span class="nums">{"".join(nums)}</span>',
-              f'<span class="pos">page {page}</span>'],
+              f'<span class="pos">page {page} / {total_pages}</span>'],
              [next_link or '<span class="side gap"></span>'])
 
     body = f"""<header class="top has-tabs"><div class="wrap inner">
