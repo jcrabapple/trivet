@@ -13,6 +13,7 @@ import json
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -32,83 +33,134 @@ TIME_RANGES = ("any", "day", "week", "month", "year")
 
 
 # ---------------------------------------------------------------- env loading
-def _read_env_file(env: dict[str, str], path: str) -> None:
+def _read_env_file(env: dict[str, str], path: str, *, overwrite: bool = False) -> None:
     try:
         with open(path) as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
+                if line.startswith("export ") and len(line) > 7:
+                    line = line[7:].strip()
                 k, v = line.split("=", 1)
                 k, v = k.strip(), v.strip().strip('"').strip("'")
-                if v:
-                    env.setdefault(k, v)
+                if k and v:
+                    if overwrite:
+                        env[k] = v
+                    else:
+                        env.setdefault(k, v)
     except OSError:
         pass
 
 
-def load_infisical(envs: tuple[str, ...] = ("dev", "prod"),
+def load_dotenv_into_environ(paths: list[str] | None = None) -> None:
+    """Populate unset TRIVET_* / engine env vars from ~/.config/trivet/trivet.env and .env.
+
+    Existing process environment variables always win (`setdefault`). Skipped
+    automatically under pytest unless explicit `paths` are passed.
+    """
+    if paths is None:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        root_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+        paths = [
+            os.path.expanduser("~/.config/trivet/trivet.env"),
+            root_env,
+        ]
+        cwd_env = os.path.abspath(".env")
+        if cwd_env != root_env:
+            paths.append(cwd_env)
+    loaded: dict[str, str] = {}
+    for p in paths:
+        _read_env_file(loaded, p, overwrite=False)
+    for k, v in loaded.items():
+        if k not in os.environ or not os.environ[k]:
+            os.environ[k] = v
+
+
+def load_infisical(envs: tuple[str, ...] = ("prod", "dev"),
                    ttl: int = 3600) -> dict[str, str]:
-    """Read secrets from the Infisical project, cached on disk for an hour.
+    """Read engine API secrets from the Infisical project, cached on disk for an hour.
 
     Opt-in via TRIVET_INFISICAL_PROJECT + TRIVET_INFISICAL_TOKEN_FILE. The disk cache
     exists because two HTTPS round trips at import time delay every process start.
     """
-    if not INFISICAL_PROJECT:
+    project = INFISICAL_PROJECT or os.environ.get("TRIVET_INFISICAL_PROJECT", "").strip()
+    if not project:
         return {}
+    token_path = os.path.expanduser(
+        os.environ.get("TRIVET_INFISICAL_TOKEN_FILE", INFISICAL_TOKEN)
+    )
     cache_dir = os.path.expanduser("~/.cache/trivet")
     cache_path = os.path.join(cache_dir, "secrets.json")
     try:
-        cached = json.load(open(cache_path))
+        with open(cache_path) as fh:
+            cached = json.load(fh)
         if time.time() - cached.get("_ts", 0) < ttl:
-            return {k: v for k, v in cached.items() if not k.startswith("_")}
+            return {k: v for k, v in cached.items()
+                    if not k.startswith("_") and k.endswith(("_API_KEY", "_API_TOKEN"))}
     except (OSError, ValueError):
         pass
 
     out: dict[str, str] = {}
     try:
-        token = open(INFISICAL_TOKEN).read().strip()
+        with open(token_path) as fh:
+            token = fh.read().strip()
     except OSError:
         return out
+    q_proj = urllib.parse.quote(project, safe="")
     for name in envs:
+        q_env = urllib.parse.quote(name, safe="")
         url = (f"https://app.infisical.com/api/v3/secrets/raw"
-               f"?workspaceId={INFISICAL_PROJECT}&environment={name}&secretPath=/")
+               f"?workspaceId={q_proj}&environment={q_env}&secretPath=/")
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
-            data = json.load(urllib.request.urlopen(req, timeout=8))
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.load(resp)
         except Exception:  # noqa: BLE001 - Infisical down must not break search
             continue
         for s in data.get("secrets", []):
-            if s.get("secretValue"):
-                out.setdefault(s["secretKey"], s["secretValue"])
+            key_name = s.get("secretKey") or ""
+            val = s.get("secretValue") or ""
+            if val and key_name.endswith(("_API_KEY", "_API_TOKEN")):
+                out.setdefault(key_name, val)
     if out:
         try:
-            os.makedirs(cache_dir, exist_ok=True)
-            with open(cache_path, "w") as fh:
+            os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+            fd = os.open(cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
                 json.dump({**out, "_ts": time.time()}, fh)
-            os.chmod(cache_path, 0o600)
         except OSError:
             pass
     return out
 
 
 def load_env() -> dict[str, str]:
-    """Layer env files, keys entered in the web UI, then the process environment.
+    """Layer env files, Infisical, keys entered in the web UI, then the process environment.
 
     Precedence is deliberate: a key typed into Settings beats a stale line in a
-    dotfile, and an explicit export beats both. Stored keys that cannot be
-    decrypted (rotated secret) are skipped, so the remaining sources still apply.
+    dotfile or Infisical cache, and an explicit export beats all of them. Stored
+    keys that cannot be decrypted (rotated secret) are skipped, so the remaining
+    sources still apply.
     """
     env: dict[str, str] = {}
-    for path in ([os.path.expanduser(".env"), os.path.expanduser("~/.config/trivet/trivet.env")]
-                 + sorted(glob.glob(os.path.expanduser("~/.config/environment.d/*.conf")))):
+    root_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    env_files = [
+        os.path.expanduser("~/.config/trivet/trivet.env"),
+        root_env,
+    ]
+    cwd_env = os.path.abspath(".env")
+    if cwd_env != root_env:
+        env_files.append(cwd_env)
+    env_files += sorted(glob.glob(os.path.expanduser("~/.config/environment.d/*.conf")))
+    for path in env_files:
         _read_env_file(env, path)
+    env.update(load_infisical())
     try:
         import secrets_store
         env.update({k: v for k, v in secrets_store.load().items() if v})
     except Exception:  # noqa: BLE001 - no cryptography or no DB is not fatal
         pass
-    env.update(load_infisical())
     env.update({k: v for k, v in os.environ.items()
                 if k.endswith(("_API_KEY", "_API_TOKEN")) and v})
     return env
@@ -118,6 +170,53 @@ def load_env() -> dict[str, str]:
 class QueryOpts:
     time_range: str = "any"       # any|day|week|month|year
     safesearch: str = "moderate"  # off|moderate|strict
+    include_domains: tuple[str, ...] = ()
+    exclude_domains: tuple[str, ...] = ()
+    exclude_terms: tuple[str, ...] = ()
+    after_date: str = ""          # YYYY-MM-DD (from after: operator)
+    before_date: str = ""         # YYYY-MM-DD (from before: operator)
+    indie_web: bool = False       # steer upstream retrieval toward personal blogs/indie sites
+
+
+def _indie_query(query: str, opts: QueryOpts) -> str:
+    """Nudge keyword/RAG engines toward personal blogs and essays in Indie Web mode."""
+    if not opts.indie_web:
+        return query
+    low = query.lower()
+    if any(tok in low for tok in ("site:", "blog", "essay", "notes", "personal")):
+        return query
+    return f"{query} (blog OR essay OR notes)"
+
+
+def _scoped_query(query: str, opts: QueryOpts, max_sites: int = 8) -> str:
+    """Append compact site:/-site:/-term/date clauses for query-string engines."""
+    base = _indie_query(query, opts)
+    parts = [base]
+    low = base.lower()
+    if opts.include_domains and "site:" not in low:
+        sites = [d for d in opts.include_domains if d and not d.endswith(".")][:max_sites]
+        if sites:
+            clause = ("(" + " OR ".join(f"site:{d}" for d in sites) + ")"
+                      if len(sites) > 1 else f"site:{sites[0]}")
+            parts.append(clause)
+    if opts.exclude_domains:
+        cap_exc = 6 if opts.indie_web else 4
+        excs = [d for d in opts.exclude_domains if d and not d.endswith(".")][:cap_exc]
+        for d in excs:
+            tok = f"-site:{d}"
+            if tok.lower() not in low:
+                parts.append(tok)
+    if opts.exclude_terms:
+        for term in opts.exclude_terms[:6]:
+            tok = f'-"{term}"' if " " in term else f"-{term}"
+            if tok.lower() not in low:
+                parts.append(tok)
+    if opts.after_date and "after:" not in low:
+        parts.append(f"after:{opts.after_date}")
+    if opts.before_date and "before:" not in low:
+        parts.append(f"before:{opts.before_date}")
+    combined = " ".join(parts)
+    return combined if len(combined) <= 450 else base
 
 
 def _since_iso(time_range: str) -> str | None:
@@ -173,7 +272,8 @@ def _clean(text: Any, limit: int = 240) -> str:
     s = " ".join(str(text).split())
     s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)   # [text](url) -> text
     if "<" in s:                                          # engine descriptions ship HTML
-        s = re.sub(r"<[^>]{1,200}>", " ", s)
+        s = re.sub(r"<[^>]{1,1000}>", " ", s)
+    if "&" in s:                                          # unescape entities even without tags
         s = html_module.unescape(s)
     s = re.sub(r"[#*`>]+", "", s)                         # markdown punctuation
     s = re.sub(r"(?:\|[\s:]*-{2,}[\s:]*)+\|?", " ", s)    # markdown table dividers
@@ -183,7 +283,10 @@ def _clean(text: Any, limit: int = 240) -> str:
     s = " ".join(s.split()).lstrip("-–—•·|,;: ")          # list/bullet residue
     if len(s) <= limit:
         return s
-    cut = s[:limit].rsplit(" ", 1)[0].rstrip(",;:-(")
+    head = s[:limit]
+    cut = head.rsplit(" ", 1)[0].rstrip(",;:-(")
+    if len(cut) < limit // 2:
+        cut = head.rstrip(",;:-(")
     return cut + "…"
 
 
@@ -307,13 +410,18 @@ def _hits(items, engine: str, *, url_key="url", title_key="title",
                 snippet = _clean(_strip_leading_title(_clean(val, 600), title), 240)
                 if snippet:
                     break
+        raw_score = it.get("score")
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            alt_score = it.get("relevance_score")
+            raw_score = (alt_score if (not isinstance(alt_score, bool)
+                                       and isinstance(alt_score, (int, float))) else None)
         out.append(Hit(
             title=title,
             url=url,
             snippet=snippet,
             engine=engine,
             rank=i,
-            score=it.get("score") if isinstance(it.get("score"), (int, float)) else it.get("relevance_score"),
+            score=float(raw_score) if raw_score is not None else None,
             published=it.get(published_key) if published_key else None,
         ))
     return out
@@ -353,10 +461,11 @@ def _image_hit(rank: int, engine: str, *, title: Any, page_url: Any,
 
 # ------------------------------------------------------------------- adapters
 async def keenable(client, query, limit, key, opts: QueryOpts):
+    q = _scoped_query(query, opts)
     r = await client.post(
         "https://api.keenable.ai/v1/search",
         headers={"Authorization": f"Bearer {key}", "X-Keenable-Title": UA},
-        json={"query": query, "max_results": limit},
+        json={"query": q, "max_results": limit},
     )
     r.raise_for_status()
     return _hits(r.json().get("results"), "keenable"), None
@@ -367,9 +476,17 @@ async def exa(client, query, limit, key, opts: QueryOpts):
         "query": query, "numResults": limit, "type": "auto",
         "contents": {"text": {"maxCharacters": 500}},
     }
-    since = _since_iso(opts.time_range)
+    if opts.indie_web:
+        body["category"] = "personal site"
+    since = f"{opts.after_date}T00:00:00Z" if opts.after_date else _since_iso(opts.time_range)
     if since:
         body["startPublishedDate"] = since
+    if opts.before_date:
+        body["endPublishedDate"] = f"{opts.before_date}T23:59:59Z"
+    if opts.include_domains:
+        body["includeDomains"] = list(opts.include_domains)
+    if opts.exclude_domains:
+        body["excludeDomains"] = list(opts.exclude_domains)
     r = await client.post("https://api.exa.ai/search",
                           headers={"x-api-key": key}, json=body)
     r.raise_for_status()
@@ -377,10 +494,11 @@ async def exa(client, query, limit, key, opts: QueryOpts):
 
 
 async def valyu(client, query, limit, key, opts: QueryOpts):
+    q = _scoped_query(query, opts)
     r = await client.post(
         "https://api.valyu.ai/v1/search",
         headers={"x-api-key": key},
-        json={"query": query, "search_type": "web", "max_num_results": limit},
+        json={"query": q, "search_type": "web", "max_num_results": limit},
     )
     r.raise_for_status()
     body = r.json()
@@ -389,7 +507,8 @@ async def valyu(client, query, limit, key, opts: QueryOpts):
 
 
 async def brave(client, query, limit, key, opts: QueryOpts):
-    params: dict[str, Any] = {"q": query, "count": min(limit, 20)}
+    q = _scoped_query(query, opts)
+    params: dict[str, Any] = {"q": q, "count": min(limit, 20)}
     freshness = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}.get(opts.time_range)
     if freshness:
         params["freshness"] = freshness
@@ -408,6 +527,10 @@ async def tavily(client, query, limit, key, opts: QueryOpts):
     days = {"day": 1, "week": 7, "month": 31, "year": 366}.get(opts.time_range)
     if days:
         body["days"] = days
+    if opts.include_domains:
+        body["include_domains"] = list(opts.include_domains)
+    if opts.exclude_domains:
+        body["exclude_domains"] = list(opts.exclude_domains)
     r = await client.post("https://api.tavily.com/search",
                           headers={"Authorization": f"Bearer {key}"}, json=body)
     r.raise_for_status()
@@ -416,9 +539,15 @@ async def tavily(client, query, limit, key, opts: QueryOpts):
 
 async def linkup(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {"q": query, "depth": "standard", "outputType": "searchResults"}
-    since = _since_iso(opts.time_range)
+    since = f"{opts.after_date}T00:00:00Z" if opts.after_date else _since_iso(opts.time_range)
     if since:
         body["fromDate"] = since
+    if opts.before_date:
+        body["toDate"] = f"{opts.before_date}T23:59:59Z"
+    if opts.include_domains:
+        body["includeDomains"] = list(opts.include_domains)
+    if opts.exclude_domains:
+        body["excludeDomains"] = list(opts.exclude_domains)
     r = await client.post("https://api.linkup.so/v1/search",
                           headers={"Authorization": f"Bearer {key}"}, json=body)
     r.raise_for_status()
@@ -428,15 +557,31 @@ async def linkup(client, query, limit, key, opts: QueryOpts):
 
 async def parallel(client, query, limit, key, opts: QueryOpts):
     adv: dict[str, Any] = {"max_results": min(limit, 20)}
-    after = _since_date(opts.time_range)
+    policy: dict[str, Any] = {}
+    after = opts.after_date or _since_date(opts.time_range)
     if after:
-        adv["source_policy"] = {"after_date": after}
+        policy["after_date"] = after
+    if opts.include_domains:
+        policy["include_domains"] = list(opts.include_domains)[:10]
+    if opts.exclude_domains:
+        policy["exclude_domains"] = list(opts.exclude_domains)[:10]
+    if policy:
+        adv["source_policy"] = policy
+    objective = (
+        f"Find personal blog posts, independent websites, and human essays about {query}. "
+        "Prefer independent authors over mainstream news, encyclopedias, and corporate sites."
+        if opts.indie_web else query
+    )
+    queries = (
+        [f"{query} blog", f"{query} personal site OR essay OR notes"]
+        if opts.indie_web else [query]
+    )
     r = await client.post(
         "https://api.parallel.ai/v1/search",
         headers={"x-api-key": key},
         json={
-            "objective": query,
-            "search_queries": [query],
+            "objective": objective,
+            "search_queries": queries,
             "mode": "fast",
             "advanced_settings": adv,
         },
@@ -449,12 +594,16 @@ async def parallel(client, query, limit, key, opts: QueryOpts):
 
 async def perplexity(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {
-        "query": query,
+        "query": _indie_query(query, opts),
         "max_results": min(limit, 20),
         "search_type": "web",
     }
     if opts.time_range in ("day", "week", "month", "year"):
         body["search_recency_filter"] = opts.time_range
+    if opts.include_domains:
+        body["search_domain_filter"] = list(opts.include_domains)[:20]
+    elif opts.exclude_domains:
+        body["search_domain_filter"] = [f"-{d}" for d in opts.exclude_domains[:20]]
     r = await client.post(
         "https://api.perplexity.ai/search",
         headers={"Authorization": f"Bearer {key}"},
@@ -465,7 +614,8 @@ async def perplexity(client, query, limit, key, opts: QueryOpts):
 
 
 async def serper(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"q": query, "num": limit}
+    q = _scoped_query(query, opts)
+    body: dict[str, Any] = {"q": q, "num": limit}
     tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
     if tbs:
         body["tbs"] = tbs
@@ -478,7 +628,8 @@ async def serper(client, query, limit, key, opts: QueryOpts):
 
 
 async def firecrawl(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"query": query, "limit": limit}
+    q = _scoped_query(query, opts)
+    body: dict[str, Any] = {"query": q, "limit": limit}
     tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
     if tbs:
         body["tbs"] = tbs
@@ -496,7 +647,7 @@ async def firecrawl(client, query, limit, key, opts: QueryOpts):
 
 # ------------------------------------------------------------ image adapters
 async def brave_images(client, query, limit, key, opts: QueryOpts):
-    params: dict[str, Any] = {"q": query, "count": min(limit, 100)}
+    params: dict[str, Any] = {"q": _scoped_query(query, opts), "count": min(limit, 100)}
     freshness = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}.get(opts.time_range)
     if freshness:
         params["freshness"] = freshness
@@ -528,7 +679,7 @@ async def brave_images(client, query, limit, key, opts: QueryOpts):
 
 
 async def serper_images(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"q": query, "num": min(limit, 100)}
+    body: dict[str, Any] = {"q": _scoped_query(query, opts), "num": min(limit, 100)}
     tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
     if tbs:
         body["tbs"] = tbs
@@ -556,7 +707,7 @@ async def serper_images(client, query, limit, key, opts: QueryOpts):
 
 
 async def firecrawl_images(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"query": query, "sources": ["images"], "limit": min(limit, 50)}
+    body: dict[str, Any] = {"query": _scoped_query(query, opts), "sources": ["images"], "limit": min(limit, 50)}
     tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
     if tbs:
         body["tbs"] = tbs
@@ -589,9 +740,15 @@ async def exa_news(client, query, limit, key, opts: QueryOpts):
         "query": query, "category": "news", "numResults": limit, "type": "auto",
         "contents": {"highlights": {"numSentences": 2, "highlightsPerUrl": 1}},
     }
-    since = _since_iso(opts.time_range)
+    since = f"{opts.after_date}T00:00:00Z" if opts.after_date else _since_iso(opts.time_range)
     if since:
         body["startPublishedDate"] = since
+    if opts.before_date:
+        body["endPublishedDate"] = f"{opts.before_date}T23:59:59Z"
+    if opts.include_domains:
+        body["includeDomains"] = list(opts.include_domains)
+    if opts.exclude_domains:
+        body["excludeDomains"] = list(opts.exclude_domains)
     r = await client.post("https://api.exa.ai/search",
                           headers={"x-api-key": key}, json=body)
     r.raise_for_status()
@@ -599,7 +756,7 @@ async def exa_news(client, query, limit, key, opts: QueryOpts):
 
 
 async def brave_news(client, query, limit, key, opts: QueryOpts):
-    params: dict[str, Any] = {"q": query, "count": min(limit, 20)}
+    params: dict[str, Any] = {"q": _scoped_query(query, opts), "count": min(limit, 20)}
     freshness = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}.get(opts.time_range)
     if freshness:
         params["freshness"] = freshness
@@ -639,6 +796,10 @@ async def tavily_news(client, query, limit, key, opts: QueryOpts):
     days = {"day": 1, "week": 7, "month": 31, "year": 366}.get(opts.time_range)
     if days:
         body["days"] = days
+    if opts.include_domains:
+        body["include_domains"] = list(opts.include_domains)
+    if opts.exclude_domains:
+        body["exclude_domains"] = list(opts.exclude_domains)
     r = await client.post("https://api.tavily.com/search",
                           headers={"Authorization": f"Bearer {key}"}, json=body)
     r.raise_for_status()
@@ -646,7 +807,7 @@ async def tavily_news(client, query, limit, key, opts: QueryOpts):
 
 
 async def serper_news(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"q": query, "num": limit}
+    body: dict[str, Any] = {"q": _scoped_query(query, opts), "num": limit}
     tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
     if tbs:
         body["tbs"] = tbs
@@ -676,7 +837,7 @@ async def serper_news(client, query, limit, key, opts: QueryOpts):
 
 
 async def firecrawl_news(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"query": query, "sources": ["news"], "limit": min(limit, 50)}
+    body: dict[str, Any] = {"query": _scoped_query(query, opts), "sources": ["news"], "limit": min(limit, 50)}
     tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
     if tbs:
         body["tbs"] = tbs
@@ -777,28 +938,110 @@ def available(env: dict[str, str]) -> list[Spec]:
     return [s for s in SPECS if key_for(s, env) or s.key_optional]
 
 
-_THROTTLE: dict[str, tuple[asyncio.Lock, float]] = {}
+_THROTTLE: dict[str, dict[str, Any]] = {}
+
+# Per-engine circuit breaker: avoids repeatedly eating timeouts or hammering a
+# depleted/unauthorized key on every search. Scoped by (engine, mode) so an
+# images/news endpoint issue cannot lock out web search.
+_BREAKER: dict[str, dict[str, Any]] = {}
+BREAKER_AUTH_COOLDOWN = 1800.0   # 30m on HTTP 401/402
+BREAKER_BURST_COOLDOWN = 900.0   # 15m after 3 consecutive 429/5xx/timeouts
+BREAKER_STREAK_LIMIT = 3
+BREAKER_STREAK_WINDOW = 300.0
+
+
+def _breaker_key(name: str, mode: str = "web") -> str:
+    return name if mode == "web" else f"{name}:{mode}"
+
+
+def breaker_status(name: str, now: float | None = None, mode: str = "web") -> dict[str, Any] | None:
+    """Return cooldown metadata if engine is currently tripped, else None."""
+    state = _BREAKER.get(_breaker_key(name, mode))
+    if not state:
+        return None
+    ref = now if now is not None else time.monotonic()
+    until = float(state.get("until", 0.0))
+    if ref >= until:
+        return None
+    return {"remaining_s": max(1, int(until - ref)), "reason": str(state.get("reason", "errors"))}
+
+
+def breaker_reset(name: str | None = None, mode: str | None = None) -> None:
+    if name is None:
+        _BREAKER.clear()
+    elif mode is not None:
+        _BREAKER.pop(_breaker_key(name, mode), None)
+    else:
+        for k in list(_BREAKER):
+            if k == name or k.startswith(name + ":"):
+                _BREAKER.pop(k, None)
+
+
+def _breaker_record_ok(name: str, mode: str = "web") -> None:
+    _BREAKER.pop(_breaker_key(name, mode), None)
+
+
+def _breaker_record_fail(name: str, error: str, status_code: int | None = None,
+                         now: float | None = None, mode: str = "web") -> None:
+    key = _breaker_key(name, mode)
+    ref = now if now is not None else time.monotonic()
+    if status_code in (401, 402, 403):
+        _BREAKER[key] = {"until": ref + BREAKER_AUTH_COOLDOWN, "reason": error,
+                         "streak": BREAKER_STREAK_LIMIT, "last_ts": ref}
+        return
+    if status_code == 429 or (status_code is not None and status_code >= 500) or error == "timeout":
+        prev = _BREAKER.get(key) or {}
+        last_ts = float(prev.get("last_ts", 0.0))
+        streak = int(prev.get("streak", 0)) + 1 if (ref - last_ts) <= BREAKER_STREAK_WINDOW else 1
+        until = ref + BREAKER_BURST_COOLDOWN if streak >= BREAKER_STREAK_LIMIT else 0.0
+        _BREAKER[key] = {"until": until, "reason": error, "streak": streak, "last_ts": ref}
+
+
+def _throttle_state(name: str) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    state = _THROTTLE.get(name)
+    if state is None or state.get("loop") is not loop:
+        prev_last = float(state.get("last", 0.0)) if state else 0.0
+        state = {"lock": asyncio.Lock(), "loop": loop, "last": prev_last}
+        _THROTTLE[name] = state
+    return state
+
+
+def try_acquire_interval(name: str, min_interval: float) -> bool:
+    """Non-blocking pace check for background features like Brave autosuggest.
+
+    Returns True and claims the slot if `min_interval` has elapsed; returns False
+    without sleeping so rapid keystrokes never trigger Brave HTTP 429s.
+    """
+    if min_interval <= 0:
+        return True
+    state = _THROTTLE.get(name)
+    now = time.monotonic()
+    if state is not None:
+        if state["lock"].locked() or now < float(state.get("last", 0.0)) + min_interval:
+            return False
+        state["last"] = now
+        return True
+    _THROTTLE[name] = {"lock": asyncio.Lock(), "loop": asyncio.get_running_loop(), "last": now}
+    return True
 
 
 async def _respect_interval(name: str, min_interval: float) -> None:
     """Serialize calls to an engine whose plan caps requests per second."""
     if min_interval <= 0:
         return
-    entry = _THROTTLE.get(name)
-    if entry is None:
-        entry = (asyncio.Lock(), 0.0)
-        _THROTTLE[name] = entry
-    lock, last = entry
-    async with lock:
-        wait = last + min_interval - time.monotonic()
+    state = _throttle_state(name)
+    async with state["lock"]:
+        wait = float(state["last"]) + min_interval - time.monotonic()
         if wait > 0:
             await asyncio.sleep(wait)
-        _THROTTLE[name] = (lock, time.monotonic())
+        state["last"] = time.monotonic()
 
 
 async def run_engine(client: httpx.AsyncClient, spec: Spec, query: str, limit: int,
                      env: dict[str, str], timeout: float,
-                     opts: QueryOpts, mode: str = "web") -> EngineResult:
+                     opts: QueryOpts, mode: str = "web",
+                     bypass_breaker: bool = False) -> EngineResult:
     if mode == "images":
         fn = spec.image_fn
     elif mode == "news":
@@ -810,18 +1053,31 @@ async def run_engine(client: httpx.AsyncClient, spec: Spec, query: str, limit: i
     key = key_for(spec, env)
     if not key and not spec.key_optional:
         return EngineResult(spec.name, ok=False, error="no key")
-    await _respect_interval(spec.name, spec.min_interval)
+    if not bypass_breaker:
+        tripped = breaker_status(spec.name, mode=mode)
+        if tripped:
+            mins = max(1, (tripped["remaining_s"] + 59) // 60)
+            return EngineResult(spec.name, ok=False, ms=0,
+                                error=f"cooldown ({mins}m left · {tripped['reason']})")
     t0 = time.perf_counter()
     try:
-        hits, cost = await asyncio.wait_for(
-            fn(client, query, limit, key, opts), timeout=timeout)
+        async def _paced():
+            await _respect_interval(spec.name, spec.min_interval)
+            return await fn(client, query, limit, key, opts)
+
+        hits, cost = await asyncio.wait_for(_paced(), timeout=timeout)
+        _breaker_record_ok(spec.name, mode=mode)
         return EngineResult(spec.name, ok=True, hits=hits,
                             ms=int((time.perf_counter() - t0) * 1000), cost_usd=cost)
     except httpx.HTTPStatusError as e:
+        code = e.response.status_code
+        err = f"HTTP {code}"
+        _breaker_record_fail(spec.name, err, status_code=code, mode=mode)
         return EngineResult(spec.name, ok=False,
                             ms=int((time.perf_counter() - t0) * 1000),
-                            error=f"HTTP {e.response.status_code}")
-    except httpx.TimeoutException:
+                            error=err)
+    except (httpx.TimeoutException, asyncio.TimeoutError):
+        _breaker_record_fail(spec.name, "timeout", mode=mode)
         return EngineResult(spec.name, ok=False,
                             ms=int((time.perf_counter() - t0) * 1000), error="timeout")
     except Exception as e:  # noqa: BLE001 - one dead engine must not kill the search

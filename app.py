@@ -19,7 +19,6 @@ import threading
 import time
 from dataclasses import asdict
 from typing import Any
-from xml.sax.saxutils import escape as xml_escape
 from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
@@ -30,7 +29,13 @@ import answers
 import auth
 import bangs
 import cache
+import capsules
+import domains
 import feedback
+import instant
+import prefs_store
+import providers
+import query_parser
 import ranking
 import reputation
 import smallweb
@@ -49,7 +54,11 @@ IMAGE_PER_CHOICES = (10, 20, 24, 30, 48)
 ENGINE_TIMEOUT = 4.0   # cap so one slow engine cannot hold the page past ~4s
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365
 
-# Optional HTTP Basic auth, set by the systemd EnvironmentFile. This engine spends
+# Populate unset TRIVET_* variables from ~/.config/trivet/trivet.env and .env
+# before reading credentials or secrets (no-op under pytest).
+providers.load_dotenv_into_environ()
+
+# Optional HTTP Basic auth, set by the systemd EnvironmentFile or .env. This engine spends
 # real money per query, so an exposed instance must not be anonymous. Unset = open,
 # which is only appropriate for localhost.
 AUTH_USER = os.environ.get("TRIVET_USER", "")
@@ -99,6 +108,11 @@ def _refresh_datasets() -> None:
 
 threading.Thread(target=_refresh_datasets, daemon=True).start()
 
+try:
+    secrets_store.migrate()
+except Exception:  # noqa: BLE001 - migration is best-effort at startup
+    pass
+
 ENV = load_env()
 ENGINES = available(ENV)
 
@@ -140,9 +154,23 @@ async def require_auth(request: Request, call_next):
     path = request.url.path
     if not (AUTH_USER and AUTH_PASS) or path in PUBLIC_PATHS:
         return await call_next(request)
-    if auth.verify_token(_session(request)):
+    sess_user = auth.verify_token(_session(request))
+    if sess_user is not None and hmac.compare_digest(sess_user, AUTH_USER):
         return await call_next(request)
-    if _basic_ok(request.headers.get("authorization", "")):
+    auth_hdr = request.headers.get("authorization", "")
+    if auth_hdr:
+        ip = _client_ip(request)
+        if auth.blocked(ip):
+            if path.startswith("/api/"):
+                return JSONResponse({"ok": False, "error": "too many auth attempts"},
+                                    status_code=429, headers={"Retry-After": "900"})
+            return HTMLResponse(render.login("/", "Too many attempts. Wait 15 minutes."),
+                                status_code=429, headers={"Retry-After": "900"})
+        if _basic_ok(auth_hdr):
+            auth.clear_failures(ip)
+            return await call_next(request)
+        auth.record_failure(ip)
+    if path == "/api/suggest" and auth.verify_suggest_token(request.query_params.get("token", "")):
         return await call_next(request)
     if path.startswith("/api/"):
         return JSONResponse({"ok": False, "error": "auth required"}, status_code=401)
@@ -171,20 +199,68 @@ async def security_headers(request: Request, call_next):
 
 
 # ------------------------------------------------------------------ helpers
+def _synced_prefs(request: Request) -> dict[str, str]:
+    cached = getattr(request.state, "_synced_prefs", None)
+    if cached is None:
+        cached = prefs_store.load(AUTH_USER or "default")
+        request.state._synced_prefs = cached
+    return cached
+
+
 def _cookie(request: Request, name: str, default: str = "") -> str:
-    """tv_* is current; ms_* is the pre-rename prefix, still read so existing
-    preference cookies and sessions survive the rename."""
-    return request.cookies.get(f"tv_{name}") or request.cookies.get(f"ms_{name}", default)
+    """tv_* cookie -> legacy ms_* cookie -> server-side synced SQLite pref -> default."""
+    val = request.cookies.get(f"tv_{name}")
+    if val is not None:
+        if val != "" or name == "theme":
+            return val
+    legacy = request.cookies.get(f"ms_{name}")
+    if legacy is not None and legacy != "":
+        return legacy
+    synced = _synced_prefs(request).get(name)
+    if synced is not None:
+        if synced != "" or name == "theme":
+            return synced
+    return default
+
+
+def _affinity_enabled(request: Request) -> bool:
+    return _cookie(request, "affinity", "0") == "1"
 
 
 def _serper_available() -> bool:
-    """Autocomplete has a hard provider dependency, independent of search selection."""
+    """Whether Google (Serper) autocomplete is configured."""
     return any(s.name == "serper" for s in ENGINES)
 
 
+def _brave_available() -> bool:
+    """Whether Brave autosuggest is configured."""
+    return any(s.name == "brave" for s in ENGINES)
+
+
+def _suggest_providers() -> list[str]:
+    out: list[str] = ["ddg"]
+    if _serper_available():
+        out.append("serper")
+    if _brave_available():
+        out.append("brave")
+    return out
+
+
+def _suggest_engine(request: Request) -> str:
+    pref = _cookie(request, "suggest_engine", "auto")
+    if pref == "local":
+        return "local"
+    avail = _suggest_providers()
+    if pref in avail:
+        return pref
+    return "ddg"
+
+
 def _suggest_enabled(request: Request) -> bool:
-    # On by default only where it can work; an explicit preference always wins.
-    return _serper_available() and _cookie(request, "suggest", "1") == "1"
+    pref = _cookie(request, "suggest_engine", "auto")
+    if pref == "local":
+        return _cookie(request, "suggest", "1") == "1"
+    return bool(_suggest_providers()) and _cookie(request, "suggest", "1") == "1"
 
 
 def _answer_specs() -> list:
@@ -200,6 +276,18 @@ def _answer_engine(request: Request) -> str:
         return stored if stored in configured else ""
     if "exa" in configured:
         return "exa"
+    return specs[0].name if specs else ""
+
+
+def _ondemand_answer_engine(request: Request, explicit: str = "") -> str:
+    """Resolve an answer provider for explicit user-clicked quick answers."""
+    specs = _answer_specs()
+    configured = {s.name for s in specs}
+    if explicit:
+        return explicit if explicit in configured else ""
+    chosen = _answer_engine(request)
+    if chosen:
+        return chosen
     return specs[0].name if specs else ""
 
 
@@ -260,6 +348,39 @@ def _csrf(request: Request) -> str:
     return hmac.new(tok.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
 
 
+def _form_csrf(request: Request) -> str:
+    """CSRF token for settings/domain forms (session cookie, Basic auth, or loopback)."""
+    tok = _csrf(request)
+    if tok:
+        return tok
+    if (AUTH_USER and AUTH_PASS) and _basic_ok(request.headers.get("authorization", "")):
+        sec = auth.session_secret()
+        if sec:
+            msg = f"trivet-csrf-basic:{AUTH_USER}:{AUTH_PASS}".encode()
+            return hmac.new(sec.encode(), msg, "sha256").hexdigest()[:24]
+    if not (AUTH_USER and AUTH_PASS) and _loopback(BIND_HOST):
+        sec = auth.session_secret()
+        if sec:
+            return hmac.new(sec.encode(), b"trivet-csrf-local", "sha256").hexdigest()[:24]
+    return ""
+
+
+def _is_https(request: Request) -> bool:
+    peer = request.client.host if request.client else ""
+    if peer in _TRUSTED_PROXIES:
+        fwd = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if fwd in ("http", "https"):
+            return fwd == "https"
+    return request.url.scheme == "https"
+
+
+def _form_csrf_ok(request: Request, submitted: str) -> bool:
+    if not (AUTH_USER and AUTH_PASS) and not _loopback(BIND_HOST):
+        return False
+    expected = _form_csrf(request)
+    return bool(expected and submitted and hmac.compare_digest(submitted, expected))
+
+
 def _session(request: Request) -> str:
     return (request.cookies.get(auth.COOKIE_NAME)
             or request.cookies.get("ms_session", ""))
@@ -269,7 +390,15 @@ def _pick_engines(request: Request, raw: str | None,
                   pool: list | None = None) -> list[str]:
     specs = pool if pool is not None else ENGINES
     valid = {s.name for s in specs}
-    if raw is not None:
+    raw_list = request.query_params.getlist("engines")
+    if raw_list:
+        chosen: list[str] = []
+        for item in raw_list:
+            for e in item.split(","):
+                e = e.strip()
+                if e in valid and e not in chosen:
+                    chosen.append(e)
+    elif raw is not None:
         chosen = [e for e in raw.split(",") if e in valid]
     else:
         stored = _cookie(request, "engines")
@@ -315,26 +444,88 @@ def _from_cache(payload: dict) -> tuple[list, list] | None:
     return merged, engines
 
 
-async def _run_specs(specs, query, fetch, opts, results_out, mode: str = "web"):
-    return await asyncio.gather(*[
-        run_engine(CLIENT, s, query, fetch, ENV,
-                   10.0 if s.tier == "deep" else ENGINE_TIMEOUT, opts,
-                   mode=mode) for s in specs])
+async def _run_specs(specs, query, fetch, opts, results_out, mode: str = "web",
+                     bypass_breaker: bool = False):
+    coros = []
+    for s in specs:
+        timeout = 10.0 if s.tier == "deep" else ENGINE_TIMEOUT
+        if bypass_breaker:
+            providers.breaker_reset(s.name)
+        coros.append(run_engine(CLIENT, s, query, fetch, ENV, timeout, opts, mode=mode))
+    return await asyncio.gather(*coros)
 
 
 MAX_QUERY = 512
 
 
+def _count_blocked(merged: list, user_rules: dict[str, str],
+                   capsule: capsules.Capsule | None = None,
+                   parsed: query_parser.ParsedQuery | None = None) -> int:
+    if not user_rules:
+        return 0
+    n = 0
+    for h in merged:
+        if capsule is not None and not capsules.matches_hit(capsule, h.domain, h.url):
+            continue
+        if parsed is not None and not query_parser.matches_hit(
+                parsed, h.domain, h.url, h.title or "", h.snippet or "",
+                getattr(h, "published", None)):
+            continue
+        matched = domains.match_rule(h.domain, user_rules)
+        if matched and matched[1] == "block":
+            n += 1
+    return n
+
+
+IMAGE_SIZE_CHOICES = ("", "large", "wide", "portrait", "square")
+
+
+def _img_size_ok(h: MergedHit, size_filter: str) -> bool:
+    if not size_filter:
+        return True
+    w, ht = int(h.width or 0), int(h.height or 0)
+    if w <= 0 or ht <= 0:
+        return False
+    if size_filter == "large":
+        return max(w, ht) >= 1000
+    if size_filter == "wide":
+        return w >= ht * 1.2
+    if size_filter == "portrait":
+        return ht >= w * 1.2
+    if size_filter == "square":
+        ratio = w / ht
+        return 0.85 <= ratio <= 1.18
+    return True
+
+
 async def search(query: str, engine_names: list[str], page: int, per: int,
                  ss: str, time_range: str, use_cache: bool = True,
                  ranker: str = "v1", deep_policy: str = "auto",
-                 mode: str = "web") -> dict[str, Any]:
+                 mode: str = "web",
+                 capsule: capsules.Capsule | None = None,
+                 use_affinity: bool = False,
+                 img_size: str = "",
+                 bypass_breaker: bool = False) -> dict[str, Any]:
     query = query[:MAX_QUERY]
+    parsed = query_parser.parse(query)
+    active_cap = capsule if mode == "web" else None
     specs = [BY_NAME[n] for n in engine_names if n in BY_NAME]
     cap = 60 if mode == "images" else 50
-    fetch = min(cap, max(per, page * per))
-    key = cache.make_key(query, [s.name for s in specs], time_range, ss, fetch,
-                         deep_policy, mode=mode)
+    min_fetch = active_cap.min_fetch if active_cap else 0
+    fetch = min(cap, max(per, page * per, min_fetch))
+    base_q = parsed.clean_query if parsed.has_operators else query
+    upstream_query = active_cap.effective_query(base_q)[:MAX_QUERY] if active_cap else base_q
+    eff_time = (parsed.derived_time_range() if (parsed.after and time_range == "any")
+                else time_range) or time_range
+    sig_parts = [s for s in (
+        active_cap.cache_signature() if active_cap else "",
+        parsed.cache_signature(),
+    ) if s]
+    scope_sig = ":".join(sig_parts)
+    key = cache.make_key(upstream_query, [s.name for s in specs], eff_time, ss, fetch,
+                         deep_policy, mode=mode, capsule_sig=scope_sig)
+    user_rules = domains.rules_map()
+    affinity_map = feedback.domain_affinity() if (use_affinity and mode == "web") else None
 
     if use_cache:
         ttl = cache.NEWS_TTL_SECONDS if mode == "news" else None
@@ -343,31 +534,68 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
         if cached:
             merged, engines = cached
             reps = await reputation.check_domains([h.url for h in merged])
-            ranked = _rank_for_mode(mode, merged, query, ranker, reps)
+            ranked = _rank_for_mode(mode, merged, query, ranker, reps,
+                                    user_rules=user_rules, capsule=active_cap,
+                                    parsed_query=parsed, domain_affinity=affinity_map,
+                                    img_size=img_size)
+            blocked = _count_blocked(merged, user_rules, active_cap, parsed)
             return {"results": engines, "merged": merged, "ranked": ranked,
-                    "reps": reps,
+                    "reps": reps, "user_rules": user_rules,
+                    "blocked_count": blocked, "parsed_query": parsed,
                     "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
                     "elapsed": 0.0, "fetch": fetch, "cached_age": hit["age_s"]}
 
-    opts = QueryOpts(time_range=time_range, safesearch=ss)
+    # Operator site: narrows upstream scope; exclusions union with any active capsule.
+    cap_inc = active_cap.effective_provider_include() if active_cap else ()
+    op_inc = parsed.provider_include()
+    inc_domains = op_inc if op_inc else cap_inc
+    exc_list: list[str] = []
+    for d in (*(active_cap.effective_provider_exclude() if active_cap else ()),
+              *parsed.provider_exclude()):
+        if d not in exc_list:
+            exc_list.append(d)
+    opts = QueryOpts(
+        time_range=eff_time,
+        safesearch=ss,
+        include_domains=inc_domains,
+        exclude_domains=tuple(exc_list),
+        exclude_terms=parsed.exclude_terms,
+        after_date=parsed.after,
+        before_date=parsed.before,
+        indie_web=bool(active_cap and active_cap.kind == "indie"),
+    )
     t0 = time.perf_counter()
     # Deep-tier engines are agentic retrievers that fetch and extract page content
     # server-side: ~6s cold, against ~0.2s for the fast tier, and Valyu's whole
     # payload lands only when it finishes. So run the fast tier first and only pay
-    # for the deep tier when it can add something -- fewer results than one page.
+    # for the deep tier when it can add something -- fewer filtered results than one page.
     fast_specs = [s for s in specs if s.tier != "deep"]
     deep_specs = [s for s in specs if s.tier == "deep"]
-    fast_results = (await _run_specs(fast_specs, query, fetch, opts, None, mode=mode)
+    fast_results = (await _run_specs(fast_specs, upstream_query, fetch, opts, None,
+                                     mode=mode, bypass_breaker=bypass_breaker)
                     if fast_specs else [])
     results = list(fast_results)
     if deep_specs:
-        # "came up short" means something concrete: an engine failed, or the fast
-        # tier could not fill a page. Counting hits alone never fires, because Exa
-        # returns a full page for anything, including nonsense.
-        failed = any(not r.ok for r in fast_results)
-        thin = failed or (len(merge(list(fast_results))) < per) if fast_specs else True
+        # Ignore intentional cooldowns / unkeyed engines when deciding if fast tier failed,
+        # and count surviving hits *after* capsule/operator/domain filtering so thin
+        # scoped pages actually get deep-tier recall.
+        failed = any(
+            not r.ok and r.error != "no key" and not (r.error or "").startswith("cooldown (")
+            for r in fast_results
+        )
+        if fast_specs:
+            fast_merged = merge(list(fast_results), collapse_syndicated=False)
+            fast_surviving = _rank_for_mode(
+                mode, fast_merged, query, ranker, None,
+                user_rules=user_rules, capsule=active_cap,
+                parsed_query=parsed, img_size=img_size,
+            )
+            thin = failed or len(fast_surviving) < per
+        else:
+            thin = True
         if deep_policy == "always" or thin:
-            results += await _run_specs(deep_specs, query, fetch, opts, None, mode=mode)
+            results += await _run_specs(deep_specs, upstream_query, fetch, opts, None,
+                                        mode=mode, bypass_breaker=bypass_breaker)
         else:
             results += [EngineResult(name=s.name, ok=True, skipped=True, ms=0)
                         for s in deep_specs]
@@ -390,31 +618,76 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                          "skipped": r.skipped} for r in results],
         })
 
-    stats.record(results)
+    stats.record(results, kind=mode)
     reps = await reputation.check_domains([h.url for h in merged])
-    ranked = _rank_for_mode(mode, merged, query, ranker, reps)
+    ranked = _rank_for_mode(mode, merged, query, ranker, reps,
+                            user_rules=user_rules, capsule=active_cap,
+                            parsed_query=parsed, domain_affinity=affinity_map,
+                            img_size=img_size)
+    blocked = _count_blocked(merged, user_rules, active_cap, parsed)
     return {"results": results, "merged": merged, "ranked": ranked, "reps": reps,
+            "user_rules": user_rules, "blocked_count": blocked, "parsed_query": parsed,
             "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
             "elapsed": elapsed, "fetch": fetch, "cached_age": None}
 
 
-def _order(merged: list, query: str, ranker: str, reps: dict | None = None) -> list:
+def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
+           user_rules: dict[str, str] | None = None,
+           capsule: capsules.Capsule | None = None,
+           parsed_query: query_parser.ParsedQuery | None = None,
+           domain_affinity: dict[str, float] | None = None) -> list:
     """Ranker v1 scores features; 'rrf' keeps the raw fusion order for comparison."""
     if ranker == "rrf":
-        ordered = sorted(merged, key=lambda h: (-h.score, h.best_rank))
+        filtered = merged
+        if user_rules:
+            filtered = [
+                h for h in filtered
+                if (domains.match_rule(h.domain, user_rules) or ("", ""))[1] != "block"
+            ]
+        if capsule is not None:
+            filtered = [
+                h for h in filtered
+                if capsules.matches_hit(capsule, h.domain, h.url)
+            ]
+        if parsed_query is not None and parsed_query.has_operators:
+            filtered = [
+                h for h in filtered
+                if query_parser.matches_hit(
+                    parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
+                    getattr(h, "published", None))
+            ]
+        ordered = sorted(filtered, key=lambda h: (-h.score, h.best_rank))
         return [ranking.Ranked(hit=h, score=h.score) for h in ordered]
-    return ranking.rank(merged, query, reputation=reps)
+    return ranking.rank(merged, query, reputation=reps,
+                        user_rules=user_rules, capsule=capsule,
+                        parsed_query=parsed_query,
+                        domain_affinity=domain_affinity)
 
 
 _IMAGE_REP_PENALTY = {"malware": 0.010, "spam": 0.006, "ads": 0.002, "suspicious": 0.002}
+_MEDIA_USER_DELTA = {"pin": 0.020, "raise": 0.008, "lower": -0.008}
 
 
-def _order_images(merged: list, reps: dict | None = None) -> list:
+def _order_images(merged: list, reps: dict | None = None,
+                  user_rules: dict[str, str] | None = None,
+                  parsed_query: query_parser.ParsedQuery | None = None,
+                  img_size: str = "") -> list:
     """Rank image hits by RRF consensus, demoting flagged hosts and tiny icons."""
     reps = reps or {}
+    user_rules = user_rules or {}
     scored = []
     for h in merged:
+        matched = domains.match_rule(h.domain, user_rules)
+        if matched and matched[1] == "block":
+            continue
+        if parsed_query is not None and not query_parser.matches_hit(
+                parsed_query, h.domain, h.url, h.title or "", h.snippet or ""):
+            continue
+        if img_size and not _img_size_ok(h, img_size):
+            continue
         s = h.score
+        if matched:
+            s += _MEDIA_USER_DELTA.get(matched[1], 0.0)
         rep = reps.get(h.domain)
         if rep is not None and getattr(rep, "flagged", False):
             s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
@@ -425,13 +698,25 @@ def _order_images(merged: list, reps: dict | None = None) -> list:
     return [ranking.Ranked(hit=h, score=s) for s, h in scored]
 
 
-def _order_news(merged: list, reps: dict | None = None) -> list:
+def _order_news(merged: list, reps: dict | None = None,
+                user_rules: dict[str, str] | None = None,
+                parsed_query: query_parser.ParsedQuery | None = None) -> list:
     """Blend RRF consensus with a 36h half-life recency curve for news queries."""
     reps = reps or {}
+    user_rules = user_rules or {}
     now = time.time()
     scored = []
     for h in merged:
+        matched = domains.match_rule(h.domain, user_rules)
+        if matched and matched[1] == "block":
+            continue
+        if parsed_query is not None and not query_parser.matches_hit(
+                parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
+                getattr(h, "published", None)):
+            continue
         s = h.score
+        if matched:
+            s += _MEDIA_USER_DELTA.get(matched[1], 0.0)
         age = parse_age_hours(h.published, now=now)
         s += 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
         rep = reps.get(h.domain)
@@ -443,12 +728,20 @@ def _order_news(merged: list, reps: dict | None = None) -> list:
 
 
 def _rank_for_mode(mode: str, merged: list, query: str, ranker: str,
-                   reps: dict | None) -> list:
+                   reps: dict | None,
+                   user_rules: dict[str, str] | None = None,
+                   capsule: capsules.Capsule | None = None,
+                   parsed_query: query_parser.ParsedQuery | None = None,
+                   domain_affinity: dict[str, float] | None = None,
+                   img_size: str = "") -> list:
     if mode == "images":
-        return _order_images(merged, reps)
+        return _order_images(merged, reps, user_rules=user_rules,
+                             parsed_query=parsed_query, img_size=img_size)
     if mode == "news":
-        return _order_news(merged, reps)
-    return _order(merged, query, ranker, reps)
+        return _order_news(merged, reps, user_rules=user_rules, parsed_query=parsed_query)
+    return _order(merged, query, ranker, reps, user_rules=user_rules,
+                  capsule=capsule, parsed_query=parsed_query,
+                  domain_affinity=domain_affinity)
 
 
 # ------------------------------------------------------------------- routes
@@ -472,14 +765,19 @@ def _safe_next(raw: str) -> str:
 
 
 @app.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, next: str = Query("/")) -> HTMLResponse:
-    if auth.verify_token(_session(request)):
+async def login_page(request: Request, next: str = Query("/")) -> Response:
+    if not (AUTH_USER and AUTH_PASS):
+        return RedirectResponse("/", status_code=303)
+    sess_user = auth.verify_token(_session(request))
+    if sess_user is not None and hmac.compare_digest(sess_user, AUTH_USER):
         return RedirectResponse(_safe_next(next), status_code=303)
     return HTMLResponse(render.login(_safe_next(next)))
 
 
 @app.post("/login", response_class=HTMLResponse)
 async def login_submit(request: Request) -> Response:
+    if not (AUTH_USER and AUTH_PASS):
+        return RedirectResponse("/", status_code=303)
     form = await request.form()
     nxt = _safe_next(str(form.get("next", "/")))
     password = str(form.get("password", ""))
@@ -500,16 +798,16 @@ async def login_submit(request: Request) -> Response:
             render.login(nxt, "Cannot sign a session: no session secret is configured."),
             status_code=500)
     resp = RedirectResponse(nxt, status_code=303)
-    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
     resp.set_cookie(auth.COOKIE_NAME, token, max_age=auth.session_days() * 86400,
-                    httponly=True, samesite="lax", secure=(proto == "https"),
+                    httponly=True, samesite="lax", secure=_is_https(request),
                     path="/")
     return resp
 
 
 @app.get("/logout")
 async def logout() -> Response:
-    resp = RedirectResponse("/login", status_code=303)
+    target = "/login" if (AUTH_USER and AUTH_PASS) else "/"
+    resp = RedirectResponse(target, status_code=303)
     resp.delete_cookie(auth.COOKIE_NAME, path="/")
     resp.delete_cookie("ms_session", path="/")
     return resp
@@ -533,18 +831,23 @@ async def search_page(
     per: int | None = Query(None),
     engines: str | None = Query(None),
     tab: str = Query("web"),
+    capsule: str = Query("", max_length=64),
+    size: str = Query("", max_length=16),
+    web: int = Query(0),
+    answer: int = Query(0),
     nocache: int = Query(0),
     rank: str = Query("v1"),
 ) -> HTMLResponse:
     q = q.strip()
     mode = tab if tab in ("images", "news") else "web"
+    img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
     theme = _cookie(request, "theme")
-    if q and not _rate_ok(_session(request) or _client_ip(request)):
-        return HTMLResponse(render.rate_limited(theme), status_code=429,
-                            headers={"Retry-After": "60"})
+    active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
     pool = _pool_for(mode)
     chosen = _pick_engines(request, engines, pool=pool)
-    ss_cur, per_cur, time_range = _prefs(request, ss, per, time)
+    eff_time = time if time is not None else (
+        active_capsule.time_range if active_capsule and active_capsule.time_range else None)
+    ss_cur, per_cur, time_range = _prefs(request, ss, per, eff_time)
     if mode == "images":
         per_cur = per if per in IMAGE_PER_CHOICES else IMAGE_PER_DEFAULT
 
@@ -558,30 +861,86 @@ async def search_page(
     if bang:
         return RedirectResponse(bang["url"], status_code=302)
 
-    search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
-                         use_cache=not nocache, ranker=rank,
-                         deep_policy=_cookie(request, "deep", "auto"), mode=mode)
-    if _answer_wanted(request, q, mode, page):
-        data, quick_answer = await asyncio.gather(
-            search_coro,
-            answers.get(CLIENT, _answer_engine(request), q, ENV, use_cache=not nocache))
+    instant_ans = (instant.evaluate(q)
+                   if mode == "web" and page == 1 and not active_capsule else None)
+    instant_only = bool(instant_ans and instant_ans.skip_engines and not web)
+
+    if not instant_only and not _rate_ok(_session(request) or _client_ip(request)):
+        return HTMLResponse(render.rate_limited(theme), status_code=429,
+                            headers={"Retry-After": "60"})
+
+    quick_answer = None
+    answer_pending = False
+    auto_answer = _answer_wanted(request, q, mode, page) and not instant_only
+    explicit_answer = (answer == 1 and mode == "web" and page == 1 and not instant_only)
+    ans_engine = (_answer_engine(request) if auto_answer
+                  else _ondemand_answer_engine(request))
+
+    if instant_only:
+        data = {"results": [], "merged": [], "ranked": [], "reps": {},
+                "user_rules": {}, "blocked_count": 0, "window": [],
+                "elapsed": 0.0, "fetch": 0, "cached_age": None}
     else:
-        data, quick_answer = await search_coro, None
-    impression_id = feedback.new_impression_id() if mode == "web" else ""
-    if mode == "web" and data["window"]:
+        search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
+                             use_cache=not nocache, ranker=rank,
+                             deep_policy=_cookie(request, "deep", "auto"), mode=mode,
+                             capsule=active_capsule,
+                             use_affinity=_affinity_enabled(request),
+                             img_size=img_size,
+                             bypass_breaker=bool(nocache))
+        if explicit_answer and ans_engine:
+            # Explicit ?answer=1 (on-demand zero-JS link or bookmark): web search hits
+            # SQLite cache in ~2ms while the answer provider generates synchronously.
+            data, quick_answer = await asyncio.gather(
+                search_coro,
+                answers.get(CLIENT, ans_engine, q, ENV, use_cache=not nocache))
+            if quick_answer and quick_answer.cached_age is None:
+                stats.record_call(quick_answer.engine, quick_answer.ms, quick_answer.ok,
+                                  quick_answer.error, kind="answer", cost_usd=quick_answer.cost_usd)
+        elif auto_answer and ans_engine:
+            # Auto ?-triggered quick answer: never block the web results page on a
+            # slow answer provider. Serve immediately if cached; otherwise render a
+            # non-blocking placeholder that loads via /api/answer (or ?answer=1 with JS off).
+            cached_ans = None if nocache else answers.peek_cached(ans_engine, q)
+            data = await search_coro
+            if cached_ans is not None:
+                quick_answer = cached_ans
+            else:
+                answer_pending = True
+        else:
+            data = await search_coro
+
+    impression_id = feedback.new_impression_id() if (mode == "web" and not instant_only) else ""
+    if mode == "web" and not instant_only and data["window"]:
         # log what is actually shown: a click without an impression cannot be
         # evaluated later, and position bias lives in the impression
         feedback.log_impression(impression_id, q, rank, chosen,
                                 data["ranked"][(page - 1) * per_cur: page * per_cur],
                                 start_position=(page - 1) * per_cur + 1)
+    visible_capsules = capsules.list_all(include_disabled=False)
+    if active_capsule and all(c.slug != active_capsule.slug for c in visible_capsules):
+        visible_capsules.append(active_capsule)
+    current_path = request.url.path + (("?" + request.url.query) if request.url.query else "")
     return HTMLResponse(render.results_page(
         q=q, hits=data["window"], page=page, per=per_cur,
-        total_unique=len(data["merged"]), elapsed=data["elapsed"],
+        total_unique=len(data["ranked"]), elapsed=data["elapsed"],
         results=data["results"], engines_on=set(chosen), all_engines=pool,
         time_range=time_range, ss=ss_cur, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
-        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer))
+        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
+        capsule=active_capsule, all_capsules=visible_capsules,
+        user_rules=data.get("user_rules"), blocked_count=data.get("blocked_count", 0),
+        csrf=_form_csrf(request), current_url=current_path,
+        smallweb_size=smallweb.size(),
+        instant_answer=instant_ans, instant_only=instant_only,
+        parsed_query=data.get("parsed_query"),
+        answer_pending=answer_pending,
+        answer_engine_name=ans_engine,
+        nocache=bool(nocache),
+        img_size=img_size,
+        web_override=bool(web),
+        auth_enabled=bool(AUTH_USER and AUTH_PASS)))
 
 
 @app.get("/img")
@@ -610,80 +969,106 @@ async def image_proxy(
 
 
 @app.get("/preferences", response_class=HTMLResponse)
-async def preferences(request: Request) -> Response:
-    params = request.query_params
-    save, q = params.get("save", ""), params.get("q", "")
-    theme, ss = params.get("theme", ""), params.get("ss", "moderate")
-    try:
-        per = int(params.get("per", "10"))
-    except ValueError:
-        per = 10
-    # the form posts one checkbox value per engine; filter links use a comma list
-    raw_engines = params.getlist("engines")
-    if len(raw_engines) == 1 and "," in raw_engines[0]:
-        raw_engines = raw_engines[0].split(",")
-    if save:
-        valid = {s.name for s in ENGINES}
-        chosen = [e for e in raw_engines if e in valid]
-        target = f"/search?{urlencode({'q': q})}" if q else "/"
-        resp = RedirectResponse(target, status_code=303)
-        resp.set_cookie("tv_engines", ",".join(chosen), max_age=COOKIE_MAX_AGE,
-                        httponly=True, samesite="lax")
-        resp.set_cookie("tv_theme", theme if theme in ("light", "dark") else "",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_ss", ss if ss in ("off", "moderate", "strict") else "moderate",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_per", str(per if per in PER_CHOICES else 10),
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        # a checkbox that is unchecked never reaches the query string
-        resp.set_cookie("tv_newtab", "1" if params.get("newtab") else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        # A forged query string cannot enable a provider whose key is absent.
-        suggest_on = params.get("suggest") == "1" and _serper_available()
-        resp.set_cookie("tv_suggest", "1" if suggest_on else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        answer_providers = {s.name for s in _answer_specs()}
-        answer_engine = params.get("answer_engine", "")
-        if answer_engine not in answer_providers:
-            answer_engine = _answer_engine(request)
-        answer_on = params.get("answer") == "1" and answer_engine in answer_providers
-        resp.set_cookie("tv_answer", "1" if answer_on else "0",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        resp.set_cookie("tv_answer_engine", answer_engine,
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        # "auto" keeps a 6s deep engine off the critical path unless the fast tier
-        # cannot fill a page; "always" is the old behaviour, for when you want it
-        resp.set_cookie("tv_deep", "always" if params.get("deep") == "always" else "auto",
-                        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax")
-        return resp
-
+async def preferences_get(request: Request, error: str | None = Query(None)) -> Response:
+    q = request.query_params.get("q", "")
     ss_cur, per_cur, _ = _prefs(request, None, None, None)
+    base, _ = _base_url(request)
+    firefox_urls = (f"{base}/search?q=%s", _suggest_url_template(base, "%s")) if base else None
     return HTMLResponse(render.preferences(ENGINES, set(_pick_engines(request, None)),
                                            _cookie(request, "theme"),
                                            ss_cur, per_cur, q,
                                            _cookie(request, "newtab") == "1",
                                            _cookie(request, "deep", "auto"),
                                            serper_available=_serper_available(),
+                                           brave_available=_brave_available(),
                                            suggest=_suggest_enabled(request),
+                                           suggest_engine=_cookie(request, "suggest_engine", "auto"),
                                            answer_engines=_answer_specs(),
                                            answer=_answer_enabled(request),
-                                           answer_engine=_answer_engine(request)))
+                                           answer_engine=_answer_engine(request),
+                                           firefox_urls=firefox_urls,
+                                           affinity=_affinity_enabled(request),
+                                           csrf=_form_csrf(request),
+                                           error=error or "",
+                                           auth_enabled=bool(AUTH_USER and AUTH_PASS)))
+
+
+@app.post("/preferences")
+async def preferences_post(request: Request) -> Response:
+    form = await request.form()
+    if not _form_csrf_ok(request, str(form.get("csrf", ""))):
+        return RedirectResponse("/preferences?error=" + quote("Bad or expired form token."),
+                                status_code=303)
+    q = str(form.get("q", ""))
+    theme = str(form.get("theme", ""))
+    ss = str(form.get("ss", "moderate"))
+    try:
+        per = int(str(form.get("per", "10")))
+    except ValueError:
+        per = 10
+    raw_engines = [str(x) for x in form.getlist("engines")]
+    if len(raw_engines) == 1 and "," in raw_engines[0]:
+        raw_engines = raw_engines[0].split(",")
+    valid = {s.name for s in ENGINES}
+    chosen = [e for e in raw_engines if e in valid]
+    target = f"/search?{urlencode({'q': q})}" if q else "/"
+    resp = RedirectResponse(target, status_code=303)
+    # A forged form cannot enable a provider whose key is absent.
+    suggest_avail = _suggest_providers()
+    suggest_eng = str(form.get("suggest_engine", "auto"))
+    if suggest_eng not in ("auto", "ddg", "serper", "brave", "local"):
+        suggest_eng = "auto"
+    suggest_on = str(form.get("suggest", "")) == "1" and (bool(suggest_avail) or suggest_eng == "local")
+    answer_providers = {s.name for s in _answer_specs()}
+    answer_engine = str(form.get("answer_engine", ""))
+    if answer_engine not in answer_providers:
+        answer_engine = _answer_engine(request)
+    answer_on = str(form.get("answer", "")) == "1" and answer_engine in answer_providers
+    saved_vals = {
+        "engines": ",".join(chosen),
+        "theme": theme if theme in ("light", "dark") else "",
+        "ss": ss if ss in ("off", "moderate", "strict") else "moderate",
+        "per": str(per if per in PER_CHOICES else 10),
+        "newtab": "1" if form.get("newtab") else "0",
+        "suggest": "1" if suggest_on else "0",
+        "suggest_engine": suggest_eng,
+        "answer": "1" if answer_on else "0",
+        "answer_engine": answer_engine,
+        "deep": "always" if str(form.get("deep", "")) == "always" else "auto",
+        "affinity": "1" if str(form.get("affinity", "")) == "1" else "0",
+    }
+    prefs_store.save(saved_vals, user=AUTH_USER or "default")
+    secure_cookie = _is_https(request)
+    for k, v in saved_vals.items():
+        resp.set_cookie(f"tv_{k}", v, max_age=COOKIE_MAX_AGE,
+                        httponly=True, samesite="lax", secure=secure_cookie, path="/")
+        resp.delete_cookie(f"ms_{k}", path="/")
+    return resp
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
 async def keys_get(request: Request, saved: str | None = Query(None),
+                   tested: str | None = Query(None),
                    error: str | None = Query(None)) -> HTMLResponse:
     message = ""
-    if saved:
+    is_error = False
+    if tested:
+        message = tested
+    elif saved:
         message = f"Saved {saved}. The engine is available now."
     elif error:
         message = error
+        is_error = True
     # every declared engine, not just the ones already keyed: this page is where
     # an unkeyed engine becomes available
     return HTMLResponse(render.keys_page(
         SPECS, secrets_store.status(), secrets_store.available(),
-        _csrf(request), message, _cookie(request, "theme"),
-        suggest=_suggest_enabled(request)))
+        _form_csrf(request), message, _cookie(request, "theme"),
+        suggest=_suggest_enabled(request),
+        health=stats.latest_health(24),
+        breakers={s.name: providers.breaker_status(s.name) for s in SPECS},
+        is_error=is_error,
+        auth_enabled=bool(AUTH_USER and AUTH_PASS)))
 
 
 @app.post("/settings/keys")
@@ -694,8 +1079,7 @@ async def keys_post(request: Request) -> Response:
             "/settings/keys?error=" + quote("Key changes require authentication."),
             status_code=303)
     form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
-    expected = _csrf(request)
-    if not expected or not hmac.compare_digest(form.get("csrf", ""), expected):
+    if not _form_csrf_ok(request, form.get("csrf", "")):
         return RedirectResponse("/settings/keys?error=" + quote("Bad or expired form token."),
                                 status_code=303)
     key = form.get("key", "")
@@ -703,10 +1087,25 @@ async def keys_post(request: Request) -> Response:
     if key not in valid:
         return RedirectResponse("/settings/keys?error=" + quote("Unknown key name."),
                                 status_code=303)
+    matching_specs = [s for s in SPECS if key in s.env]
     action = form.get("action", "save")
     try:
+        if action == "test":
+            spec = matching_specs[0] if matching_specs else None
+            if not spec:
+                return RedirectResponse("/settings/keys?error=" + quote("Unknown engine."), status_code=303)
+            res = await run_engine(CLIENT, spec, "trivet", 1, ENV, 8.0, QueryOpts(),
+                                   mode="web", bypass_breaker=True)
+            if res.ok:
+                msg = f"{spec.label}: OK ({res.ms}ms, {len(res.hits)} result{'s' if len(res.hits) != 1 else ''})"
+                return RedirectResponse("/settings/keys?tested=" + quote(msg), status_code=303)
+            return RedirectResponse(
+                "/settings/keys?error=" + quote(f"{spec.label}: test failed ({res.error or 'unknown error'})"),
+                status_code=303)
         if action == "delete":
             secrets_store.delete(key)
+            for s in matching_specs:
+                providers.breaker_reset(s.name)
             _reload_engines()
             return RedirectResponse("/settings/keys?saved=" + quote(key + " removed"),
                                     status_code=303)
@@ -718,6 +1117,11 @@ async def keys_post(request: Request) -> Response:
         return RedirectResponse("/settings/keys?error=" + quote(str(exc)), status_code=303)
     except ValueError as exc:
         return RedirectResponse("/settings/keys?error=" + quote(str(exc)), status_code=303)
+    except Exception as exc:  # noqa: BLE001 - SQLite errors should not 500
+        return RedirectResponse("/settings/keys?error=" + quote(f"Could not update key: {type(exc).__name__}"),
+                                status_code=303)
+    for s in matching_specs:
+        providers.breaker_reset(s.name)
     _reload_engines()
     return RedirectResponse("/settings/keys?saved=" + quote(key), status_code=303)
 
@@ -726,33 +1130,83 @@ async def keys_post(request: Request) -> Response:
 async def stats_page(request: Request, hours: int = Query(24)) -> HTMLResponse:
     hours = 168 if hours > 24 else 24
     return HTMLResponse(render.stats_page(
-        stats.summary(hours), hours, {s.name: s.label for s in ENGINES},
-        suggest=_suggest_enabled(request)))
+        stats.summary(hours), hours, {s.name: s.label for s in SPECS},
+        suggest=_suggest_enabled(request),
+        monthly=stats.monthly_summary(),
+        breakers={s.name: providers.breaker_status(s.name) for s in ENGINES},
+        theme=_cookie(request, "theme"),
+        auth_enabled=bool(AUTH_USER and AUTH_PASS)))
+
+
+@app.get("/stats/feedback", response_class=HTMLResponse)
+async def stats_feedback_page(request: Request, saved: str | None = Query(None),
+                              error: str | None = Query(None)) -> HTMLResponse:
+    return HTMLResponse(render.feedback_page(
+        totals=feedback.totals(),
+        positions=feedback.position_report(),
+        domain_rows=feedback.domain_report(),
+        zero_clicks=feedback.zero_click_queries(20),
+        affinity=feedback.domain_affinity(),
+        eval_saved=feedback.list_eval_queries(),
+        affinity_on=_affinity_enabled(request),
+        csrf=_form_csrf(request),
+        message=saved or "",
+        error=error or "",
+        theme=_cookie(request, "theme"),
+        suggest=_suggest_enabled(request),
+        auth_enabled=bool(AUTH_USER and AUTH_PASS),
+    ))
 
 
 @app.get("/about", response_class=HTMLResponse)
 async def about(request: Request) -> HTMLResponse:
     return HTMLResponse(render.about(ENGINES, _cookie(request, "theme"),
-                                     suggest=_suggest_enabled(request)))
+                                     suggest=_suggest_enabled(request),
+                                     auth_enabled=bool(AUTH_USER and AUTH_PASS)))
+
+
+def _base_url(request: Request) -> tuple[str | None, str]:
+    """Resolve and validate the public origin for OpenSearch / Firefox URLs."""
+    base = os.environ.get("TRIVET_BASE_URL", "").rstrip("/")
+    if base:
+        return base, ""
+    parts = urlsplit(str(request.base_url))
+    host = (parts.hostname or "").lower()
+    allowed = {h.strip().lower() for h in
+               os.environ.get("TRIVET_HOSTS", "").split(",") if h.strip()}
+    if allowed and host not in allowed:
+        return None, "unknown host"
+    if not host or not all(c.isalnum() or c in ".-:" for c in parts.netloc):
+        return None, "bad host"
+    scheme = parts.scheme
+    peer = request.client.host if request.client else ""
+    if peer in _TRUSTED_PROXIES:
+        fwd = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if fwd in ("http", "https"):
+            scheme = fwd
+    return f"{scheme}://{parts.netloc}", ""
+
+
+def _suggest_url_template(base: str, placeholder: str) -> str:
+    if not _suggest_providers():
+        return ""
+    url = f"{base}/api/suggest?q={placeholder}&format=opensearch"
+    if AUTH_USER and AUTH_PASS:
+        tok = auth.suggest_token()
+        if tok:
+            url += f"&token={tok}"
+    return url
 
 
 @app.get("/opensearch.xml")
 async def opensearch(request: Request) -> Response:
     """The host comes from the request, so it must be validated and escaped: a
     forged Host header used to be reflected straight into the XML."""
-    base = os.environ.get("TRIVET_BASE_URL", "").rstrip("/")
+    base, err = _base_url(request)
     if not base:
-        parts = urlsplit(str(request.base_url))
-        host = (parts.hostname or "").lower()
-        allowed = {h.strip().lower() for h in
-                   os.environ.get("TRIVET_HOSTS", "").split(",") if h.strip()}
-        if allowed and host not in allowed:
-            return Response("unknown host", status_code=400, media_type="text/plain")
-        if not host or not all(c.isalnum() or c in ".-:" for c in host):
-            return Response("bad host", status_code=400, media_type="text/plain")
-        base = f"{parts.scheme}://{parts.netloc}"
-    base = xml_escape(base)
-    return Response(render.OPENSEARCH.format(base=base),
+        return Response(err, status_code=400, media_type="text/plain")
+    suggest_url = _suggest_url_template(base, "{searchTerms}")
+    return Response(render.opensearch_xml(base, suggest_url),
                     media_type="application/opensearchdescription+xml")
 
 
@@ -761,29 +1215,313 @@ async def favicon() -> Response:
     return Response(render.FAVICON, media_type="image/svg+xml")
 
 
+@app.post("/domains/action")
+async def domain_action_post(request: Request) -> Response:
+    """Inline one-click domain action from a search result menu."""
+    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    nxt = _safe_next(form.get("next", "/settings/domains"))
+    if not _form_csrf_ok(request, form.get("csrf", "")):
+        return RedirectResponse("/settings/domains?error=" + quote("Bad or expired form token."),
+                                status_code=303)
+    raw_domain = form.get("domain", "")
+    action = form.get("action", "")
+    try:
+        domains.set_rule(raw_domain, action)
+    except ValueError as exc:
+        return RedirectResponse("/settings/domains?error=" + quote(str(exc)), status_code=303)
+    return RedirectResponse(nxt, status_code=303)
+
+
+@app.get("/settings/domains", response_class=HTMLResponse)
+async def domains_get(request: Request, saved: str | None = Query(None),
+                      error: str | None = Query(None)) -> HTMLResponse:
+    return HTMLResponse(render.domains_page(
+        rules=domains.list_rules(),
+        csrf=_form_csrf(request),
+        message=saved or "",
+        error=error or "",
+        theme=_cookie(request, "theme"),
+        suggest=_suggest_enabled(request),
+        auth_enabled=bool(AUTH_USER and AUTH_PASS),
+    ))
+
+
+@app.post("/settings/domains")
+async def domains_post(request: Request) -> Response:
+    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    if not _form_csrf_ok(request, form.get("csrf", "")):
+        return RedirectResponse("/settings/domains?error=" + quote("Bad or expired form token."),
+                                status_code=303)
+    mode = form.get("mode", "save")
+    try:
+        if mode == "delete":
+            d = domains.normalize_domain(form.get("domain", ""))
+            domains.delete_rule(d)
+            return RedirectResponse("/settings/domains?saved=" + quote(f"Removed rule for {d}."),
+                                    status_code=303)
+        if mode == "import":
+            raw = form.get("bulk", "")
+            default_act = form.get("default_action", "block")
+            added, skipped = domains.import_text(raw, default_action=default_act)
+            if not added:
+                msg = "No valid domains found to import."
+                return RedirectResponse("/settings/domains?error=" + quote(msg), status_code=303)
+            msg = f"Imported {added} domain rule{'s' if added != 1 else ''}"
+            if skipped:
+                msg += f" ({skipped} skipped)"
+            return RedirectResponse("/settings/domains?saved=" + quote(msg + "."), status_code=303)
+        d = domains.set_rule(form.get("domain", ""), form.get("action", "block"),
+                             form.get("note", ""))
+        act = form.get("action", "block").strip().lower()
+        label = domains.ACTION_LABELS.get(act, act).lower()
+        return RedirectResponse("/settings/domains?saved=" + quote(f"Marked {d} as {label}."),
+                                status_code=303)
+    except ValueError as exc:
+        return RedirectResponse("/settings/domains?error=" + quote(str(exc)), status_code=303)
+
+
+@app.get("/settings/domains/export")
+async def domains_export(fmt: str = Query("json")) -> Response:
+    if fmt == "ublacklist":
+        return Response(
+            domains.export_ublacklist(),
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="trivet-ublacklist.txt"'},
+        )
+    return Response(
+        domains.export_json(),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="trivet-domains.json"'},
+    )
+
+
+@app.get("/settings/capsules", response_class=HTMLResponse)
+async def capsules_get(request: Request, edit: str = Query(""),
+                       saved: str | None = Query(None),
+                       error: str | None = Query(None)) -> HTMLResponse:
+    editing = capsules.get(edit) if edit else None
+    if editing and editing.builtin:
+        editing = None
+    base, _ = _base_url(request)
+    return HTMLResponse(render.capsules_page(
+        all_capsules=capsules.list_all(include_disabled=True),
+        editing=editing,
+        csrf=_form_csrf(request),
+        message=saved or "",
+        error=error or "",
+        theme=_cookie(request, "theme"),
+        suggest=_suggest_enabled(request),
+        base_url=base or "",
+        smallweb_size=smallweb.size(),
+        auth_enabled=bool(AUTH_USER and AUTH_PASS),
+    ))
+
+
+@app.post("/settings/capsules")
+async def capsules_post(request: Request) -> Response:
+    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    if not _form_csrf_ok(request, form.get("csrf", "")):
+        return RedirectResponse("/settings/capsules?error=" + quote("Bad or expired form token."),
+                                status_code=303)
+    action = form.get("action", "save")
+    try:
+        if action == "delete":
+            slug = form.get("slug", "")
+            capsules.delete_custom(slug)
+            return RedirectResponse("/settings/capsules?saved=" + quote(f"Deleted capsule '{slug}'."),
+                                    status_code=303)
+        if action == "toggle":
+            slug = form.get("slug", "")
+            enabled = form.get("enabled", "1") == "1"
+            capsules.set_enabled(slug, enabled)
+            state = "enabled" if enabled else "hidden"
+            return RedirectResponse("/settings/capsules?saved=" + quote(f"Capsule '{slug}' {state}."),
+                                    status_code=303)
+        cap = capsules.save_custom(
+            name=form.get("name", ""),
+            slug=form.get("slug", ""),
+            description=form.get("description", ""),
+            include_raw=form.get("include_domains", ""),
+            exclude_raw=form.get("exclude_domains", ""),
+            keywords=form.get("keywords", ""),
+            time_range=form.get("time_range", ""),
+            enabled=True,
+        )
+        return RedirectResponse("/settings/capsules?saved=" + quote(f"Saved capsule '{cap.name}'."),
+                                status_code=303)
+    except ValueError as exc:
+        return RedirectResponse("/settings/capsules?error=" + quote(str(exc)), status_code=303)
+
+
+@app.get("/settings/bangs", response_class=HTMLResponse)
+async def bangs_get(request: Request, edit: str = Query(""),
+                    saved: str | None = Query(None),
+                    error: str | None = Query(None)) -> HTMLResponse:
+    custom = bangs.list_custom()
+    editing = next((b for b in custom if b["trigger"] == edit.strip().lstrip("!").lower()), None) if edit else None
+    return HTMLResponse(render.bangs_page(
+        custom_bangs=custom,
+        builtin_count=bangs.size(),
+        editing=editing,
+        csrf=_form_csrf(request),
+        message=saved or "",
+        error=error or "",
+        theme=_cookie(request, "theme"),
+        suggest=_suggest_enabled(request),
+        auth_enabled=bool(AUTH_USER and AUTH_PASS),
+    ))
+
+
+@app.post("/settings/bangs")
+async def bangs_post(request: Request) -> Response:
+    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    if not _form_csrf_ok(request, form.get("csrf", "")):
+        return RedirectResponse("/settings/bangs?error=" + quote("Bad or expired form token."),
+                                status_code=303)
+    action = form.get("action", "save")
+    try:
+        if action == "delete":
+            trig = bangs.normalize_trigger(form.get("trigger", ""))
+            bangs.delete_custom(trig)
+            return RedirectResponse("/settings/bangs?saved=" + quote(f"Deleted bang !{trig}."),
+                                    status_code=303)
+        saved = bangs.save_custom(
+            form.get("trigger", ""),
+            form.get("name", ""),
+            form.get("template", ""),
+        )
+        return RedirectResponse("/settings/bangs?saved=" + quote(f"Saved !{saved['trigger']} ({saved['name']})."),
+                                status_code=303)
+    except ValueError as exc:
+        return RedirectResponse("/settings/bangs?error=" + quote(str(exc)), status_code=303)
+
+
+@app.get("/api/answer")
+async def api_answer(request: Request,
+                     q: str = Query(..., min_length=1, max_length=512),
+                     engine: str = Query("", max_length=32),
+                     nocache: int = Query(0),
+                     format: str = Query("html")) -> JSONResponse:
+    """Non-blocking / on-demand quick answer endpoint.
+
+    Returns server-sanitized HTML (default) or structured JSON without re-running
+    web search engines.
+    """
+    chosen = _ondemand_answer_engine(request, engine.strip().lower())
+    if not chosen:
+        return JSONResponse({"ok": False, "error": "no configured answer engine available"},
+                            status_code=403)
+    bucket = "answer:" + (_session(request) or _client_ip(request))
+    if not _rate_ok(bucket, limit=20):
+        return JSONResponse({"ok": False, "error": "rate limited"},
+                            status_code=429, headers={"Retry-After": "60"})
+    res = await answers.get(CLIENT, chosen, q, ENV, use_cache=not nocache)
+    if res.cached_age is None:
+        stats.record_call(res.engine, res.ms, res.ok, res.error, kind="answer",
+                          cost_usd=res.cost_usd)
+    if format == "json":
+        return JSONResponse({
+            "ok": res.ok,
+            "engine": res.engine,
+            "answer": res.text,
+            "citations": [asdict(c) for c in res.citations],
+            "ms": res.ms,
+            "cached_age_s": res.cached_age,
+            "error": res.error or None,
+        }, headers={"Cache-Control": "no-store"})
+    html = render._quick_answer(res, new_tab=_cookie(request, "newtab") == "1")
+    return JSONResponse({
+        "ok": res.ok,
+        "engine": res.engine,
+        "ms": res.ms,
+        "html": html,
+    }, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/bangs")
+async def api_bangs(q: str = Query("", max_length=64),
+                    limit: int = Query(8, ge=1, le=16)) -> JSONResponse:
+    """Zero-cost local prefix autocomplete for `!` bangs (custom + Kagi dataset)."""
+    items = bangs.search(q, limit=limit)
+    return JSONResponse(
+        {"query": q, "bangs": items},
+        headers={"Cache-Control": "private, max-age=30"},
+    )
+
+
 @app.get("/debug/rank", response_class=HTMLResponse)
 async def debug_rank(request: Request, q: str = Query("", max_length=512),
                      engines: str | None = Query(None),
-                     nocache: int = Query(0)) -> HTMLResponse:
+                     capsule: str = Query("", max_length=64),
+                     nocache: int = Query(0),
+                     saved: str | None = Query(None),
+                     error: str | None = Query(None)) -> HTMLResponse:
     if not q.strip():
         return HTMLResponse("<p style='font-family:system-ui;padding:2rem'>"
                             "Add ?q=your+query</p>")
     chosen = _pick_engines(request, engines)
+    active_capsule = capsules.get(capsule) if capsule else None
+    use_aff = _affinity_enabled(request)
     # same depth as the real results view, so the table explains what the user sees
     data = await search(q.strip(), chosen, 1, 10, "moderate", "any",
-                        use_cache=not nocache, ranker="v1")
+                        use_cache=not nocache, ranker="v1", capsule=active_capsule,
+                        use_affinity=use_aff)
     rrf = await search(q.strip(), chosen, 1, 10, "moderate", "any",
-                       use_cache=True, ranker="rrf")
+                       use_cache=True, ranker="rrf", capsule=active_capsule)
+    cur_url = request.url.path + (("?" + request.url.query) if request.url.query else "")
     return HTMLResponse(render.rank_debug(q.strip(), data["ranked"][:20],
                                           rrf["ranked"][:20],
                                           ranking.load_config(),
                                           data["cached_age"] is not None,
-                                          data.get("reps") or {}))
+                                          data.get("reps") or {},
+                                          capsule=active_capsule,
+                                          csrf=_form_csrf(request),
+                                          next_url=cur_url,
+                                          message=saved or "",
+                                          error=error or "",
+                                          theme=_cookie(request, "theme"),
+                                          suggest=_suggest_enabled(request),
+                                          auth_enabled=bool(AUTH_USER and AUTH_PASS)))
+
+
+@app.post("/debug/eval")
+async def debug_eval_post(request: Request) -> Response:
+    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    nxt = _safe_next(form.get("next", "/stats/feedback"))
+    sep = "&" if "?" in nxt else "?"
+    if not _form_csrf_ok(request, form.get("csrf", "")):
+        return RedirectResponse(f"{nxt}{sep}error=" + quote("Bad or expired form token."),
+                                status_code=303)
+    action = form.get("action", "save")
+    try:
+        if action == "delete":
+            feedback.delete_eval_query(form.get("query", ""))
+            return RedirectResponse(f"{nxt}{sep}saved=" + quote("Removed eval bookmark."),
+                                    status_code=303)
+        expected = [line.strip() for line in form.get("expected", "").splitlines() if line.strip()]
+        feedback.save_eval_query(form.get("query", ""), expected, form.get("notes", ""))
+        return RedirectResponse(f"{nxt}{sep}saved=" + quote("Saved to eval set."),
+                                status_code=303)
+    except ValueError as exc:
+        return RedirectResponse(f"{nxt}{sep}error=" + quote(str(exc)), status_code=303)
+
+
+@app.get("/debug/eval/export")
+async def debug_eval_export() -> Response:
+    return Response(
+        feedback.export_eval_json(),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="trivet-eval-queries.json"'},
+    )
 
 
 @app.post("/api/click")
 async def api_click(request: Request) -> JSONResponse:
     """Beacon target: records which impression position the user opened."""
+    bucket = "click:" + (_session(request) or _client_ip(request))
+    if not _rate_ok(bucket, limit=120):
+        return JSONResponse({"ok": False, "error": "rate limited"},
+                            status_code=429, headers={"Retry-After": "60"})
     try:
         body = await request.json()
         iid = str(body.get("impression_id", ""))[:32]
@@ -791,34 +1529,86 @@ async def api_click(request: Request) -> JSONResponse:
         url = str(body.get("url", ""))[:2048]
     except (ValueError, TypeError):
         return JSONResponse({"ok": False, "error": "bad payload"}, status_code=400)
-    if not iid or pos < 1 or not url.startswith("http"):
+    if not iid or pos < 1 or not url.lower().startswith(("http://", "https://")):
         return JSONResponse({"ok": False, "error": "bad payload"}, status_code=400)
     return JSONResponse({"ok": feedback.log_click(iid, pos, url)})
 
 
+async def _fetch_live_suggestions(provider: str, query: str) -> list[str]:
+    if provider == "ddg":
+        return await suggest.get_ddg(CLIENT, query)
+    if provider == "serper":
+        return await suggest.get(CLIENT, query, ENV.get("SERPER_API_KEY", ""))
+    if provider == "brave":
+        # Respect Brave's 1 req/s rate limit without blocking or triggering 429s.
+        if not providers.try_acquire_interval("brave", 1.1):
+            return suggest.local_history(query)
+        return await suggest.get_brave(CLIENT, query, ENV.get("BRAVE_API_KEY", ""))
+    return []
+
+
 @app.get("/api/suggest")
 async def api_suggest(request: Request,
-                      q: str = Query("", max_length=200)) -> JSONResponse:
-    """Same-origin, preference-gated proxy for Serper query completions."""
+                      q: str = Query("", max_length=200),
+                      format: str = Query("json")) -> JSONResponse:
+    """Same-origin or token-scoped proxy for query completions (Serper, Brave, local fallback).
+
+    Supports both Trivet's UI shape (`format=json`) and Firefox/OpenSearch
+    suggestions (`format=opensearch`, returning `[q, suggestions]` with
+    `application/x-suggestions+json`).
+    """
     if not _suggest_enabled(request):
-        return JSONResponse({"ok": False, "error": "autosuggest requires Serper and the preference"},
+        return JSONResponse({"ok": False, "error": "autosuggest requires Serper, Brave, or local history enabled"},
                             status_code=403)
+    opensearch_fmt = format == "opensearch"
+    media = "application/x-suggestions+json" if opensearch_fmt else "application/json"
+
+    def _payload(values: list[str], cache_hdr: str) -> JSONResponse:
+        body: Any = [q, values] if opensearch_fmt else {"query": query, "suggestions": values}
+        return JSONResponse(body, media_type=media, headers={"Cache-Control": cache_hdr})
+
     query = suggest.normalize(q)
-    if len(query) < 2 or query.startswith("!"):
-        return JSONResponse({"query": query, "suggestions": []},
-                            headers={"Cache-Control": "private, max-age=60"})
+    low_q = query.lower()
+    if (len(query) < 2 or query.startswith("!") or " !" in query
+            or low_q.startswith(("http://", "https://", "site:", "-site:"))):
+        return _payload([], "private, max-age=60")
     bucket = "suggest:" + (_session(request) or _client_ip(request))
     if not _rate_ok(bucket, limit=60):
         return JSONResponse({"ok": False, "error": "rate limited"},
                             status_code=429, headers={"Retry-After": "60"})
-    try:
-        values = await suggest.get(CLIENT, query, ENV.get("SERPER_API_KEY", ""))
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-        # A suggestion is optional enhancement; never turn it into a failed search.
-        return JSONResponse({"query": query, "suggestions": []},
-                            headers={"Cache-Control": "no-store"})
-    return JSONResponse({"query": query, "suggestions": values},
-                        headers={"Cache-Control": "private, max-age=60"})
+
+    local = suggest.local_history(query, limit=4)
+    pref = _cookie(request, "suggest_engine", "auto")
+    if pref == "local":
+        return _payload(suggest.local_history(query, limit=8), "private, max-age=30")
+
+    primary = _suggest_engine(request)
+    # Never silently fall back across vendors: "auto" stays on free DuckDuckGo
+    # (+ local history), and an explicit paid vendor stays on that vendor.
+    if pref in ("auto", "ddg", "serper", "brave"):
+        order = [primary] if primary else []
+    else:
+        order = [primary] + [p for p in _suggest_providers() if p != primary]
+    values: list[str] = []
+    live_ok = False
+    for prov in order:
+        if not prov:
+            continue
+        t0 = time.perf_counter()
+        try:
+            values = await _fetch_live_suggestions(prov, query)
+            live_ok = True
+            stats.record_call(prov, int((time.perf_counter() - t0) * 1000), True, kind="suggest")
+            break
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+            stats.record_call(prov, int((time.perf_counter() - t0) * 1000), False,
+                              error=type(exc).__name__, kind="suggest")
+            continue
+
+    if not live_ok:
+        return _payload(local, "no-store")
+    merged = suggest.merge_suggestions(values, local, query) if local else values
+    return _payload(merged, "private, max-age=60")
 
 
 @app.get("/healthz")
@@ -828,8 +1618,25 @@ async def healthz() -> dict[str, Any]:
             "image_engines": [s.name for s in ENGINES if s.image_fn is not None],
             "news_engines": [s.name for s in ENGINES if s.news_fn is not None],
             "answer_engines": [s.name for s in _answer_specs()],
+            "suggest_providers": _suggest_providers(),
             "cache": cache.stats(),
+            "domain_rules": domains.count(),
+            "capsules": capsules.count(),
+            "custom_bangs": bangs.custom_count(),
             "datasets": {"smallweb": smallweb.size(), "bangs": bangs.size()}}
+
+
+def _instant_dict(ans: instant.InstantAnswer | None) -> dict[str, Any] | None:
+    if ans is None:
+        return None
+    return {
+        "kind": ans.kind,
+        "label": ans.label,
+        "headline": ans.headline,
+        "subline": ans.subline,
+        "rows": [{"label": k, "value": v} for k, v in ans.rows],
+        "swatch": ans.swatch or None,
+    }
 
 
 @app.get("/api/search")
@@ -839,28 +1646,57 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
                      time: str | None = None, ss: str | None = None,
                      engines: str | None = None,
                      tab: str = Query("web"),
+                     capsule: str = Query("", max_length=64),
+                     size: str = Query("", max_length=16),
+                     web: int = Query(0),
+                     answer: int = Query(0),
                      nocache: int = Query(0),
                      rank: str = Query("v1"),
                      explain: int = Query(0)) -> JSONResponse:
-    if not _rate_ok(_session(request) or _client_ip(request)):
-        return JSONResponse({"ok": False, "error": "rate limited"},
-                            status_code=429, headers={"Retry-After": "60"})
     bang = bangs.resolve(q)
     if bang:
         return JSONResponse({"query": q, "bang": bang, "results": [],
                              "took_ms": 0, "unique": 0, "raw": 0})
     mode = tab if tab in ("images", "news") else "web"
+    img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
+    active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
+    instant_ans = (instant.evaluate(q)
+                   if mode == "web" and page == 1 and not active_capsule else None)
+    if instant_ans and instant_ans.skip_engines and not web:
+        return JSONResponse({
+            "query": q, "mode": mode, "capsule": None,
+            "instant": _instant_dict(instant_ans),
+            "blocked_count": 0, "took_ms": 0, "cached_age_s": None,
+            "quick_answer": None, "unique": 0, "raw": 0, "consensus": {},
+            "engines": [], "results": [], "ranker": "instant", "ranked_all": [],
+        })
+    if not _rate_ok(_session(request) or _client_ip(request)):
+        return JSONResponse({"ok": False, "error": "rate limited"},
+                            status_code=429, headers={"Retry-After": "60"})
     pool = _pool_for(mode)
     chosen = _pick_engines(request, engines, pool=pool)
     per = limit or (IMAGE_PER_DEFAULT if mode == "images" else 10)
-    ss_cur, _, time_range = _prefs(request, ss, None, time)
+    eff_time = time if time is not None else (
+        active_capsule.time_range if active_capsule and active_capsule.time_range else None)
+    ss_cur, _, time_range = _prefs(request, ss, None, eff_time)
     search_coro = search(q, chosen, page, per, ss_cur, time_range,
                          use_cache=not nocache, ranker=rank,
-                         deep_policy=_cookie(request, "deep", "auto"), mode=mode)
-    if _answer_wanted(request, q, mode, page):
+                         deep_policy=_cookie(request, "deep", "auto"), mode=mode,
+                         capsule=active_capsule,
+                         use_affinity=_affinity_enabled(request),
+                         img_size=img_size,
+                         bypass_breaker=bool(nocache))
+    auto_ans = _answer_wanted(request, q, mode, page)
+    explicit_ans = (answer == 1 and mode == "web" and page == 1)
+    ans_eng = (_answer_engine(request) if auto_ans
+               else (_ondemand_answer_engine(request) if explicit_ans else ""))
+    if ans_eng:
         data, quick_answer = await asyncio.gather(
             search_coro,
-            answers.get(CLIENT, _answer_engine(request), q, ENV, use_cache=not nocache))
+            answers.get(CLIENT, ans_eng, q, ENV, use_cache=not nocache))
+        if quick_answer and quick_answer.cached_age is None:
+            stats.record_call(quick_answer.engine, quick_answer.ms, quick_answer.ok,
+                              quick_answer.error, kind="answer")
     else:
         data, quick_answer = await search_coro, None
     rows = []
@@ -888,6 +1724,19 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
     return JSONResponse({
         "query": q,
         "mode": mode,
+        "capsule": ({"slug": active_capsule.slug, "name": active_capsule.name}
+                    if active_capsule else None),
+        "operators": (
+            {"include_domains": list(data["parsed_query"].include_domains),
+             "exclude_domains": list(data["parsed_query"].exclude_domains),
+             "exact_phrases": list(data["parsed_query"].exact_phrases),
+             "exclude_terms": list(data["parsed_query"].exclude_terms),
+             "after": data["parsed_query"].after or None,
+             "before": data["parsed_query"].before or None}
+            if data.get("parsed_query") and data["parsed_query"].has_operators else None
+        ),
+        "instant": _instant_dict(instant_ans),
+        "blocked_count": data.get("blocked_count", 0),
         "took_ms": int(data["elapsed"] * 1000),
         "cached_age_s": round(data["cached_age"], 1) if data["cached_age"] is not None else None,
         "quick_answer": ({
@@ -896,7 +1745,7 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
             "ms": quick_answer.ms, "cached_age_s": quick_answer.cached_age,
             "error": quick_answer.error or None,
         } if quick_answer else None),
-        "unique": len(data["merged"]),
+        "unique": len(data["ranked"]),
         "raw": sum(len(r.hits) for r in data["results"] if r.ok),
         "consensus": engine_consensus(data["results"]),
         "engines": [{"name": r.name, "ok": r.ok, "count": len(r.hits), "ms": r.ms,
@@ -921,7 +1770,7 @@ def cli(query: str, page: int, per: int, time_range: str) -> None:
         state = f"{len(r.hits)} results {r.ms}ms" if r.ok else f"FAIL {r.error}"
         print(f"  {r.name:<10} {state}")
     print()
-    for i, h in enumerate(data["merged"][:per], start=1):
+    for i, h in enumerate(data["window"], start=1):
         print(f"{i:>2}. {h.title}")
         print(f"    {h.url}")
         print(f"    [{', '.join(h.engines)}]")
