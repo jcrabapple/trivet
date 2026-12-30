@@ -79,31 +79,35 @@ def summary(hours: int = 24) -> list[dict[str, Any]]:
     try:
         with _conn() as conn:
             rows = conn.execute(
-                "SELECT engine, ms, ok, error FROM engine_timings WHERE ts >= ?",
+                "SELECT id, ts, engine, ms, ok, error FROM engine_timings WHERE ts >= ? "
+                "ORDER BY ts ASC, id ASC",
                 (since,)).fetchall()
     except sqlite3.Error:
         return out
     by_engine: dict[str, dict[str, Any]] = {}
-    for engine, ms, ok, error in rows:
+    for row_id, ts, engine, ms, ok, error in rows:
         agg = by_engine.setdefault(engine, {"engine": engine, "samples": 0, "fails": 0,
-                                            "times": [], "errors": {}})
+                                            "times": [], "last_error": "",
+                                            "last_error_key": None})
         agg["samples"] += 1
         if ok:
             agg["times"].append(int(ms))
         else:
             agg["fails"] += 1
             if error:
-                agg["errors"][error] = agg["errors"].get(error, 0) + 1
+                err_key = (float(ts), int(row_id))
+                if agg["last_error_key"] is None or err_key >= agg["last_error_key"]:
+                    agg["last_error_key"] = err_key
+                    agg["last_error"] = error
     for agg in by_engine.values():
         times = agg.pop("times")
+        agg.pop("last_error_key")
         agg["p50"] = _percentile(times, 50)
         agg["p95"] = _percentile(times, 95)
         agg["mean"] = int(sum(times) / len(times)) if times else 0
         agg["max"] = max(times) if times else 0
         agg["success"] = round(100 * (agg["samples"] - agg["fails"]) / agg["samples"], 1) \
             if agg["samples"] else 0.0
-        agg["last_error"] = max(agg["errors"], key=agg["errors"].get) if agg["errors"] else ""
-        agg.pop("errors")
         out.append(agg)
     out.sort(key=lambda a: (-a["samples"], a["engine"]))
     return out

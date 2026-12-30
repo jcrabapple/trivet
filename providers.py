@@ -159,6 +159,8 @@ class EngineResult:
     # deep engines can be held back when the fast tier already filled the page;
     # "skipped" is not "failed" and must not be counted as one
     skipped: bool = False
+    # circuit-breaker suspension: remaining cooldown seconds (>0 when paused)
+    cooldown_s: float | None = None
 
 
 def _clean(text: Any, limit: int = 240) -> str:
@@ -779,6 +781,71 @@ def available(env: dict[str, str]) -> list[Spec]:
 
 _THROTTLE: dict[str, tuple[asyncio.Lock, float]] = {}
 
+# Per-engine circuit breaker (inspired by SearXNG suspended_times):
+# avoid hammering broken/rate-limited engines on every query until cooldown
+# expires, keys are reloaded on /settings/keys, or the user forces nocache=1.
+COOLDOWN_SECONDS: dict[int, int] = {
+    401: 86400,  # 24h: invalid or expired API key
+    402: 86400,  # 24h: payment required / quota exhausted
+    403: 86400,  # 24h: forbidden / access denied
+    429: 3600,   # 1h: rate limited / too many requests
+}
+
+
+@dataclass(frozen=True)
+class Cooldown:
+    until: float      # time.monotonic() deadline
+    error: str        # e.g. "HTTP 401", "HTTP 429"
+    status: int       # HTTP status code
+
+
+_COOLDOWNS: dict[str, Cooldown] = {}
+
+
+def suspend_engine(name: str, status: int, error: str | None = None, *,
+                   duration: float | None = None,
+                   now: float | None = None) -> Cooldown | None:
+    """Suspend an engine for its error-class cooldown window."""
+    secs = float(COOLDOWN_SECONDS[status]) if duration is None and status in COOLDOWN_SECONDS else duration
+    if secs is None or secs <= 0:
+        return None
+    ref = time.monotonic() if now is None else now
+    cd = Cooldown(until=ref + secs, error=error or f"HTTP {status}", status=status)
+    _COOLDOWNS[name] = cd
+    return cd
+
+
+def cooldown_remaining(name: str, *, now: float | None = None) -> tuple[float, str] | None:
+    """Return (remaining_seconds, error) if the engine is currently suspended, else None."""
+    cd = _COOLDOWNS.get(name)
+    if cd is None:
+        return None
+    ref = time.monotonic() if now is None else now
+    rem = cd.until - ref
+    if rem <= 0:
+        _COOLDOWNS.pop(name, None)
+        return None
+    return rem, cd.error
+
+
+def clear_cooldown(name: str | None = None) -> None:
+    """Clear cooldown for one engine, or all engines when name is None."""
+    if name is None:
+        _COOLDOWNS.clear()
+    else:
+        _COOLDOWNS.pop(name, None)
+
+
+def active_cooldowns(*, now: float | None = None) -> dict[str, tuple[float, str]]:
+    """Return currently active cooldowns, pruning expired entries."""
+    ref = time.monotonic() if now is None else now
+    out: dict[str, tuple[float, str]] = {}
+    for name in list(_COOLDOWNS):
+        rem = cooldown_remaining(name, now=ref)
+        if rem is not None:
+            out[name] = rem
+    return out
+
 
 async def _respect_interval(name: str, min_interval: float) -> None:
     """Serialize calls to an engine whose plan caps requests per second."""
@@ -815,13 +882,18 @@ async def run_engine(client: httpx.AsyncClient, spec: Spec, query: str, limit: i
     try:
         hits, cost = await asyncio.wait_for(
             fn(client, query, limit, key, opts), timeout=timeout)
+        clear_cooldown(spec.name)
         return EngineResult(spec.name, ok=True, hits=hits,
                             ms=int((time.perf_counter() - t0) * 1000), cost_usd=cost)
     except httpx.HTTPStatusError as e:
+        status = e.response.status_code
+        err = f"HTTP {status}"
+        cd = suspend_engine(spec.name, status, err)
         return EngineResult(spec.name, ok=False,
                             ms=int((time.perf_counter() - t0) * 1000),
-                            error=f"HTTP {e.response.status_code}")
-    except httpx.TimeoutException:
+                            error=err,
+                            cooldown_s=float(COOLDOWN_SECONDS[status]) if cd else None)
+    except (httpx.TimeoutException, asyncio.TimeoutError):
         return EngineResult(spec.name, ok=False,
                             ms=int((time.perf_counter() - t0) * 1000), error="timeout")
     except Exception as e:  # noqa: BLE001 - one dead engine must not kill the search

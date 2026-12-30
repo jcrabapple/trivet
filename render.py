@@ -26,18 +26,18 @@ CSS = """
 :root{
   --bg:#fff; --fg:#1b1d21; --muted:#6b7280; --line:#e3e6ea; --field:#fff;
   --link:#1a4fd6; --visited:#6b3fb5; --chip:#f3f5f8; --accent:#1a4fd6;
-  --danger:#b42318; --ok:#127a4b;
+  --danger:#b42318; --warn:#92400e; --ok:#127a4b;
 }
 html[data-theme="dark"]{
   --bg:#15171b; --fg:#e7e9ee; --muted:#9aa3b2; --line:#2a2f38; --field:#1d2027;
   --link:#8ab4f8; --visited:#c0a8f0; --chip:#1f232b; --accent:#8ab4f8;
-  --danger:#ff9a9a; --ok:#6ee7a8;
+  --danger:#ff9a9a; --warn:#f5b762; --ok:#6ee7a8;
 }
 @media (prefers-color-scheme:dark){
   html:not([data-theme="light"]){
     --bg:#15171b; --fg:#e7e9ee; --muted:#9aa3b2; --line:#2a2f38; --field:#1d2027;
     --link:#8ab4f8; --visited:#c0a8f0; --chip:#1f232b; --accent:#8ab4f8;
-    --danger:#ff9a9a; --ok:#6ee7a8;
+    --danger:#ff9a9a; --warn:#f5b762; --ok:#6ee7a8;
   }
 }
 *{box-sizing:border-box}
@@ -114,26 +114,42 @@ header.top .nav a{color:var(--muted)}
 }
 html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   background:hsl(var(--h) 60% 60% / .16);border-color:hsl(var(--h) 60% 60% / .28)}
-.status{display:flex;justify-content:space-between;align-items:baseline;gap:12px;
-  color:var(--muted);font-size:12.5px;margin:14px 0 2px;flex-wrap:wrap}
+.status{display:grid;color:var(--muted);font-size:12.5px;margin:14px 0 4px}
+.status-row{grid-area:1/1;align-self:start;display:flex;justify-content:space-between;
+  align-items:center;gap:12px;min-height:26px;padding-right:76px;pointer-events:none}
 .status .count{color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;
-  text-overflow:ellipsis}
-.diag{margin:0;flex:0 0 auto}
-.diag summary{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
+  text-overflow:ellipsis;pointer-events:auto}
+.status-meta{display:inline-flex;align-items:center;gap:12px;flex:0 0 auto;
+  white-space:nowrap;font-variant-numeric:tabular-nums;pointer-events:auto}
+.status-meta .hit{color:var(--ok)}
+.status-meta .refresh{color:var(--muted);text-decoration:none}
+.status-meta .refresh:hover{color:var(--fg);text-decoration:underline;text-underline-offset:2px}
+.diag{grid-area:1/1;margin:0;min-width:0}
+.diag summary{display:flex;align-items:center;gap:6px;cursor:pointer;
   color:var(--muted);font-size:12.5px;list-style:none;white-space:nowrap;
-  min-height:26px;padding:0 2px;border-radius:6px}
+  min-height:26px;padding:0 2px;border-radius:6px;margin-left:auto;
+  width:fit-content;position:relative;z-index:1}
 .diag summary:hover .dtxt,.diag summary:hover .plus{color:var(--fg)}
-.diag .dtxt{font-size:11.5px;letter-spacing:.01em}
+.diag .dtxt{font-size:12px;letter-spacing:.01em}
 .diag summary::-webkit-details-marker{display:none}
 .diag summary:hover{color:var(--fg)}
 .diag .plus{display:inline-flex;align-items:center;justify-content:center;
   width:17px;height:17px;border:1px solid color-mix(in srgb,var(--fg) 22%,transparent);
   border-radius:50%;font-size:12px;line-height:1;color:var(--muted)}
+.diag .plus::before{content:"+"}
+.diag[open] .plus::before{content:"−"}
 .diag summary:hover .plus{border-color:var(--accent)}
 .diag[open] .plus{background:var(--chip)}
-.diagbody{margin-top:8px;padding:9px 11px;border:1px solid var(--line);border-radius:9px;
-  background:color-mix(in srgb,var(--chip) 60%,transparent);max-width:420px}
-.diagline{color:var(--muted);font-size:11.5px;margin-bottom:6px}
+.diagbody{margin-top:8px;padding:11px 14px;border:1px solid var(--line);border-radius:9px;
+  background:color-mix(in srgb,var(--chip) 60%,transparent);display:flex;
+  flex-direction:column;gap:6px}
+.diagline{color:var(--fg);font-size:12px;font-weight:500}
+.diagtimings{font-size:12px;line-height:1.55;color:var(--muted);
+  font-variant-numeric:tabular-nums;display:flex;flex-wrap:wrap;gap:2px 0;align-items:baseline}
+.diagtimings .dsep{margin:0 6px;opacity:.55}
+.diagtimings b{color:var(--fg);font-weight:500}
+.diagtimings .fail{color:var(--danger)}
+.diagtimings .skip{color:var(--muted)}
 .tgrid{display:grid;grid-template-columns:1fr auto;gap:3px 14px;font-size:12px;
   font-variant-numeric:tabular-nums}
 .trow{display:contents}
@@ -141,8 +157,10 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .tgrid .fail{color:var(--danger)}
 .tgrid .skip{color:var(--muted)}
 .tnote{grid-column:1 / -1;color:var(--muted);font-size:11px;margin-top:4px}
-.diaglinks{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px}
-.diaglinks a{color:var(--muted)}
+.diaglinks{display:flex;gap:14px;flex-wrap:wrap;margin-top:2px;font-size:12px}
+.diaglinks a{color:var(--muted);text-decoration:underline;
+  text-decoration-color:color-mix(in srgb,var(--muted) 55%,transparent);
+  text-underline-offset:2px}
 .diaglinks a:hover{color:var(--fg)}
 /* only the phrases inside the count line are unbreakable; the count line itself
    must wrap, or a 320px viewport overflows by its width */
@@ -247,9 +265,19 @@ html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}
 }
 .pages .side{display:inline-flex;align-items:center;min-height:40px;min-width:40px;
   justify-content:center}
-.errbox{border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin:14px 0;
-  font-size:12.5px;color:var(--muted)}
+.errbox{border:1px solid var(--line);border-radius:9px;padding:9px 13px;margin:10px 0 12px;
+  font-size:12.5px;color:var(--muted);background:var(--bg)}
 .errbox b{color:var(--danger);font-weight:600}
+.errbox.categorized{padding:0;overflow:hidden}
+.errrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
+  gap:4px 14px;padding:9px 14px;line-height:1.45}
+.errrow + .errrow{border-top:1px solid color-mix(in srgb,var(--line) 75%,transparent)}
+.errrow .err-main{color:var(--fg)}
+.errrow .err-auth,.errrow .err-fail{color:var(--danger);font-weight:600}
+.errrow .err-warn{color:var(--warn);font-weight:600}
+.errrow .err-action{color:var(--link);text-decoration:underline;
+  text-underline-offset:2px;white-space:nowrap}
+.errrow .err-hint{color:var(--muted);font-size:12px}
 .none{padding:40px 0;color:var(--muted)}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
   color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
@@ -273,10 +301,13 @@ footer a{color:var(--muted)}
   form.search input[type=search]{flex:1 1 100%;min-width:0;font-size:16px;
     padding:11px 44px 11px 16px;border-radius:22px}
   header.top form.search button{width:38px;height:38px}
-  .status{margin:10px 0 0;font-size:12px;gap:8px;flex-wrap:nowrap}
+  .status{margin:10px 0 2px;font-size:12px}
+  .status-row{gap:8px;padding-right:28px}
+  .status-meta{gap:8px}
   .diag summary{font-size:12px;gap:5px}
   /* the word costs the count its space on a phone; the + still opens the panel */
   .diag .dtxt{display:none}
+  .errrow{padding:8px 11px}
   /* one strip for both filter groups: the container scrolls, so the two groups
      stay on the same line instead of each taking a row of its own */
   .filters{overflow-x:auto;flex-wrap:nowrap;scrollbar-width:none;
@@ -801,6 +832,85 @@ def _quick_answer(answer, new_tab: bool = False) -> str:
             f'<div class="qbody">{content}</div>{sources}</aside>')
 
 
+def classify_error(error: str | None) -> str:
+    """Group raw engine errors into actionable recovery categories."""
+    if not error:
+        return "general"
+    norm = error.strip()
+    low = norm.lower()
+    if norm in ("HTTP 401", "HTTP 403") or "401" in norm or "403" in norm:
+        if low.startswith("http "):
+            return "auth"
+    if norm in ("HTTP 402", "HTTP 429") or "402" in norm or "429" in norm:
+        if low.startswith("http "):
+            return "quota"
+    if "timeout" in low:
+        return "timeout"
+    return "general"
+
+
+def _fmt_cooldown_detail(r) -> str:
+    err = r.error or "failed"
+    cd = getattr(r, "cooldown_s", None)
+    if cd and cd > 0:
+        return f"{err} · paused {_human_age(cd)}"
+    return err
+
+
+def _error_banner(failed: list, by_name: dict) -> str:
+    """Render a categorized .errbox with actionable recovery hints and pause timers."""
+    if not failed:
+        return ""
+    grouped: dict[str, list] = {"auth": [], "quota": [], "timeout": [], "general": []}
+    for r in failed:
+        grouped[classify_error(r.error)].append(r)
+
+    rows: list[str] = []
+    for cat in ("auth", "quota", "timeout", "general"):
+        items = grouped[cat]
+        if not items:
+            continue
+        names = " · ".join(
+            f'{escape(by_name[r.name].label if r.name in by_name else r.name)} '
+            f'({escape(_fmt_cooldown_detail(r))})'
+            for r in items
+        )
+        has_paused = any((getattr(r, "cooldown_s", None) or 0) > 0 for r in items)
+        if cat == "auth":
+            heading = '<b class="err-auth">Authentication:</b>'
+            right = '<a class="err-action" href="/settings/keys">Manage API keys</a>'
+        elif cat == "quota":
+            errors_set = {(r.error or "").strip() for r in items}
+            if errors_set == {"HTTP 402"}:
+                lbl = "Quota:"
+            elif "HTTP 402" in errors_set and "HTTP 429" in errors_set:
+                lbl = "Quota / rate limit:"
+            else:
+                lbl = "Rate limit:"
+            heading = f'<b class="err-warn">{lbl}</b>'
+            right = (
+                '<span class="err-hint">Skipped automatically until cooldown ends or Refresh is clicked.</span>'
+                if has_paused else
+                '<span class="err-hint">Quota or rate limit reached.</span>'
+            )
+        elif cat == "timeout":
+            heading = '<b class="err-warn">Timeout:</b>'
+            right = '<span class="err-hint">Did not respond in time. Try Refresh.</span>'
+        else:
+            heading = '<b class="err-fail">Unavailable:</b>'
+            right = (
+                '<span class="err-hint">Skipped automatically until cooldown ends or Refresh is clicked.</span>'
+                if has_paused else ""
+            )
+        rows.append(
+            f'<div class="errrow" data-category="{cat}">'
+            f'<div class="err-main">{heading} {names}</div>{right}</div>'
+        )
+    if not rows:
+        return ""
+    return f'<div class="errbox categorized">{"".join(rows)}</div>'
+
+
 def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  total_unique: int, elapsed: float, results: list[EngineResult],
                  engines_on: set[str], all_engines: list[Spec], time_range: str,
@@ -815,11 +925,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
 
-    fail_box = ""
-    if failed:
-        fail_box = '<div class="errbox"><b>Unavailable:</b> ' + " · ".join(
-            f'{escape(by_name[r.name].label if r.name in by_name else r.name)} ({escape(r.error)})'
-            for r in failed) + "</div>"
+    fail_box = _error_banner(failed, by_name)
 
     noun = "engine" if len(ok) == 1 else "engines"
     answered = (f'all {len(ok)} {noun} answered' if len(ok) == len(engines_on)
@@ -837,16 +943,17 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     else:
         unit = "result" if total_unique == 1 else "results"
     count_plain = f"{total_unique:,} {unit}"
+    if page > 1:
+        count_plain += f" · page {page}"
     answer_hint = answered
 
-    pager_bits = []
-    if page > 1:
-        pager_bits.append(f"page {page}")
-    pager_bits.append(
+    refresh_link = (
         f'<a class="refresh" href="'
         f'{escape(_page_url(q, page, engines_on, time_range, ss, per, mode) + chr(38) + "nocache=1")}" '
-        f'title="Search the engines again instead of using the cache">↻ refresh</a>')
-    pager_html = f'<span class="pager">{" · ".join(pager_bits)}</span>'
+        f'title="Search the engines again instead of using the cache">↻ Refresh</a>'
+    )
+    all_failed = bool(results) and not ok
+    diag_open = " open" if (total_unique == 0 or all_failed) else ""
 
     reps = reps or {}
     if mode == "images":
@@ -896,13 +1003,16 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 <div class="wrap">
   {_quick_answer(quick_answer, new_tab)}
   <div class="status">
-    <span class="count">{count_plain}</span>
-    <details class="diag">
-      <summary aria-label="Search details: {answer_hint}">{timing}<span class="dtxt">details</span><span class="plus" aria-hidden="true">+</span></summary>
+    <div class="status-row">
+      <span class="count">{count_plain}</span>
+      <span class="status-meta">{refresh_link}{timing}</span>
+    </div>
+    <details class="diag"{diag_open}>
+      <summary aria-label="Search details: {answer_hint}"><span class="dtxt">details</span><span class="plus" aria-hidden="true"></span></summary>
       <div class="diagbody">
         <div class="diagline">{answered}</div>
-        {_timings_grid(results, cached_age, {s.name: s.label for s in all_engines})}
-        <div class="diaglinks">{pager_html}
+        {_diag_timings(results, cached_age, {s.name: s.label for s in all_engines})}
+        <div class="diaglinks">
           {_report_link(q, hits, page=page, per=per, results=results, engines_on=engines_on,
                         time_range=time_range, ss=ss, cached_age=cached_age,
                         labels={s.name: s.label for s in all_engines}, mode=mode)}</div>
@@ -1074,6 +1184,36 @@ def _report_link(q: str, hits: list, **kw) -> str:
             f'Report a problem with these results</a>')
 
 
+def _diag_timings(results: list, cached_age: float | None,
+                  labels: dict[str, str] | None = None) -> str:
+    """Compact per-engine timings and pause timers for the diagnostics disclosure."""
+    if not results:
+        return ""
+    bits = []
+    for r in results:
+        label = (labels or {}).get(r.name, r.name)
+        cd = getattr(r, "cooldown_s", None)
+        if not r.ok and cd and cd > 0:
+            err = r.error or "failed"
+            bits.append(
+                f'<span class="fail">{escape(label)} paused '
+                f'{escape(_human_age(cd))} ({escape(err)})</span>'
+            )
+        elif getattr(r, "skipped", False) and r.ok:
+            bits.append(f'<span class="skip">{escape(label)} skipped</span>')
+        elif r.ok:
+            ms = r.ms
+            shown = f"{ms}ms" if ms < 1000 else f"{ms / 1000:.1f}s"
+            bits.append(f'<span>{escape(label)} <b>{shown}</b></span>')
+        else:
+            bits.append(
+                f'<span class="fail">{escape(label)} {escape(r.error or "failed")}</span>'
+            )
+    sep = '<span class="dsep" aria-hidden="true">·</span>'
+    note = '<span class="dsep" aria-hidden="true">·</span><span>timings from the original fetch</span>' if cached_age is not None else ""
+    return f'<div class="diagtimings">{sep.join(bits)}{note}</div>'
+
+
 def _timings_grid(results: list, cached_age: float | None,
                   labels: dict[str, str] | None = None) -> str:
     """Per-engine latency, shown inside the status disclosure rather than as a strip."""
@@ -1082,7 +1222,11 @@ def _timings_grid(results: list, cached_age: float | None,
     rows = []
     for r in results:
         label = (labels or {}).get(r.name, r.name)
-        if getattr(r, "skipped", False):
+        cd = getattr(r, "cooldown_s", None)
+        if not r.ok and cd and cd > 0:
+            err = r.error or "failed"
+            value = f'<span class="fail">paused {escape(_human_age(cd))} ({escape(err)})</span>'
+        elif getattr(r, "skipped", False):
             value = '<span class="skip">skipped</span>'
         elif r.ok:
             ms = r.ms
@@ -1103,7 +1247,11 @@ def _timings_line(results: list, cached_age: float | None,
     bits = []
     for r in results:
         label = (labels or {}).get(r.name, r.name)
-        if getattr(r, "skipped", False):
+        cd = getattr(r, "cooldown_s", None)
+        if not r.ok and cd and cd > 0:
+            err = r.error or "failed"
+            bits.append(f'<span class="fail">{escape(label)} paused {escape(_human_age(cd))} ({escape(err)})</span>')
+        elif getattr(r, "skipped", False):
             bits.append(f'<span class="skip">{escape(label)} skipped</span>')
         elif r.ok:
             ms = r.ms

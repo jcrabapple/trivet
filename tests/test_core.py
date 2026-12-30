@@ -1289,3 +1289,261 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# ------------------------------------ categorized error recovery & cooldowns
+def test_classify_error_groups_auth_quota_timeout_and_general(env):
+    render = _fresh("render")
+    assert render.classify_error("HTTP 401") == "auth"
+    assert render.classify_error("HTTP 403") == "auth"
+    assert render.classify_error("HTTP 402") == "quota"
+    assert render.classify_error("HTTP 429") == "quota"
+    assert render.classify_error("timeout") == "timeout"
+    assert render.classify_error("TimeoutError") == "timeout"
+    assert render.classify_error("HTTP 503") == "general"
+    assert render.classify_error("ConnectError") == "general"
+    assert render.classify_error(None) == "general"
+
+
+def test_results_page_categorized_error_banner_and_top_level_refresh(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+    specs = [providers.BY_NAME[n] for n in ("keenable", "serper", "exa", "brave", "valyu")]
+    results = [
+        providers.EngineResult("keenable", ok=True, ms=180),
+        providers.EngineResult("serper", ok=True, ms=240),
+        providers.EngineResult("exa", ok=False, ms=0, error="HTTP 401",
+                               skipped=True, cooldown_s=23 * 3600 + 120),
+        providers.EngineResult("brave", ok=False, ms=0, error="HTTP 429",
+                               skipped=True, cooldown_s=58 * 60 + 10),
+        providers.EngineResult("valyu", ok=False, ms=4000, error="timeout"),
+    ]
+    html = render.results_page(
+        q="best android browser", hits=[_hit(0)], page=1, per=10,
+        total_unique=18, elapsed=0.42, results=results,
+        engines_on={"keenable", "serper", "exa", "brave", "valyu"},
+        all_engines=specs, time_range="any", ss="moderate",
+    )
+    # Categorized error banner with /settings/keys link and pause timers
+    assert 'class="errbox categorized"' in html
+    assert 'data-category="auth"' in html
+    assert 'href="/settings/keys"' in html
+    assert "Exa (HTTP 401 · paused 23h)" in html
+    assert 'data-category="quota"' in html
+    assert "Brave (HTTP 429 · paused 58m)" in html
+    assert 'data-category="timeout"' in html
+    assert "Valyu (timeout)" in html
+    # Diagnostics box shows pause timers
+    assert "Exa paused 23h (HTTP 401)" in html
+    assert "Brave paused 58m (HTTP 429)" in html
+    # Top-level Refresh link sits in .status BEFORE <details class="diag">
+    status_idx = html.index('<div class="status">')
+    diag_idx = html.index('<details class="diag"')
+    refresh_idx = html.index('class="refresh"')
+    assert status_idx < refresh_idx < diag_idx
+    assert "nocache=1" in html[refresh_idx:diag_idx]
+    # Partial failure with results keeps <details class="diag"> collapsed
+    assert '<details class="diag">' in html
+    assert '<details class="diag" open>' not in html
+
+
+def test_results_page_auto_expands_diag_on_zero_results_or_full_failure_only(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+    specs = [providers.BY_NAME["exa"], providers.BY_NAME["brave"]]
+
+    # Healthy query: collapsed, no error banner
+    healthy = render.results_page(
+        q="python", hits=[_hit(0)], page=1, per=10, total_unique=10, elapsed=0.25,
+        results=[providers.EngineResult("exa", ok=True, ms=120),
+                 providers.EngineResult("brave", ok=True, ms=140)],
+        engines_on={"exa", "brave"}, all_engines=specs, time_range="any", ss="moderate",
+    )
+    assert '<details class="diag">' in healthy
+    assert '<details class="diag" open>' not in healthy
+    assert 'class="errbox' not in healthy
+
+    # Zero results: auto-expanded
+    zero = render.results_page(
+        q="xyzzy nonexistent", hits=[], page=1, per=10, total_unique=0, elapsed=0.25,
+        results=[providers.EngineResult("exa", ok=True, ms=120)],
+        engines_on={"exa"}, all_engines=specs, time_range="any", ss="moderate",
+    )
+    assert '<details class="diag" open>' in zero
+
+    # All engines failed (even if total_unique were non-zero): auto-expanded
+    all_fail = render.results_page(
+        q="python", hits=[], page=1, per=10, total_unique=0, elapsed=0.25,
+        results=[providers.EngineResult("exa", ok=False, ms=100, error="HTTP 403", cooldown_s=86400),
+                 providers.EngineResult("brave", ok=False, ms=100, error="HTTP 402", cooldown_s=86400)],
+        engines_on={"exa", "brave"}, all_engines=specs, time_range="any", ss="moderate",
+    )
+    assert '<details class="diag" open>' in all_fail
+    assert 'href="/settings/keys"' in all_fail
+    assert "Quota:" in all_fail
+
+
+def test_engine_cooldown_skips_calls_preserves_cache_and_avoids_deep_fallback(env, monkeypatch):
+    import asyncio
+    import httpx
+
+    providers = _fresh("providers")
+    providers.clear_cooldown()
+    _fresh("cache")
+    stats_mod = _fresh("stats")
+    app_mod = _fresh("app")
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        calls.append(host)
+        if "exa.ai" in host:
+            return httpx.Response(401, json={"error": "invalid api key"})
+        if "keenable.ai" in host:
+            return httpx.Response(200, json={
+                "results": [
+                    {"title": f"Result {i}", "url": f"https://example.org/r{i}",
+                     "snippet": "clean snippet"}
+                    for i in range(10)
+                ]
+            })
+        if "valyu.ai" in host:
+            return httpx.Response(200, json={"results": []})
+        return httpx.Response(200, json={"results": []})
+
+    app_mod.ENV = {
+        "KEENABLE_API_KEY": "k-key",
+        "EXA_API_KEY": "e-bad",
+        "VALYU_API_KEY": "v-key",
+    }
+    app_mod.ENGINES = providers.available(app_mod.ENV)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            monkeypatch.setattr(app_mod, "CLIENT", client)
+            # First query: Exa fails with HTTP 401 -> suspended for 24h.
+            first = await app_mod.search(
+                "query one", ["keenable", "exa", "valyu"], page=1, per=10,
+                ss="moderate", time_range="any", use_cache=True, deep_policy="auto",
+            )
+            # Second distinct query: Exa is suspended -> skipped (no outbound call),
+            # Keenable fills page of 10 -> Valyu deep tier is NOT called,
+            # and result IS cached.
+            calls.clear()
+            second = await app_mod.search(
+                "query two", ["keenable", "exa", "valyu"], page=1, per=10,
+                ss="moderate", time_range="any", use_cache=True, deep_policy="auto",
+            )
+            # Third call with same query two: served from cache (zero outbound calls).
+            calls_after_second = list(calls)
+            calls.clear()
+            third = await app_mod.search(
+                "query two", ["keenable", "exa", "valyu"], page=1, per=10,
+                ss="moderate", time_range="any", use_cache=True, deep_policy="auto",
+            )
+            return first, second, third, calls_after_second, list(calls)
+
+    first, second, third, calls_second, calls_third = asyncio.run(exercise())
+    exa_first = next(r for r in first["results"] if r.name == "exa")
+    assert not exa_first.ok and exa_first.error == "HTTP 401"
+    assert exa_first.cooldown_s == pytest.approx(providers.COOLDOWN_SECONDS[401])
+
+    # Second query skipped Exa AND avoided deep-tier Valyu fallback
+    assert calls_second == ["api.keenable.ai"]
+    exa_second = next(r for r in second["results"] if r.name == "exa")
+    valyu_second = next(r for r in second["results"] if r.name == "valyu")
+    assert exa_second.skipped and not exa_second.ok and exa_second.error == "HTTP 401"
+    assert exa_second.cooldown_s and exa_second.cooldown_s > 0
+    assert valyu_second.skipped and valyu_second.ok
+
+    # Third query was served from cache
+    assert calls_third == []
+    assert third["cached_age"] is not None
+
+    # Suspended skipped call was NOT recorded as a second failure in stats
+    exa_stat = next(r for r in stats_mod.summary(24) if r["engine"] == "exa")
+    assert exa_stat["samples"] == 1
+    assert exa_stat["fails"] == 1
+    providers.clear_cooldown()
+
+
+def test_engine_cooldown_clears_on_reload_expiry_and_nocache_probe(env, monkeypatch):
+    import asyncio
+    import httpx
+
+    providers = _fresh("providers")
+    providers.clear_cooldown()
+    app_mod = _fresh("app")
+
+    # 1. Expiry test using explicit monotonic clock
+    providers.suspend_engine("brave", 429, "HTTP 429", duration=60.0, now=1000.0)
+    rem = providers.cooldown_remaining("brave", now=1020.0)
+    assert rem is not None and rem[0] == pytest.approx(40.0) and rem[1] == "HTTP 429"
+    assert providers.cooldown_remaining("brave", now=1060.0) is None
+
+    # 2. _reload_engines() clears cooldowns and invalidates suspended cache entries
+    providers.suspend_engine("exa", 403, "HTTP 403")
+    assert providers.cooldown_remaining("exa") is not None
+    app_mod._reload_engines()
+    assert providers.cooldown_remaining("exa") is None
+
+    # 3. nocache=1 (use_cache=False) probes a suspended engine and clears cooldown on 200
+    providers.suspend_engine("exa", 401, "HTTP 401")
+    probed = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal probed
+        probed += 1
+        return httpx.Response(200, json={
+            "results": [{"title": "Recovered", "url": "https://example.org/ok", "text": "ok"}]
+        })
+
+    app_mod.ENV = {"EXA_API_KEY": "e-good"}
+    app_mod.ENGINES = providers.available(app_mod.ENV)
+
+    async def probe():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            monkeypatch.setattr(app_mod, "CLIENT", client)
+            return await app_mod.search(
+                "probe query", ["exa"], page=1, per=10,
+                ss="moderate", time_range="any", use_cache=False,
+            )
+
+    res = asyncio.run(probe())
+    assert probed == 1
+    assert res["results"][0].ok is True
+    assert providers.cooldown_remaining("exa") is None
+
+
+def test_stats_summary_returns_most_recent_error_by_timestamp_not_modal_count(env):
+    import sqlite3
+    import time
+
+    stats_mod = _fresh("stats")
+    now = time.time()
+    # Insert 5 older HTTP 429 failures and 1 newer HTTP 401 failure within 24h,
+    # plus 10 even older HTTP 500 failures within 7d.
+    with stats_mod._conn() as conn:
+        rows = [
+            (now - 3 * 86400, "exa", 150, 0, "HTTP 500"),
+            (now - 3 * 86400 + 1, "exa", 150, 0, "HTTP 500"),
+            (now - 3 * 86400 + 2, "exa", 150, 0, "HTTP 500"),
+            (now - 7200, "exa", 200, 0, "HTTP 429"),
+            (now - 7100, "exa", 200, 0, "HTTP 429"),
+            (now - 7000, "exa", 200, 0, "HTTP 429"),
+            (now - 6900, "exa", 200, 0, "HTTP 429"),
+            (now - 6800, "exa", 200, 0, "HTTP 429"),
+            (now - 60, "exa", 120, 0, "HTTP 401"),
+            (now - 30, "exa", 110, 1, None),
+        ]
+        conn.executemany(
+            "INSERT INTO engine_timings (ts, engine, ms, ok, error) VALUES (?,?,?,?,?)",
+            rows,
+        )
+
+    day_summary = {r["engine"]: r for r in stats_mod.summary(24)}
+    week_summary = {r["engine"]: r for r in stats_mod.summary(168)}
+    assert day_summary["exa"]["last_error"] == "HTTP 401"
+    assert week_summary["exa"]["last_error"] == "HTTP 401"
+

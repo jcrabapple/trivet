@@ -41,7 +41,8 @@ import secrets_store
 import thumb_proxy
 from merge import MergedHit, engine_consensus, merge
 from providers import (BY_NAME, DEFAULT_ENGINES, SPECS, EngineResult, QueryOpts,
-                       available, load_env, parse_age_hours, run_engine)
+                       available, clear_cooldown, cooldown_remaining, load_env,
+                       parse_age_hours, run_engine)
 
 PER_CHOICES = (10, 20, 30)
 IMAGE_PER_DEFAULT = 24
@@ -105,10 +106,11 @@ ENGINES = available(ENV)
 
 def _reload_engines() -> None:
     """Re-derive the engine list after a key is added or removed, so a new engine
-    shows up without restarting the service."""
+    shows up without restarting the service, and clear any active cooldowns."""
     global ENV, ENGINES
     ENV = load_env()
     ENGINES = available(ENV)
+    clear_cooldown()
 # One pooled client for the process: per-request clients pay a TLS handshake to
 # every engine, which dominated query latency (~2s for three sub-second engines).
 CLIENT = httpx.AsyncClient(
@@ -308,10 +310,23 @@ def _from_cache(payload: dict) -> tuple[list, list] | None:
     if payload.get("v") != CACHE_VERSION:
         return None                      # older row shape: treat as a miss
     merged = [MergedHit(**h) for h in payload["merged"]]
-    engines = [EngineResult(name=e["name"], ok=e["ok"], ms=e["ms"],
-                        error=e["error"], cost_usd=e["cost_usd"],
-                        skipped=e.get("skipped", False))
-           for e in payload["engines"]]
+    engines = []
+    for e in payload["engines"]:
+        skipped = e.get("skipped", False)
+        ok = e["ok"]
+        err = e["error"]
+        cooldown_s = e.get("cooldown_s")
+        if skipped and not ok:
+            # If a previously suspended engine has since recovered (cooldown
+            # expired or cleared via /settings/keys), treat this as a cache miss
+            # so the next search actually uses the recovered engine.
+            cd = cooldown_remaining(e["name"])
+            if cd is None:
+                return None
+            cooldown_s, err = cd
+        engines.append(EngineResult(
+            name=e["name"], ok=ok, ms=e["ms"], error=err,
+            cost_usd=e["cost_usd"], skipped=skipped, cooldown_s=cooldown_s))
     return merged, engines
 
 
@@ -320,6 +335,31 @@ async def _run_specs(specs, query, fetch, opts, results_out, mode: str = "web"):
         run_engine(CLIENT, s, query, fetch, ENV,
                    10.0 if s.tier == "deep" else ENGINE_TIMEOUT, opts,
                    mode=mode) for s in specs])
+
+
+async def _run_or_skip(specs, query, fetch, opts, mode: str = "web",
+                       bypass_cooldown: bool = False) -> list[EngineResult]:
+    """Run specs, skipping any engine in an active cooldown unless probing."""
+    if not specs:
+        return []
+    if bypass_cooldown:
+        return list(await _run_specs(specs, query, fetch, opts, None, mode=mode))
+    active = []
+    suspended: dict[str, EngineResult] = {}
+    for s in specs:
+        cd = cooldown_remaining(s.name)
+        if cd is not None:
+            rem, err = cd
+            suspended[s.name] = EngineResult(
+                name=s.name, ok=False, ms=0, error=err, skipped=True,
+                cooldown_s=rem)
+        else:
+            active.append(s)
+    ran = (list(await _run_specs(active, query, fetch, opts, None, mode=mode))
+           if active else [])
+    by_name = {r.name: r for r in ran}
+    by_name.update(suspended)
+    return [by_name[s.name] for s in specs if s.name in by_name]
 
 
 MAX_QUERY = 512
@@ -357,17 +397,22 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     # for the deep tier when it can add something -- fewer results than one page.
     fast_specs = [s for s in specs if s.tier != "deep"]
     deep_specs = [s for s in specs if s.tier == "deep"]
-    fast_results = (await _run_specs(fast_specs, query, fetch, opts, None, mode=mode)
-                    if fast_specs else [])
+    bypass_cooldown = not use_cache
+    fast_results = await _run_or_skip(
+        fast_specs, query, fetch, opts, mode=mode,
+        bypass_cooldown=bypass_cooldown)
     results = list(fast_results)
     if deep_specs:
-        # "came up short" means something concrete: an engine failed, or the fast
-        # tier could not fill a page. Counting hits alone never fires, because Exa
-        # returns a full page for anything, including nonsense.
-        failed = any(not r.ok for r in fast_results)
+        # "came up short" means something concrete: an attempted engine failed,
+        # or the fast tier could not fill a page. Suspended (skipped) engines
+        # do not trigger unnecessary deep-tier fallback when healthy engines
+        # already filled the page.
+        failed = any(not r.ok and not r.skipped for r in fast_results)
         thin = failed or (len(merge(list(fast_results))) < per) if fast_specs else True
         if deep_policy == "always" or thin:
-            results += await _run_specs(deep_specs, query, fetch, opts, None, mode=mode)
+            results += await _run_or_skip(
+                deep_specs, query, fetch, opts, mode=mode,
+                bypass_cooldown=bypass_cooldown)
         else:
             results += [EngineResult(name=s.name, ok=True, skipped=True, ms=0)
                         for s in deep_specs]
@@ -377,9 +422,11 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     merged = merge(list(results), collapse_syndicated=False)
     elapsed = time.perf_counter() - t0
 
-    # cache only a fully successful run; otherwise a transient 401/5xx would be
-    # replayed for the whole TTL and hide a key that has since recovered
-    if results and all(r.ok for r in results):
+    # cache when at least one attempted engine succeeded and no attempted engine
+    # failed; skipped (suspended) engines do not block caching healthy results
+    if (results
+            and any(r.ok and not r.skipped for r in results)
+            and all(r.ok or r.skipped for r in results)):
         # Store the *unranked* candidate set: ranking runs on every request, so a
         # weight change applies to already-cached queries instead of waiting out the TTL.
         cache.put(key, cache.normalize_query(query), {
@@ -387,7 +434,8 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
             "merged": [asdict(h) for h in merged],
             "engines": [{"name": r.name, "ok": r.ok, "ms": r.ms,
                          "error": r.error, "cost_usd": r.cost_usd,
-                         "skipped": r.skipped} for r in results],
+                         "skipped": r.skipped,
+                         "cooldown_s": r.cooldown_s} for r in results],
         })
 
     stats.record(results)
@@ -901,7 +949,9 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
         "consensus": engine_consensus(data["results"]),
         "engines": [{"name": r.name, "ok": r.ok, "count": len(r.hits), "ms": r.ms,
                      "error": r.error, "cost_usd": r.cost_usd,
-                     "skipped": r.skipped} for r in data["results"]],
+                     "skipped": r.skipped,
+                     **({"cooldown_s": round(r.cooldown_s, 1)} if r.cooldown_s else {})}
+                    for r in data["results"]],
         "results": rows,
         "ranker": f"rrf-{mode}" if mode in ("images", "news") else rank,
         "ranked_all": [
