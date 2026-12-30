@@ -175,6 +175,7 @@ Environment variables, read at startup.
 | `TRIVET_CACHE_TTL` | 900 | seconds a query result stays cached |
 | `TRIVET_ADGUARD_URL` | unset | AdGuard Home base URL for domain reputation |
 | `TRIVET_ADGUARD_PASSWORD_FILE` | `~/.config/trivet/adguard-password` | AdGuard admin password |
+| `TRIVET_QUOTAS` | built-in defaults | optional JSON map of monthly call quotas per engine (e.g. `{"brave":2000,"serper":2500}`) |
 | `TRIVET_INFISICAL_PROJECT` / `TRIVET_INFISICAL_TOKEN_FILE` | unset | optional: also read keys from an Infisical vault |
 
 A public instance needs auth. Every query spends real money against at least one paid API,
@@ -183,35 +184,69 @@ so an open instance is somebody else's free search engine.
 ## Features
 
 - **Server-rendered** — no build step, no framework in the browser, works with JS off.
-- **Live autocomplete** — an accessible, keyboard-driven suggestion list powered by Serper's
-  `/autocomplete` endpoint through the same-origin `/api/suggest` route. It debounces typing,
-  cancels stale requests, caches successful prefixes in memory for five minutes, and has a
-  separate rate limit from full searches. The Preferences toggle requires a configured Serper
-  key and defaults on when one exists; ordinary search still works with JavaScript disabled.
-- **Quick answers** — end a Web query with `?` to generate one cited answer above the results.
-  Preferences has an opt-in **Quick answer** toggle and an answer-engine selector limited to
-  configured, supported providers: Exa, Perplexity, Tavily, Keenable, Linkup, Parallel, or Valyu.
-  The selected provider runs concurrently with normal Web search, so its failure never removes
-  the result list. Answers use a bounded 128-entry, 15-minute memory cache; `nocache=1` bypasses
-  it. Inline citations and source links are sanitized rather than rendered as vendor HTML.
+- **Normalized search operators** — `site:`, `-site:`, `after:YYYY[-MM[-DD]]`,
+  `before:YYYY[-MM[-DD]]`, and `"exact phrases"` are parsed once, translated to native
+  provider domain/date filters (Exa, Tavily, Linkup, Parallel, Perplexity) or compact
+  query-string clauses (Brave, Serper, Firecrawl, Keenable, Valyu), and enforced locally
+  during ranking so no engine can silently ignore an exclusion or phrase.
+- **Live autocomplete & local bang suggestions** — accessible, keyboard-driven completions
+  supporting Google (Serper) and Brave through `/api/suggest`, falling back to local query
+  history from the SQLite cache if an upstream fails. Typing `!` in the search box
+  autocompletes both custom bangs and the Kagi bang dataset locally via `/api/bangs` at
+  zero API cost.
+- **Custom bangs** — manage personal `!bang` shortcuts at `/settings/bangs` (SQLite-backed,
+  supporting `%s` or `{{{s}}}` placeholders), overriding Kagi's 13,600-bang dataset.
+- **Quick answers (non-blocking & on-demand)** — end a Web query with `?` (when enabled in
+  Preferences) or click the **Quick answer** button on any Web results page to generate one
+  cited answer above the results via Exa, Perplexity, Tavily, Keenable, Linkup, Parallel,
+  or Valyu. Uncached `?` searches render web results immediately and load the answer
+  asynchronously through `/api/answer` (with a zero-JS `&answer=1` fallback that reuses the
+  SQLite search cache). Answers persist in SQLite (`quick_answers`, 15-minute TTL, bounded
+  to 256 rows) so they survive restarts; `nocache=1` bypasses the cache. Inline citations
+  and source links are sanitized on the server rather than rendered as vendor HTML.
 - **News search** — `/search?q=…&tab=news` fuses Exa, Brave, Tavily, Google (Serper) and
   Firecrawl news indexes, normalises four vendor date formats into one recency curve
   (36h half-life blended with RRF consensus), and expires cache rows in 5 minutes instead
   of 15.
-- **Image search with proxied thumbnails** — `/search?q=…&tab=images` fuses Brave, Google
-  (Serper) and Firecrawl image indexes, serving thumbnails through a signed same-origin
-  proxy (`/img`) so `img-src 'self' data:` stays intact and client IPs are not leaked to
-  third-party hosts.
-- **Bookmarkable everything** — query, tab, page, engines, time filter, safe search, results per
-  page are all in the URL.
-- **Preferences** as cookies: engines by tier, theme, safe search, results per page,
-  open-in-new-tab, live autocomplete, quick answer and its provider, deep-engine policy.
+- **Image search with proxied thumbnails, size filter & lightbox** — `/search?q=…&tab=images`
+  fuses Brave, Google (Serper) and Firecrawl image indexes, serving thumbnails through a signed
+  same-origin proxy (`/img`) so `img-src 'self' data:` stays intact and client IPs are not leaked
+  to third-party hosts. Filter by size/aspect (`large`, `wide`, `portrait`, `square`) and preview
+  full thumbnails in a progressive `<dialog>` lightbox (falls back to direct page links with JS off).
+- **Zero-cost instant widgets** — pure-Python local answers (safe AST calculator &
+  percentages, unit conversions, world clock/timezones, Unix epoch timestamps, color swatch
+  with WCAG contrast, CIDR/IP subnet calculator, HTTP status codes, cron schedule explainer,
+  base/base64/URL/hash/UUID helpers). Unambiguous utility queries answer immediately with
+  zero paid API calls and include a one-click *Search web engines anyway* link (`&web=1`).
+- **Capsules** — bookmarkable search scopes (`/search?q=…&capsule=…`) including built-in
+  **Indie Web** (personal blogs and independent websites from the Indie Web directory),
+  **Discussions**, **Docs & Code**, and **Academic**, plus user-defined custom capsules
+  managed at `/settings/capsules` with included/excluded domains, extra keywords, and
+  optional default time ranges.
+- **Personal domain controls** — block, lower, raise, or pin domains directly from any
+  result's `···` menu or at `/settings/domains` (SQLite-backed, with JSON and uBlacklist
+  import/export). Rules apply during ranking, so changes take effect immediately on cached
+  queries.
+- **Bookmarkable everything** — query, tab, capsule, page, engines, time filter, safe search,
+  results per page are all in the URL.
+- **Reading & navigation polish** — server-side query-term highlighting in snippets, keyboard
+  shortcuts (`/` focus search, `j`/`k` move between results, `Enter`/`o` open, `1`/`2`/`3`
+  switch Web/Images/News tabs), and a **Wayback Machine** snapshot link inside every result's
+  `···` menu.
+- **Synced preferences** — engines by tier, theme, safe search, results per page, open-in-new-tab,
+  live autocomplete, quick answer and its provider, deep-engine policy, and personal click affinity
+  persist in SQLite so new browsers inherit your defaults while per-browser cookies still override.
 - **Query cache** in SQLite keyed on query + engines + filters + fetch depth. A repeat is
   instant, and a ranking change still applies immediately because candidates are cached,
   not the ordering.
-- **Per-engine timing** on every result page, plus `/stats` with p50/p95 over 24h and 7d.
-- **Feedback loop** — impressions and clicks logged with the feature snapshot. Nothing is
-  trained on it yet, deliberately.
+- **Cost, quota & circuit breaker** — per-engine timing on every result page, `/stats` with
+  24h/7d p50/p95 latency plus monthly call breakdowns, estimated spend, and quota progress bars;
+  automatic per-engine cooldown on HTTP 401/402/403 or repeated 429/5xx/timeouts; and a live
+  **Test** button + 24h health badge for every engine on `/settings/keys`.
+- **Feedback loop & eval workbench** — `/stats/feedback` surfaces CTR by position, per-domain
+  smoothed CTR, zero-click queries (linked straight to `/debug/rank`), opt-in **personal click
+  affinity** boosting, and one-click **Save to eval set** bookmarks from `/debug/rank` with
+  `queries.json` export at `/debug/eval/export`.
 - **Bangs** — `!w query` jumps straight to a site, using the Kagi bang dataset.
 - **Small-web prior** — curated independent sites get a boost.
 - **OpenSearch** descriptor, so the browser can add Trivet as a search engine.
@@ -254,6 +289,9 @@ cloudflared tunnel route dns trivet trivet.example.com
 | `thumb_proxy.py` | HMAC-signed, SSRF-checked raster thumbnail proxy (`/img`) |
 | `app.py` | routes, auth, cache, request pipeline |
 | `secrets_store.py` | encrypted API-key storage for the web UI |
+| `query_parser.py` | normalized `site:`, `-site:`, `after:`, `before:`, and `"exact phrase"` operators |
+| `instant.py` | zero-cost local instant widgets (math, units, timezones, CIDR, cron, colors, dev utils) |
+| `domains.py`, `capsules.py` | SQLite personal domain rules and built-in/custom Capsules |
 | `cache.py`, `feedback.py`, `stats.py` | SQLite: cache, impressions/clicks, timing history |
 | `eval/` | labelled queries, nDCG harness, engine-set benchmark |
 
@@ -266,9 +304,9 @@ The numbers above come from 26 labelled queries (22 tuning, 4 holdout) scored wi
 and recall@20 against expected URLs.
 
 ```bash
-python3 eval/eval_rank.py --save-snapshot eval/snapshot.json   # fetch once
-python3 eval/eval_rank.py --snapshot eval/snapshot.json        # score offline
-python3 eval/combo_bench.py --fetch                            # engine-set comparison
+python3 eval_rank.py --save-snapshot eval/snapshot.json   # fetch once
+python3 eval_rank.py --snapshot eval/snapshot.json        # score offline
+python3 eval/combo_bench.py --fetch                       # engine-set comparison
 ```
 
 Two rules, learned the hard way: never compare weightings against a live refetch (engine

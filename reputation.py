@@ -21,21 +21,25 @@ import os
 import re
 import sqlite3
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 import httpx
 
+import db
+
 # Optional: point these at any AdGuard Home instance to use its filter lists as a
 # reputation source. Unset means reputation falls back to the local lists and the
 # structural heuristics only.
 AGH_URL = os.environ.get("TRIVET_ADGUARD_URL", "").rstrip("/")
+AGH_USER = os.environ.get("TRIVET_ADGUARD_USER", "admin")
 AGH_PASSWORD_FILE = os.path.expanduser(
     os.environ.get("TRIVET_ADGUARD_PASSWORD_FILE", "~/.config/trivet/adguard-password"))
 OVERRIDE_FILE = os.path.expanduser("~/.config/trivet/domains.json")
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
 CACHE_TTL = 7 * 86400          # reputation changes slowly; a week is plenty
+MEM_MAX = 4096
 CHECK_TIMEOUT = 1.2
 
 # categories, ordered by severity; anything not listed is "none"
@@ -59,24 +63,27 @@ class Reputation:
         return self.category in ("malware", "spam", "suspicious", "ads")
 
 
-def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=2000")
-    conn.executescript("""
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS domain_rep (
             domain     TEXT PRIMARY KEY,
             category   TEXT NOT NULL,
             detail     TEXT NOT NULL,
             source     TEXT NOT NULL,
             checked_at REAL NOT NULL
-        );
-    """)
-    return conn
+        )""")
+
+
+def _conn():
+    return db.open_db("domain_rep", _init_schema)
 
 
 SEED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data/domains.json")
+
+
+def _norm_host_str(raw: str) -> str:
+    h = str(raw or "").strip().lower().split("@")[-1].split(":")[0].rstrip(".")
+    return h[4:] if h.startswith("www.") else h
 
 
 def _read_list(path: str) -> dict[str, list[str]]:
@@ -85,7 +92,7 @@ def _read_list(path: str) -> dict[str, list[str]]:
             data = json.load(fh)
     except (OSError, ValueError):
         return {}
-    return {k: [str(d).lower() for d in data.get(k, [])]
+    return {k: [_norm_host_str(d) for d in data.get(k, []) if _norm_host_str(d)]
             for k in ("allow", "spam", "suspicious")}
 
 
@@ -115,13 +122,25 @@ def _filter_names(status: dict) -> dict[int, str]:
 
 class ReputationService:
     def __init__(self) -> None:
-        self._mem: dict[str, Reputation] = {}
+        self._mem: OrderedDict[str, tuple[Reputation, float]] = OrderedDict()
         self._filter_names: dict[int, str] = {}
+
+    def _mem_put(self, domain: str, rep: Reputation, ts: float) -> None:
+        self._mem[domain] = (rep, ts)
+        self._mem.move_to_end(domain)
+        while len(self._mem) > MEM_MAX:
+            self._mem.popitem(last=False)
 
     # ------------------------------------------------------------- cache layer
     def _cached(self, domain: str) -> Reputation | None:
-        if domain in self._mem:
-            return self._mem[domain]
+        now = time.time()
+        hit = self._mem.get(domain)
+        if hit is not None:
+            rep, ts = hit
+            if now - ts <= CACHE_TTL:
+                self._mem.move_to_end(domain)
+                return rep
+            self._mem.pop(domain, None)
         try:
             with _conn() as conn:
                 row = conn.execute(
@@ -129,10 +148,10 @@ class ReputationService:
                     " WHERE domain = ?", (domain,)).fetchone()
         except sqlite3.Error:
             return None
-        if not row or time.time() - row[3] > CACHE_TTL:
+        if not row or now - row[3] > CACHE_TTL:
             return None
         rep = Reputation(domain, row[0], row[1], row[2])
-        self._mem[domain] = rep
+        self._mem_put(domain, rep, row[3])
         return rep
 
     def _store(self, reps: list[Reputation]) -> None:
@@ -148,7 +167,7 @@ class ReputationService:
         except sqlite3.Error:
             pass
         for r in reps:
-            self._mem[r.domain] = r
+            self._mem_put(r.domain, r, now)
 
     # ---------------------------------------------------------------- checking
     def _from_overrides(self, host: str, ov: dict[str, Any]) -> Reputation | None:
@@ -176,8 +195,8 @@ class ReputationService:
         # Path-scoped warez match: never cached in domain_rep, so a single bad URL
         # on a shared host (e.g. github.com, reddit.com) cannot poison the host.
         path = urlsplit(url).path.lower() if url else ""
-        if path and re.search(r"(crack|keygen|activator)", host + path) and re.search(
-                r"(download|free|crack|keygen|activator)", path):
+        if path and re.search(r"\b(crack|keygen|activator)\b", host + " " + path) and re.search(
+                r"\b(download|free|full|patch|serial|torrent)\b", path):
             return Reputation(host, "suspicious", "warez page pattern", "heuristic")
         return None
 
@@ -192,8 +211,9 @@ class ReputationService:
         try:
             r = await client.get(f"{AGH_URL}/control/filtering/check_host",
                                  params={"name": host},
-                                 auth=("admin", password),
+                                 auth=(AGH_USER, password),
                                  timeout=CHECK_TIMEOUT)
+            r.raise_for_status()
             data = r.json()
         except Exception:  # noqa: BLE001 - reputation must never break a search
             return None
@@ -215,9 +235,13 @@ class ReputationService:
         for u in urls:
             if not u:
                 continue
-            host = urlsplit(u).netloc.lower()
+            try:
+                host = (urlsplit(u).hostname or "").lower().rstrip(".")
+            except ValueError:
+                continue
             host = host[4:] if host.startswith("www.") else host
-            sample.setdefault(host, u)
+            if host:
+                sample.setdefault(host, u)
         unique = list(sample)
         out: dict[str, Reputation] = {}
         pending: list[str] = []
@@ -258,10 +282,11 @@ class ReputationService:
 
         async with httpx.AsyncClient() as client:
             try:
-                status = (await client.get(f"{AGH_URL}/control/filtering/status",
-                                           auth=("admin", password),
-                                           timeout=CHECK_TIMEOUT)).json()
-                self._filter_names = _filter_names(status)
+                resp = await client.get(f"{AGH_URL}/control/filtering/status",
+                                        auth=(AGH_USER, password),
+                                        timeout=CHECK_TIMEOUT)
+                resp.raise_for_status()
+                self._filter_names = _filter_names(resp.json())
             except Exception:  # noqa: BLE001
                 self._filter_names = {}
 
