@@ -9,7 +9,6 @@ If no secret is configured, storing refuses rather than falling back to plaintex
 """
 from __future__ import annotations
 
-import base64
 import os
 import sqlite3
 import time
@@ -18,22 +17,14 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
+import db
+
 SALT = b"trivet-api-keys-v1"
 
 
 class NoSecret(RuntimeError):
     """Raised when no secret is configured, so nothing can be encrypted safely."""
 
-
-
-def _harden(conn: sqlite3.Connection, path: str) -> None:
-    """The database holds query history and key ciphertext; keep it owner-only."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
 
 def _secret() -> str:
     """Key-encryption secret.
@@ -60,12 +51,7 @@ def _aead() -> AESGCM:
     return _aead_for(_secret())
 
 
-def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    _harden(conn, DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=2000")
+def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS api_keys (
             name       TEXT PRIMARY KEY,
@@ -74,13 +60,25 @@ def _conn() -> sqlite3.Connection:
             last4      TEXT NOT NULL,
             updated_at REAL NOT NULL
         )""")
-    return conn
+
+
+def _conn():
+    return db.open_db("api_keys", _init_schema)
+
+
+def _candidate_secrets() -> list[str]:
+    candidates: list[str] = []
+    for name_ in ("TRIVET_SECRET_KEY", "TRIVET_SESSION_SECRET"):
+        value = os.environ.get(name_, "").strip()
+        if value and value not in candidates:
+            candidates.append(value)
+    return candidates
 
 
 def save(name: str, value: str) -> None:
     value = (value or "").strip()
     if len(value) < 8:
-        raise ValueError("Key looks too short to be real.")
+        raise ValueError("Key looks too short to be real. Paste the full API key from your provider and click Save.")
     nonce = os.urandom(12)
     ct = _aead().encrypt(nonce, value.encode(), name.encode())
     with _conn() as conn:
@@ -105,12 +103,7 @@ def load() -> dict[str, str]:
             rows = conn.execute("SELECT name, nonce, ciphertext FROM api_keys").fetchall()
     except sqlite3.Error:
         return out
-    # try the current key first, then the legacy session secret
-    candidates = []
-    for name_ in ("TRIVET_SECRET_KEY", "TRIVET_SESSION_SECRET"):
-        value = os.environ.get(name_, "").strip()
-        if value and value not in candidates:
-            candidates.append(value)
+    candidates = _candidate_secrets()
     for name, nonce, ct in rows:
         for secret in candidates:
             try:
@@ -149,16 +142,25 @@ def migrate() -> int:
 
 
 def status() -> dict[str, dict]:
-    """What the UI may show: last four characters and when it was set."""
+    """What the UI may show: last four characters, age, and whether decryptable."""
     out: dict[str, dict] = {}
     try:
         with _conn() as conn:
             rows = conn.execute(
-                "SELECT name, last4, updated_at FROM api_keys").fetchall()
+                "SELECT name, nonce, ciphertext, last4, updated_at FROM api_keys").fetchall()
     except sqlite3.Error:
         return out
-    for name, last4, updated in rows:
-        out[name] = {"last4": last4, "updated_at": updated}
+    aeads = [_aead_for(s) for s in _candidate_secrets()]
+    for name, nonce, ct, last4, updated in rows:
+        readable = False
+        for aead in aeads:
+            try:
+                aead.decrypt(nonce, ct, name.encode())
+                readable = True
+                break
+            except Exception:  # noqa: BLE001
+                continue
+        out[name] = {"last4": last4, "updated_at": updated, "readable": readable}
     return out
 
 

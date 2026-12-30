@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import sqlite3
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
@@ -15,8 +17,9 @@ from typing import Any, Callable
 
 import httpx
 
-TTL_SECONDS = 900.0
+TTL_SECONDS = float(os.environ.get("TRIVET_ANSWER_TTL", "900"))
 MAX_ENTRIES = 128
+MAX_DB_ENTRIES = 256
 MAX_SOURCES = 8
 MAX_ANSWER_CHARS = 8000
 TIMEOUT_SECONDS = 35.0
@@ -48,6 +51,7 @@ class AnswerResult:
     ms: int = 0
     error: str = ""
     cached_age: float | None = None
+    cost_usd: float | None = None
 
     @property
     def ok(self) -> bool:
@@ -63,13 +67,111 @@ class _Entry:
 _CACHE: OrderedDict[tuple[str, str], _Entry] = OrderedDict()
 
 
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS quick_answers (
+            cache_key  TEXT PRIMARY KEY,
+            engine     TEXT NOT NULL,
+            query      TEXT NOT NULL,
+            text       TEXT NOT NULL,
+            citations  TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_qa_created ON quick_answers(created_at)")
+
+
+def _conn():
+    import db
+    return db.open_db("quick_answers", _init_schema)
+
+
+def _db_key(engine: str, folded_q: str) -> str:
+    return f"{engine}:{folded_q}"
+
+
+def _db_get(engine: str, folded_q: str, now: float) -> _Entry | None:
+    try:
+        with _conn() as conn:
+            row = conn.execute(
+                "SELECT text, citations, created_at FROM quick_answers WHERE cache_key = ?",
+                (_db_key(engine, folded_q),),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    text, cit_raw, created = row
+    if now - created >= TTL_SECONDS:
+        return None
+    try:
+        cits = [Citation(str(c[0]), str(c[1])) for c in json.loads(cit_raw)
+                if isinstance(c, list) and len(c) == 2]
+    except (ValueError, TypeError):
+        cits = []
+    return _Entry(float(created), AnswerResult(engine=engine, text=str(text), citations=cits))
+
+
+def _db_put(engine: str, q_clean: str, result: AnswerResult, now: float) -> None:
+    folded = q_clean.casefold()
+    cits = json.dumps([[c.title, c.url] for c in result.citations])
+    try:
+        with _conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO quick_answers "
+                "(cache_key, engine, query, text, citations, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (_db_key(engine, folded), engine, q_clean, result.text, cits, now),
+            )
+            conn.execute("DELETE FROM quick_answers WHERE created_at < ?", (now - TTL_SECONDS * 4,))
+            conn.execute(
+                "DELETE FROM quick_answers WHERE cache_key NOT IN "
+                "(SELECT cache_key FROM quick_answers ORDER BY created_at DESC LIMIT ?)",
+                (MAX_DB_ENTRIES,),
+            )
+    except sqlite3.Error:
+        pass
+
+
+def _peek_clean(engine: str, q_clean: str) -> AnswerResult | None:
+    if not engine or not q_clean:
+        return None
+    key = (engine, q_clean.casefold())
+    now = time.time()
+    entry = _CACHE.get(key)
+    if entry and now - entry.created < TTL_SECONDS:
+        _CACHE.move_to_end(key)
+        return replace(entry.result, ms=0, cached_age=max(0.0, now - entry.created))
+    _CACHE.pop(key, None)
+    db_entry = _db_get(engine, q_clean.casefold(), now)
+    if db_entry is not None:
+        _CACHE[key] = db_entry
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > MAX_ENTRIES:
+            _CACHE.popitem(last=False)
+        return replace(db_entry.result, ms=0, cached_age=max(0.0, now - db_entry.created))
+    return None
+
+
+def peek_cached(engine: str, query: str) -> AnswerResult | None:
+    """Return a non-expired cached answer without calling upstream providers."""
+    return _peek_clean(engine, question(query))
+
+
 def clear_cache() -> None:
     _CACHE.clear()
+    try:
+        with _conn() as conn:
+            conn.execute("DELETE FROM quick_answers")
+    except sqlite3.Error:
+        pass
 
 
 def triggered(query: str) -> bool:
-    """Kagi-style explicit trigger: one terminal question mark on a real query."""
-    return len(query.strip()) > 1 and query.rstrip().endswith("?")
+    """Kagi-style explicit trigger: terminal question mark on a query with real content."""
+    stripped = query.strip()
+    if len(stripped) <= 1 or not stripped.endswith("?"):
+        return False
+    return any(ch.isalnum() for ch in question(stripped))
 
 
 def question(query: str) -> str:
@@ -97,13 +199,12 @@ def _citation_from(row: Any) -> Citation | None:
         row = {"url": row, "title": row}
     if not isinstance(row, dict):
         return None
-    raw_url = row.get("url") or row.get("link") or ""
+    raw_url = str(row.get("url") or row.get("link") or "").strip()
     title = row.get("title") or row.get("name") or row.get("text") or raw_url
     # Keep the provider's positions: inline [n] markers refer to this list.
     # Invalid entries become placeholders and are omitted from the visible
     # source list rather than shifting every later citation onto a new page.
-    url = raw_url if isinstance(raw_url, str) and raw_url.startswith(
-        ("http://", "https://")) else ""
+    url = raw_url if raw_url.lower().startswith(("http://", "https://")) else ""
     return Citation(" ".join(str(title).split())[:240], url[:2048])
 
 
@@ -122,17 +223,20 @@ def _citations(rows: Any) -> list[Citation]:
 
 
 def _indexed_citations(rows: list[Any]) -> list[Citation]:
-    """Align citations by 1-based integer `id` when present so inline [n] stays exact."""
-    indexed = [r for r in rows if isinstance(r, dict)
-               and isinstance(r.get("id"), int) and not isinstance(r.get("id"), bool)
-               and 1 <= r["id"] <= MAX_SOURCES]
+    """Align citations by integer `id` (1-based or 0-based) so inline [n] stays exact."""
+    int_rows = [r for r in rows if isinstance(r, dict)
+                and isinstance(r.get("id"), int) and not isinstance(r.get("id"), bool)]
+    if not int_rows:
+        return _citations(rows)
+    offset = 1 if min(r["id"] for r in int_rows) == 0 else 0
+    indexed = [r for r in int_rows if 1 <= r["id"] + offset <= MAX_SOURCES]
     if not indexed:
         return _citations(rows)
-    slots: list[Citation] = [Citation("", "") for _ in range(max(r["id"] for r in indexed))]
+    slots: list[Citation] = [Citation("", "") for _ in range(max(r["id"] + offset for r in indexed))]
     for row in indexed:
         cit = _citation_from(row)
         if cit is not None:
-            slots[row["id"] - 1] = cit
+            slots[row["id"] + offset - 1] = cit
     return slots
 
 
@@ -278,7 +382,13 @@ async def _valyu(client: httpx.AsyncClient, query: str, key: str) -> AnswerResul
         chunks.append(final["contents"])
     if isinstance(final.get("search_results"), list):
         sources = _citations(final["search_results"])
-    return AnswerResult("valyu", _text("".join(chunks)), sources, error=stream_error)
+    cost_usd = None
+    cost_obj = final.get("cost")
+    if isinstance(cost_obj, dict):
+        raw_cost = cost_obj.get("total_deduction_dollars")
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost >= 0:
+            cost_usd = float(raw_cost)
+    return AnswerResult("valyu", _text("".join(chunks)), sources, error=stream_error, cost_usd=cost_usd)
 
 
 async def _perplexity(client: httpx.AsyncClient, query: str, key: str) -> AnswerResult:
@@ -319,42 +429,63 @@ ADAPTERS: dict[str, Callable] = {
 }
 
 
+def _http_error(status_code: int) -> str:
+    if status_code in (401, 403):
+        return "The provider rejected the API key or denied access."
+    if status_code == 404:
+        return "The provider's answer endpoint was not found."
+    if status_code == 408:
+        return "The answer provider took too long to respond."
+    if status_code == 429:
+        return "The answer provider is rate limiting requests right now."
+    if 500 <= status_code < 600:
+        return "The answer provider is temporarily unavailable."
+    return "The answer provider could not process this request."
+
+
+def _exception_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPError):
+        return "Could not reach the answer provider."
+    return "Received an unreadable response from the answer provider."
+
+
 async def get(client: httpx.AsyncClient, engine: str, query: str,
               env: dict[str, str], use_cache: bool = True) -> AnswerResult:
     """Return one answer or a compact error; never break the surrounding search."""
-    query = question(query)
-    key = (engine, query.casefold())
-    now = time.monotonic()
+    q_clean = question(query)
+    key = (engine, q_clean.casefold())
     if use_cache:
-        entry = _CACHE.get(key)
-        if entry and now - entry.created < TTL_SECONDS:
-            _CACHE.move_to_end(key)
-            return replace(entry.result, ms=0, cached_age=now - entry.created)
-        _CACHE.pop(key, None)
-    if engine not in ADAPTERS or not query:
-        return AnswerResult(engine, error="unsupported answer engine")
+        hit = _peek_clean(engine, q_clean)
+        if hit is not None:
+            return hit
+    if not q_clean:
+        return AnswerResult(engine, error="Enter a question with words or numbers to get a quick answer.")
+    if engine not in ADAPTERS:
+        return AnswerResult(engine, error="The selected answer provider is not supported.")
     api_key = env.get(ENV_KEYS[engine], "")
     if not api_key:
-        return AnswerResult(engine, error="API key unavailable")
+        return AnswerResult(engine, error="No API key is configured for this answer provider.")
     started = time.perf_counter()
     try:
-        result = await asyncio.wait_for(ADAPTERS[engine](client, query, api_key),
+        result = await asyncio.wait_for(ADAPTERS[engine](client, q_clean, api_key),
                                         timeout=TIMEOUT_SECONDS)
         result.ms = int((time.perf_counter() - started) * 1000)
         if not result.text and not result.error:
-            result.error = "empty answer"
+            result.error = "The provider returned an empty answer."
     except httpx.HTTPStatusError as exc:
         result = AnswerResult(engine, ms=int((time.perf_counter() - started) * 1000),
-                              error=f"HTTP {exc.response.status_code}")
+                              error=_http_error(exc.response.status_code))
     except (httpx.TimeoutException, asyncio.TimeoutError):
         result = AnswerResult(engine, ms=int((time.perf_counter() - started) * 1000),
-                              error="timeout")
+                              error="The answer provider took too long to respond.")
     except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
         result = AnswerResult(engine, ms=int((time.perf_counter() - started) * 1000),
-                              error=type(exc).__name__)
+                              error=_exception_error(exc))
     if result.ok:
-        _CACHE[key] = _Entry(now, replace(result))
+        saved_at = time.time()
+        _CACHE[key] = _Entry(saved_at, replace(result))
         _CACHE.move_to_end(key)
         while len(_CACHE) > MAX_ENTRIES:
             _CACHE.popitem(last=False)
+        _db_put(engine, q_clean, result, saved_at)
     return result

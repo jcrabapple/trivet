@@ -27,9 +27,11 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
+import capsules
+import domains
 import providers
 import quality
-import reputation as rep_mod
+import query_parser
 import smallweb
 
 CONFIG_PATH = os.path.expanduser("~/.config/trivet/ranking.json")
@@ -71,10 +73,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "fresh_half_life_days": 240,
     "diversify_max_per_domain": 2,
-    "domain_rules": {
-        "raise": 0.30,
-        "lower": -0.30,
-    },
+    "diversify_max_per_reference": 1,
     # Per-engine trust multiplier applied when computing weighted RRF from
     # hit.sources (so weight updates apply immediately even to cached queries).
     # Bounded to a modest range so 2-engine consensus always beats a single #1.
@@ -85,6 +84,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "exa": 1.00,
         "keenable": 0.75,
         "perplexity": 0.75,
+    },
+    # Personal domain rule adjustments (applied on top of normal ranking).
+    "user_deltas": {
+        "pin": 0.65,
+        "raise": 0.25,
+        "lower": -0.30,
     },
 }
 
@@ -193,7 +198,7 @@ VENDOR_ECOSYSTEMS = (
     (("cloudflare.com", "developers.cloudflare.com", "blog.cloudflare.com"),
      re.compile(r"\b(cloudflare|cloudflared|workers|wrangler|r2|pages|tunnel|warp)\b", re.I)),
     (("learn.microsoft.com", "support.microsoft.com"),
-     re.compile(r"\b(microsoft|windows|azure|dotnet|c#|powershell|bitlocker|wsl|vscode|active directory|ntfs|hyper-v)\b", re.I)),
+     re.compile(r"(?:\b(?:microsoft|windows|azure|dotnet|powershell|bitlocker|wsl|vscode|active directory|ntfs|hyper-v)\b|(?<![a-z0-9])c#(?![a-z0-9]))", re.I)),
     (("developer.apple.com", "support.apple.com"),
      re.compile(r"\b(apple|mac|macos|ios|ipados|iphone|ipad|swift|swiftui|xcode|airpods|icloud)\b", re.I)),
     (("developer.android.com", "source.android.com"),
@@ -294,8 +299,10 @@ class Features:
     published_days: int | None = None
     intent: str = "general"
     reputation: str = "none"
-    domain_rule: str = ""
     seo: float = 0.0
+    user_rule: str = ""
+    user_delta: float = 0.0
+    affinity: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return {k: (round(v, 4) if isinstance(v, float) else v)
@@ -321,7 +328,10 @@ def _word_tokens(text: str) -> list[str]:
 
 
 def query_terms(query: str) -> list[str]:
-    return [t for t in _word_tokens(query) if t not in STOPWORDS and len(t) > 1]
+    # Drop standalone negative terms (-word, -"phrase") so excluded words are never
+    # treated as positive required terms by the ranker.
+    cleaned = re.sub(r'(?:^|\s)-"[^"\n]+"|(?:^|\s)-[a-zA-Z0-9][a-zA-Z0-9._+#-]*', " ", query or "")
+    return [t for t in _word_tokens(cleaned) if t not in STOPWORDS and len(t) > 1]
 
 
 def detect_intent(query: str) -> str:
@@ -407,8 +417,49 @@ def _phrase_bonus(query: str, text: str) -> float:
 
 # --------------------------------------------------------------- domain prior
 def host_of(url: str) -> str:
-    host = (urlsplit(url).netloc or "").lower()
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
     return host[4:] if host.startswith("www.") else host
+
+
+# Multi-tenant hosting suffixes where each subdomain is an independent site/project.
+MULTI_TENANT_SUFFIXES = (
+    "github.io", "gitlab.io", "readthedocs.io", "pages.dev", "netlify.app",
+    "vercel.app", "blogspot.com", "wordpress.com", "substack.com", "medium.com",
+    "tumblr.com", "neocities.org", "bearblog.dev", "here.now", "appspot.com",
+)
+# Common two-label public suffixes for apex-domain grouping without external PSL deps.
+_TWO_LABEL_PUBLIC_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "org.au", "net.au",
+    "co.jp", "co.nz", "com.br", "co.in", "org.in",
+}
+
+
+def grouping_domain(host: str) -> str:
+    """Normalize a host to its registrable domain (eTLD+1) for diversification.
+
+    Collapses subdomains like en.wikipedia.org, en.m.wikipedia.org, and
+    simple.wikipedia.org to wikipedia.org while keeping multi-tenant hosts
+    (e.g. user.github.io, pkg.readthedocs.io) distinct.
+    """
+    h = (host or "").lower().rstrip(".")
+    if h.startswith("www."):
+        h = h[4:]
+    if not h or h.replace(".", "").isdigit() or ":" in h:
+        return h
+    for mt in MULTI_TENANT_SUFFIXES:
+        if h.endswith("." + mt) or h == mt:
+            return h
+    labels = h.split(".")
+    if len(labels) <= 2:
+        return h
+    tail2 = ".".join(labels[-2:])
+    if tail2 in _TWO_LABEL_PUBLIC_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return tail2
 
 
 def _host_is(host: str, suffixes: Iterable[str]) -> bool:
@@ -629,10 +680,13 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
               *, multi_engine_pool: bool = True,
               pool_engines: int = 4,
               hit_rrf: float | None = None,
-              domain_rule: str | None = None) -> Ranked:
+              user_rules: dict[str, str] | None = None,
+              capsule: Any = None,
+              domain_affinity: dict[str, float] | None = None) -> Ranked:
     w = cfg["weights"]
     pen = cfg["penalties"]
     choice = is_choice_query(query, terms)
+    cap_kind = getattr(capsule, "kind", "") if capsule is not None else ""
     f = Features(intent=intent)
     hit_score = (float(hit_rrf) if hit_rrf is not None
                  else _weighted_rrf(hit, cfg.get("engine_weights") or {}))
@@ -650,28 +704,52 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
     f.snippet = _coverage(terms, hit.snippet or "")
 
     host = host_of(hit.url)
+    # Academic capsule keeps encyclopedias and scholarly reference sites un-demoted.
+    eff_choice = False if cap_kind == "academic" else choice
     prior, _shape_penalty, trust = _domain_prior(
         host, hit.url, query=query, terms=terms,
-        intent=intent, choice=choice, agreement=len(sources))
+        intent=intent, choice=eff_choice, agreement=len(sources))
+    if cap_kind == "discussions":
+        # Inside Discussions, community threads and issues are the primary answer.
+        prior = max(prior, 0.35)
+        trust = max(trust, 0.75)
+    elif cap_kind == "indie":
+        verified_indie, in_dataset = capsules.is_indie_hit(host, hit.url)
+        if in_dataset:
+            prior = min(1.0, prior + 0.50)
+            trust = max(trust, 0.80)
+        elif verified_indie:
+            prior = min(1.0, prior + 0.35)
+            trust = max(trust, 0.72)
+        elif capsules.is_indie_blog_shape(host, hit.url):
+            prior = min(1.0, prior + 0.18)
+            trust = max(trust, 0.65)
     f.domain = prior
 
     # Community forums and Q&A threads ("Best VPN for Android?") are not SEO
     # affiliate listicles and should not be penalized by the listicle classifier.
-    if _host_is(host, SOCIAL_HOSTS) or _host_is(host, QA_HOSTS):
+    if cap_kind == "discussions" or _host_is(host, SOCIAL_HOSTS) or _host_is(host, QA_HOSTS):
         f.seo = 0.0
     else:
         seo = quality.seo_penalty(hit.title, hit.url, hit.snippet or "", trust)
         f.seo = seo.penalty
-        f.penalties += pen.get("seo_listicle", 0.0) * seo.penalty
+        seo_mult = 1.5 if cap_kind == "indie" else 1.0
+        f.penalties += pen.get("seo_listicle", 0.0) * seo.penalty * seo_mult
+    if user_rules:
+        matched = domains.match_rule(host, user_rules)
+        if matched:
+            _, action = matched
+            f.user_rule = action
+            deltas = cfg.get("user_deltas") or DEFAULT_CONFIG["user_deltas"]
+            f.user_delta = float(deltas.get(action, 0.0))
     if rep is not None and getattr(rep, "category", "none") in pen:
-        # When no SQLite rule exists (or the user lowered the host), seed/local
-        # overrides and reputation flags apply normally; explicit pin/raise wins
-        # over local domains.json list penalties.
-        if not (domain_rule in ("pin", "raise") and getattr(rep, "source", "") == "list"):
+        # Let explicit user Pin/Raise rules override local domains.json list
+        # penalties while keeping AdGuard and heuristic malware warnings active.
+        if not (f.user_rule in ("pin", "raise") and getattr(rep, "source", "") == "list"):
             f.penalties += pen[rep.category]
-        f.reputation = rep.category
-    if domain_rule:
-        f.domain_rule = domain_rule
+            f.reputation = rep.category
+    if domain_affinity and host in domain_affinity:
+        f.affinity = float(domain_affinity[host])
 
     now_dt = datetime.now(timezone.utc)
     current_year = now_dt.year
@@ -726,11 +804,6 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
     else:
         fresh_weight = w["fresh"] * 0.2
 
-    rule_adj = 0.0
-    if domain_rule in ("raise", "lower"):
-        rule_cfg = cfg.get("domain_rules") or DEFAULT_CONFIG["domain_rules"]
-        rule_adj = float(rule_cfg.get(domain_rule, 0.0))
-
     score = (w["rrf"] * f.rrf
              + w["rank"] * f.rank
              + w["agree"] * f.agree
@@ -739,13 +812,15 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
              + w["domain"] * f.domain
              + fresh_weight * f.fresh
              + w["quality"] * f.quality
-             + rule_adj
+             + f.user_delta
+             + f.affinity
              - f.penalties)
     return Ranked(hit=hit, score=score, features=f)
 
 
-def diversify(ranked: list[Ranked], max_per_domain: int) -> list[Ranked]:
-    """Greedy per-domain cap (plus Q&A-network cap), overflow appended in score order."""
+def diversify(ranked: list[Ranked], max_per_domain: int,
+              max_per_reference: int = 1) -> list[Ranked]:
+    """Greedy apex-domain cap (tighter cap for encyclopedias/reference + Q&A network)."""
     if max_per_domain <= 0:
         return ranked
     seen: dict[str, int] = {}
@@ -754,10 +829,13 @@ def diversify(ranked: list[Ranked], max_per_domain: int) -> list[Ranked]:
     deferred: list[Ranked] = []
     for item in ranked:
         host = host_of(item.hit.url)
+        group = grouping_domain(host)
         is_qa = _host_is(host, QA_HOSTS)
-        if seen.get(host, 0) < max_per_domain and (not is_qa or qa_seen < max_per_domain):
+        is_ref = _host_is(host, GENERAL_REFERENCE)
+        cap = min(max_per_domain, max_per_reference) if (is_ref and max_per_reference > 0) else max_per_domain
+        if seen.get(group, 0) < cap and (not is_qa or qa_seen < max_per_domain):
             primary.append(item)
-            seen[host] = seen.get(host, 0) + 1
+            seen[group] = seen.get(group, 0) + 1
             if is_qa:
                 qa_seen += 1
         else:
@@ -768,38 +846,70 @@ def diversify(ranked: list[Ranked], max_per_domain: int) -> list[Ranked]:
 def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
          diversify_results: bool = True,
          reputation: dict[str, Any] | None = None,
-         domain_rules: dict[str, str] | None = None) -> list[Ranked]:
+         user_rules: dict[str, str] | None = None,
+         capsule: Any = None,
+         parsed_query: Any = None,
+         domain_affinity: dict[str, float] | None = None) -> list[Ranked]:
     cfg = config or load_config()
-    terms = query_terms(query)
-    intent = detect_intent(query)
+    eff_query = (parsed_query.clean_query
+                 if (parsed_query is not None and getattr(parsed_query, "clean_query", ""))
+                 else query)
+    terms = query_terms(eff_query)
+    intent = detect_intent(eff_query)
     reputation = reputation or {}
-    rules = domain_rules or {}
+    filtered = hits
+    if user_rules:
+        filtered = [
+            h for h in filtered
+            if (domains.match_rule(host_of(h.url), user_rules) or ("", ""))[1] != "block"
+        ]
+    # An explicit `site:` operator overrides a capsule's domain include scope so
+    # typing `site:fedoraproject.org` while inside Discussions/Docs still works.
+    has_site_override = bool(parsed_query is not None and getattr(parsed_query, "include_domains", ()))
+    if capsule is not None and not has_site_override:
+        filtered = [
+            h for h in filtered
+            if capsules.matches_hit(capsule, host_of(h.url), h.url)
+        ]
+    if parsed_query is not None and getattr(parsed_query, "has_operators", False):
+        filtered = [
+            h for h in filtered
+            if query_parser.matches_hit(
+                parsed_query, host_of(h.url), h.url,
+                h.title or "", h.snippet or "", getattr(h, "published", None),
+            )
+        ]
     engine_weights = cfg.get("engine_weights") or {}
-    kept_hits: list[Any] = []
-    kept_rules: list[str | None] = []
-    for h in hits:
-        rule = rep_mod.match_domain_rule(host_of(h.url), rules)
-        if rule == "block":
-            continue
-        kept_hits.append(h)
-        kept_rules.append(rule)
-    rrfs = [_weighted_rrf(h, engine_weights) for h in kept_hits]
+    rrfs = [_weighted_rrf(h, engine_weights) for h in filtered]
     max_rrf = max(rrfs, default=0.0)
-    pool_names = {s.get("e") for h in kept_hits
+    pool_names = {s.get("e") for h in filtered
                   for s in (getattr(h, "sources", []) or []) if s.get("e")}
     pool_engines = len(pool_names) if pool_names else 4
-    multi_pool = any(len(getattr(h, "sources", []) or []) >= 2 for h in kept_hits)
-    scored = [score_hit(h, query, terms, intent, max_rrf, cfg,
+    multi_pool = any(len(getattr(h, "sources", []) or []) >= 2 for h in filtered)
+    scored = [score_hit(h, eff_query, terms, intent, max_rrf, cfg,
                         rep=reputation.get(h.domain),
                         multi_engine_pool=multi_pool,
                         pool_engines=pool_engines,
                         hit_rrf=rrf,
-                        domain_rule=rule)
-              for h, rrf, rule in zip(kept_hits, rrfs, kept_rules)]
-    scored.sort(key=lambda r: (0 if r.features.domain_rule == "pin" else 1, -r.score))
-    if diversify_results:
+                        user_rules=user_rules,
+                        capsule=capsule,
+                        domain_affinity=domain_affinity) for h, rrf in zip(filtered, rrfs)]
+    scored.sort(key=lambda r: (0 if r.features.user_rule == "pin" else 1, -r.score))
+    single_domain_capsule = (
+        capsule is not None
+        and len(getattr(capsule, "include_domains", ()) or ()) == 1
+        and not getattr(capsule, "include_domains")[0].startswith(".")
+        and not getattr(capsule, "include_domains")[0].endswith(".")
+    )
+    single_site_op = (
+        parsed_query is not None
+        and len(getattr(parsed_query, "include_domains", ()) or ()) == 1
+        and not getattr(parsed_query, "include_domains")[0].startswith(".")
+    )
+    if diversify_results and not single_domain_capsule and not single_site_op:
         max_per = int(cfg["diversify_max_per_domain"])
-        pinned = [r for r in scored if r.features.domain_rule == "pin"]
-        rest = [r for r in scored if r.features.domain_rule != "pin"]
-        scored = diversify(pinned, max_per) + diversify(rest, max_per)
+        max_ref = int(cfg.get("diversify_max_per_reference", 1))
+        pinned = [r for r in scored if r.features.user_rule == "pin"]
+        rest = [r for r in scored if r.features.user_rule != "pin"]
+        scored = diversify(pinned, max_per, max_ref) + diversify(rest, max_per, max_ref)
     return scored

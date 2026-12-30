@@ -21,29 +21,29 @@ import os
 import re
 import sqlite3
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 import httpx
 
+import db
+
 # Optional: point these at any AdGuard Home instance to use its filter lists as a
 # reputation source. Unset means reputation falls back to the local lists and the
 # structural heuristics only.
 AGH_URL = os.environ.get("TRIVET_ADGUARD_URL", "").rstrip("/")
+AGH_USER = os.environ.get("TRIVET_ADGUARD_USER", "admin")
 AGH_PASSWORD_FILE = os.path.expanduser(
     os.environ.get("TRIVET_ADGUARD_PASSWORD_FILE", "~/.config/trivet/adguard-password"))
 OVERRIDE_FILE = os.path.expanduser("~/.config/trivet/domains.json")
-DB_PATH = os.path.expanduser(os.environ.get("TRIVET_DB", "~/.cache/trivet/cache.db"))
 CACHE_TTL = 7 * 86400          # reputation changes slowly; a week is plenty
+MEM_MAX = 4096
 CHECK_TIMEOUT = 1.2
 
 # categories, ordered by severity; anything not listed is "none"
 CATEGORIES = ("malware", "spam", "suspicious", "ads", "none", "unknown")
-
-# user-defined per-domain ranking rules persisted in SQLite
-RULE_ACTIONS = ("block", "lower", "raise", "pin")
-_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 SPAM_HOST_RE = re.compile(
     r"(best|top|review|guide|cheap|deal)s?\d{4}"
@@ -63,151 +63,27 @@ class Reputation:
         return self.category in ("malware", "spam", "suspicious", "ads")
 
 
-def _harden(path: str) -> None:
-    """Keep the SQLite database and WAL sidecars owner-only (0600)."""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass
-
-
-def _conn() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    _harden(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=3000")
-    conn.executescript("""
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS domain_rep (
             domain     TEXT PRIMARY KEY,
             category   TEXT NOT NULL,
             detail     TEXT NOT NULL,
             source     TEXT NOT NULL,
             checked_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS domain_rules (
-            domain     TEXT PRIMARY KEY,
-            action     TEXT NOT NULL CHECK (action IN ('block', 'lower', 'raise', 'pin')),
-            updated_at REAL NOT NULL
-        );
-    """)
-    _harden(DB_PATH)
-    return conn
+        )""")
 
 
-def normalize_domain(raw: str) -> str:
-    """Normalize a user-submitted domain or URL to a lowercase host without www.
-
-    Strips schemes, paths, query strings, fragments, ports, trailing dots, and
-    leading ``www.``. Raises ``ValueError`` with a user-facing message for invalid
-    hostnames.
-    """
-    text = (raw or "").strip()
-    if not text:
-        raise ValueError("Enter a domain name (for example, example.com).")
-    if any(ord(c) <= 0x20 or ord(c) == 0x7f for c in text):
-        raise ValueError("Invalid domain name: whitespace and control characters are not allowed.")
-    if "://" in text:
-        parts = urlsplit(text)
-        if parts.scheme.lower() not in ("http", "https"):
-            raise ValueError("Invalid domain name: only http/https URLs or bare hostnames are accepted.")
-    elif text.startswith("//"):
-        parts = urlsplit(text)
-    else:
-        parts = urlsplit("http://" + text)
-    if parts.username or parts.password:
-        raise ValueError("Invalid domain name: credentials are not allowed.")
-    try:
-        _ = parts.port
-    except ValueError as exc:
-        raise ValueError("Invalid domain name: malformed port or hostname.") from exc
-    host = (parts.hostname or "").lower().rstrip(".")
-    if host.startswith("www.") and host.count(".") >= 2:
-        host = host[4:]
-    if not host or len(host) > 253 or "." not in host:
-        raise ValueError("Invalid domain name: enter a full domain like example.com.")
-    labels = host.split(".")
-    if any(not _LABEL_RE.match(lbl) for lbl in labels):
-        raise ValueError("Invalid domain name: use letters, numbers, hyphens, and dots only.")
-    if len(labels[-1]) < 2 or labels[-1].isdigit():
-        raise ValueError("Invalid domain name: top-level domain must be at least two letters.")
-    return host
-
-
-def get_domain_rules() -> dict[str, str]:
-    """Return all saved SQLite domain rules as {domain: action}."""
-    try:
-        with _conn() as conn:
-            rows = conn.execute("SELECT domain, action FROM domain_rules").fetchall()
-    except sqlite3.Error:
-        return {}
-    return {domain: action for domain, action in rows if action in RULE_ACTIONS}
-
-
-def list_domain_rules() -> list[dict[str, Any]]:
-    """Return all saved SQLite domain rules with timestamps for UI management."""
-    try:
-        with _conn() as conn:
-            rows = conn.execute(
-                "SELECT domain, action, updated_at FROM domain_rules "
-                "ORDER BY updated_at DESC, domain ASC"
-            ).fetchall()
-    except sqlite3.Error:
-        return []
-    return [{"domain": d, "action": a, "updated_at": float(ts)}
-            for d, a, ts in rows if a in RULE_ACTIONS]
-
-
-def set_domain_rule(raw_domain: str, action: str) -> tuple[str, str | None]:
-    """Persist a domain rule, or delete it when action is 'normal'."""
-    domain = normalize_domain(raw_domain)
-    act = (action or "").strip().lower()
-    if act == "normal":
-        delete_domain_rule(domain)
-        return domain, None
-    if act not in RULE_ACTIONS:
-        raise ValueError("Invalid rule action. Choose block, lower, normal, raise, or pin.")
-    now = time.time()
-    with _conn() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO domain_rules (domain, action, updated_at) VALUES (?, ?, ?)",
-            (domain, act, now),
-        )
-    return domain, act
-
-
-def delete_domain_rule(raw_domain: str) -> str:
-    """Remove any saved SQLite rule for a domain."""
-    domain = normalize_domain(raw_domain)
-    with _conn() as conn:
-        conn.execute("DELETE FROM domain_rules WHERE domain = ?", (domain,))
-    return domain
-
-
-def match_domain_rule_detail(host: str, rules: dict[str, str] | None) -> tuple[str | None, str]:
-    """Return (action, matched_domain) using most-specific host/parent-domain match."""
-    if not host or not rules:
-        return None, ""
-    h = host.lower().strip(".")
-    if h.startswith("www.") and h.count(".") >= 2:
-        h = h[4:]
-    while True:
-        if h in rules:
-            return rules[h], h
-        dot = h.find(".")
-        if dot == -1:
-            return None, ""
-        h = h[dot + 1:]
-
-
-def match_domain_rule(host: str, rules: dict[str, str] | None) -> str | None:
-    """Return the most-specific saved rule action for host, or None."""
-    action, _ = match_domain_rule_detail(host, rules)
-    return action
+def _conn():
+    return db.open_db("domain_rep", _init_schema)
 
 
 SEED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data/domains.json")
+
+
+def _norm_host_str(raw: str) -> str:
+    h = str(raw or "").strip().lower().split("@")[-1].split(":")[0].rstrip(".")
+    return h[4:] if h.startswith("www.") else h
 
 
 def _read_list(path: str) -> dict[str, list[str]]:
@@ -216,7 +92,7 @@ def _read_list(path: str) -> dict[str, list[str]]:
             data = json.load(fh)
     except (OSError, ValueError):
         return {}
-    return {k: [str(d).lower() for d in data.get(k, [])]
+    return {k: [_norm_host_str(d) for d in data.get(k, []) if _norm_host_str(d)]
             for k in ("allow", "spam", "suspicious")}
 
 
@@ -246,13 +122,25 @@ def _filter_names(status: dict) -> dict[int, str]:
 
 class ReputationService:
     def __init__(self) -> None:
-        self._mem: dict[str, Reputation] = {}
+        self._mem: OrderedDict[str, tuple[Reputation, float]] = OrderedDict()
         self._filter_names: dict[int, str] = {}
+
+    def _mem_put(self, domain: str, rep: Reputation, ts: float) -> None:
+        self._mem[domain] = (rep, ts)
+        self._mem.move_to_end(domain)
+        while len(self._mem) > MEM_MAX:
+            self._mem.popitem(last=False)
 
     # ------------------------------------------------------------- cache layer
     def _cached(self, domain: str) -> Reputation | None:
-        if domain in self._mem:
-            return self._mem[domain]
+        now = time.time()
+        hit = self._mem.get(domain)
+        if hit is not None:
+            rep, ts = hit
+            if now - ts <= CACHE_TTL:
+                self._mem.move_to_end(domain)
+                return rep
+            self._mem.pop(domain, None)
         try:
             with _conn() as conn:
                 row = conn.execute(
@@ -260,10 +148,10 @@ class ReputationService:
                     " WHERE domain = ?", (domain,)).fetchone()
         except sqlite3.Error:
             return None
-        if not row or time.time() - row[3] > CACHE_TTL:
+        if not row or now - row[3] > CACHE_TTL:
             return None
         rep = Reputation(domain, row[0], row[1], row[2])
-        self._mem[domain] = rep
+        self._mem_put(domain, rep, row[3])
         return rep
 
     def _store(self, reps: list[Reputation]) -> None:
@@ -279,7 +167,7 @@ class ReputationService:
         except sqlite3.Error:
             pass
         for r in reps:
-            self._mem[r.domain] = r
+            self._mem_put(r.domain, r, now)
 
     # ---------------------------------------------------------------- checking
     def _from_overrides(self, host: str, ov: dict[str, Any]) -> Reputation | None:
@@ -307,8 +195,8 @@ class ReputationService:
         # Path-scoped warez match: never cached in domain_rep, so a single bad URL
         # on a shared host (e.g. github.com, reddit.com) cannot poison the host.
         path = urlsplit(url).path.lower() if url else ""
-        if path and re.search(r"(crack|keygen|activator)", host + path) and re.search(
-                r"(download|free|crack|keygen|activator)", path):
+        if path and re.search(r"\b(crack|keygen|activator)\b", host + " " + path) and re.search(
+                r"\b(download|free|full|patch|serial|torrent)\b", path):
             return Reputation(host, "suspicious", "warez page pattern", "heuristic")
         return None
 
@@ -323,8 +211,9 @@ class ReputationService:
         try:
             r = await client.get(f"{AGH_URL}/control/filtering/check_host",
                                  params={"name": host},
-                                 auth=("admin", password),
+                                 auth=(AGH_USER, password),
                                  timeout=CHECK_TIMEOUT)
+            r.raise_for_status()
             data = r.json()
         except Exception:  # noqa: BLE001 - reputation must never break a search
             return None
@@ -346,9 +235,13 @@ class ReputationService:
         for u in urls:
             if not u:
                 continue
-            host = urlsplit(u).netloc.lower()
+            try:
+                host = (urlsplit(u).hostname or "").lower().rstrip(".")
+            except ValueError:
+                continue
             host = host[4:] if host.startswith("www.") else host
-            sample.setdefault(host, u)
+            if host:
+                sample.setdefault(host, u)
         unique = list(sample)
         out: dict[str, Reputation] = {}
         pending: list[str] = []
@@ -389,10 +282,11 @@ class ReputationService:
 
         async with httpx.AsyncClient() as client:
             try:
-                status = (await client.get(f"{AGH_URL}/control/filtering/status",
-                                           auth=("admin", password),
-                                           timeout=CHECK_TIMEOUT)).json()
-                self._filter_names = _filter_names(status)
+                resp = await client.get(f"{AGH_URL}/control/filtering/status",
+                                        auth=(AGH_USER, password),
+                                        timeout=CHECK_TIMEOUT)
+                resp.raise_for_status()
+                self._filter_names = _filter_names(resp.json())
             except Exception:  # noqa: BLE001
                 self._filter_names = {}
 
