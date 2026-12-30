@@ -41,6 +41,10 @@ CHECK_TIMEOUT = 1.2
 # categories, ordered by severity; anything not listed is "none"
 CATEGORIES = ("malware", "spam", "suspicious", "ads", "none", "unknown")
 
+# user-defined per-domain ranking rules persisted in SQLite
+RULE_ACTIONS = ("block", "lower", "raise", "pin")
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
 SPAM_HOST_RE = re.compile(
     r"(best|top|review|guide|cheap|deal)s?\d{4}"
     r"|\d{4}(best|top|review|guide|deals?)"
@@ -59,11 +63,21 @@ class Reputation:
         return self.category in ("malware", "spam", "suspicious", "ads")
 
 
+def _harden(path: str) -> None:
+    """Keep the SQLite database and WAL sidecars owner-only (0600)."""
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.chmod(path + suffix, 0o600)
+        except OSError:
+            pass
+
+
 def _conn() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=5)
+    _harden(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=2000")
+    conn.execute("PRAGMA busy_timeout=3000")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS domain_rep (
             domain     TEXT PRIMARY KEY,
@@ -72,8 +86,125 @@ def _conn() -> sqlite3.Connection:
             source     TEXT NOT NULL,
             checked_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS domain_rules (
+            domain     TEXT PRIMARY KEY,
+            action     TEXT NOT NULL CHECK (action IN ('block', 'lower', 'raise', 'pin')),
+            updated_at REAL NOT NULL
+        );
     """)
+    _harden(DB_PATH)
     return conn
+
+
+def normalize_domain(raw: str) -> str:
+    """Normalize a user-submitted domain or URL to a lowercase host without www.
+
+    Strips schemes, paths, query strings, fragments, ports, trailing dots, and
+    leading ``www.``. Raises ``ValueError`` with a user-facing message for invalid
+    hostnames.
+    """
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Enter a domain name (for example, example.com).")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7f for c in text):
+        raise ValueError("Invalid domain name: whitespace and control characters are not allowed.")
+    if "://" in text:
+        parts = urlsplit(text)
+        if parts.scheme.lower() not in ("http", "https"):
+            raise ValueError("Invalid domain name: only http/https URLs or bare hostnames are accepted.")
+    elif text.startswith("//"):
+        parts = urlsplit(text)
+    else:
+        parts = urlsplit("http://" + text)
+    if parts.username or parts.password:
+        raise ValueError("Invalid domain name: credentials are not allowed.")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError("Invalid domain name: malformed port or hostname.") from exc
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host.startswith("www.") and host.count(".") >= 2:
+        host = host[4:]
+    if not host or len(host) > 253 or "." not in host:
+        raise ValueError("Invalid domain name: enter a full domain like example.com.")
+    labels = host.split(".")
+    if any(not _LABEL_RE.match(lbl) for lbl in labels):
+        raise ValueError("Invalid domain name: use letters, numbers, hyphens, and dots only.")
+    if len(labels[-1]) < 2 or labels[-1].isdigit():
+        raise ValueError("Invalid domain name: top-level domain must be at least two letters.")
+    return host
+
+
+def get_domain_rules() -> dict[str, str]:
+    """Return all saved SQLite domain rules as {domain: action}."""
+    try:
+        with _conn() as conn:
+            rows = conn.execute("SELECT domain, action FROM domain_rules").fetchall()
+    except sqlite3.Error:
+        return {}
+    return {domain: action for domain, action in rows if action in RULE_ACTIONS}
+
+
+def list_domain_rules() -> list[dict[str, Any]]:
+    """Return all saved SQLite domain rules with timestamps for UI management."""
+    try:
+        with _conn() as conn:
+            rows = conn.execute(
+                "SELECT domain, action, updated_at FROM domain_rules "
+                "ORDER BY updated_at DESC, domain ASC"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [{"domain": d, "action": a, "updated_at": float(ts)}
+            for d, a, ts in rows if a in RULE_ACTIONS]
+
+
+def set_domain_rule(raw_domain: str, action: str) -> tuple[str, str | None]:
+    """Persist a domain rule, or delete it when action is 'normal'."""
+    domain = normalize_domain(raw_domain)
+    act = (action or "").strip().lower()
+    if act == "normal":
+        delete_domain_rule(domain)
+        return domain, None
+    if act not in RULE_ACTIONS:
+        raise ValueError("Invalid rule action. Choose block, lower, normal, raise, or pin.")
+    now = time.time()
+    with _conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO domain_rules (domain, action, updated_at) VALUES (?, ?, ?)",
+            (domain, act, now),
+        )
+    return domain, act
+
+
+def delete_domain_rule(raw_domain: str) -> str:
+    """Remove any saved SQLite rule for a domain."""
+    domain = normalize_domain(raw_domain)
+    with _conn() as conn:
+        conn.execute("DELETE FROM domain_rules WHERE domain = ?", (domain,))
+    return domain
+
+
+def match_domain_rule_detail(host: str, rules: dict[str, str] | None) -> tuple[str | None, str]:
+    """Return (action, matched_domain) using most-specific host/parent-domain match."""
+    if not host or not rules:
+        return None, ""
+    h = host.lower().strip(".")
+    if h.startswith("www.") and h.count(".") >= 2:
+        h = h[4:]
+    while True:
+        if h in rules:
+            return rules[h], h
+        dot = h.find(".")
+        if dot == -1:
+            return None, ""
+        h = h[dot + 1:]
+
+
+def match_domain_rule(host: str, rules: dict[str, str] | None) -> str | None:
+    """Return the most-specific saved rule action for host, or None."""
+    action, _ = match_domain_rule_detail(host, rules)
+    return action
 
 
 SEED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data/domains.json")

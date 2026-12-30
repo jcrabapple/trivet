@@ -1289,3 +1289,289 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
 
     second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
     assert second["sharedhost.example"].category != "suspicious"
+
+
+# --------------------------------------------------------------- domain rules
+def test_domain_rule_normalization_and_sqlite_persistence(env):
+    import sqlite3
+    import stat
+
+    rep = _fresh("reputation")
+    assert rep.normalize_domain("https://WWW.Example.COM:8443/path/to?a=1#frag") == "example.com"
+    assert rep.normalize_domain("www.zdnet.com.") == "zdnet.com"
+    assert rep.normalize_domain("sub.docs.example.co.uk/guide") == "sub.docs.example.co.uk"
+
+    for bad in ("", "   ", "localhost", "not a domain", "javascript:alert(1)",
+                "ftp://example.com", "user@example.com", "127.0.0.1", "-bad.com", "a..b.com"):
+        with pytest.raises(ValueError):
+            rep.normalize_domain(bad)
+
+    dom, act = rep.set_domain_rule("https://www.Example.org/news", "pin")
+    assert (dom, act) == ("example.org", "pin")
+    rep.set_domain_rule("spam.example", "block")
+    rep.set_domain_rule("blog.example.org", "lower")
+
+    rules = rep.get_domain_rules()
+    assert rules == {"example.org": "pin", "spam.example": "block", "blog.example.org": "lower"}
+    # Most-specific domain wins; parent domain matches subdomains.
+    assert rep.match_domain_rule("blog.example.org", rules) == "lower"
+    assert rep.match_domain_rule("docs.example.org", rules) == "pin"
+    assert rep.match_domain_rule("www.spam.example", rules) == "block"
+
+    # Setting to normal removes the rule.
+    assert rep.set_domain_rule("spam.example", "normal") == ("spam.example", None)
+    assert "spam.example" not in rep.get_domain_rules()
+
+    # Database stays in WAL mode with 0600 permissions.
+    db_path = os.environ["TRIVET_DB"]
+    mode = stat.S_IMODE(os.stat(db_path).st_mode)
+    assert mode == 0o600
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    conn.close()
+
+
+def test_domain_rules_ranking_web_news_images_and_override_compat(env):
+    rep = _fresh("reputation")
+    merge_mod = _fresh("merge")
+    ranking = _fresh("ranking")
+    app = _fresh("app")
+
+    def make_hit(domain: str, *, score: float = 1 / 61, published: str = "2026-06-01"):
+        return merge_mod.MergedHit(
+            title="Python async guide",
+            url=f"https://{domain}/python-async",
+            snippet="Clear technical documentation for Python async workflows and tasks.",
+            engines=["brave"],
+            score=score,
+            best_rank=1,
+            published=published,
+            sources=[{"e": "brave", "r": 1}],
+            image_url=f"https://{domain}/img.jpg",
+            thumb_url=f"https://{domain}/thumb.jpg",
+            width=800,
+            height=600,
+        )
+
+    hits = [
+        make_hit("blocked.example", score=3 / 61),
+        make_hit("lowered.example", score=1 / 61),
+        make_hit("normal.example", score=1 / 61),
+        make_hit("raised.example", score=1 / 61),
+        make_hit("pinned.example", score=0.5 / 61),
+    ]
+    rules = {
+        "blocked.example": "block",
+        "lowered.example": "lower",
+        "raised.example": "raise",
+        "pinned.example": "pin",
+    }
+
+    # Web ranking
+    web_ranked = ranking.rank(hits, "python async guide", domain_rules=rules)
+    assert [r.hit.domain for r in web_ranked] == [
+        "pinned.example", "raised.example", "normal.example", "lowered.example"
+    ]
+
+    # News ranking
+    news_ranked = app._order_news(hits, domain_rules=rules)
+    assert [r.hit.domain for r in news_ranked] == [
+        "pinned.example", "raised.example", "normal.example", "lowered.example"
+    ]
+
+    # Image ranking
+    img_ranked = app._order_images(hits, domain_rules=rules)
+    assert [r.hit.domain for r in img_ranked] == [
+        "pinned.example", "raised.example", "normal.example", "lowered.example"
+    ]
+
+    # Compatibility with domains.json overrides when no SQLite rule exists:
+    spam_rep = {"normal.example": rep.Reputation("normal.example", "spam", "local spam list", "list")}
+    no_rule = ranking.rank([make_hit("normal.example")], "python async guide", reputation=spam_rep)
+    assert no_rule[0].features.penalties >= ranking.DEFAULT_CONFIG["penalties"]["spam"]
+    with_raise = ranking.rank([make_hit("normal.example")], "python async guide",
+                              reputation=spam_rep, domain_rules={"normal.example": "raise"})
+    assert with_raise[0].features.penalties == 0.0
+
+
+def test_cached_search_reranks_immediately_and_personalized_bypass(env, monkeypatch):
+    import asyncio
+
+    rep = _fresh("reputation")
+    _fresh("cache")
+    providers = _fresh("providers")
+    app = _fresh("app")
+
+    calls = {"count": 0}
+
+    async def fake_run_specs(specs, query, fetch, opts, results_out, mode="web"):
+        calls["count"] += 1
+        return [providers.EngineResult(
+            name="brave",
+            ok=True,
+            ms=12,
+            hits=[
+                providers.Hit(
+                    title="First Result", url="https://alpha.example/a",
+                    snippet="Helpful guide about rust async programming in depth.",
+                    engine="brave", rank=1,
+                ),
+                providers.Hit(
+                    title="Second Result", url="https://beta.example/b",
+                    snippet="Helpful guide about rust async programming in depth.",
+                    engine="brave", rank=2,
+                ),
+                providers.Hit(
+                    title="Third Result", url="https://gamma.example/c",
+                    snippet="Helpful guide about rust async programming in depth.",
+                    engine="brave", rank=3,
+                ),
+            ],
+        )]
+
+    monkeypatch.setattr(app, "_run_specs", fake_run_specs)
+
+    first = asyncio.run(app.search("rust async", ["brave"], 1, 10, "moderate", "any"))
+    assert calls["count"] == 1
+    assert [h.domain for h in first["window"]] == ["alpha.example", "beta.example", "gamma.example"]
+    assert first["hidden_count"] == 0
+
+    # Save SQLite rules: block alpha.example and pin gamma.example.
+    rep.set_domain_rule("alpha.example", "block")
+    rep.set_domain_rule("gamma.example", "pin")
+
+    # Cached query re-ranks immediately with zero new upstream calls.
+    second = asyncio.run(app.search("rust async", ["brave"], 1, 10, "moderate", "any"))
+    assert calls["count"] == 1
+    assert [h.domain for h in second["window"]] == ["gamma.example", "beta.example"]
+    assert second["hidden_count"] == 1
+
+    # Bypassing personalization restores raw order while keeping rules in SQLite.
+    unpers = asyncio.run(app.search("rust async", ["brave"], 1, 10, "moderate", "any",
+                                    personalized=False))
+    assert calls["count"] == 1
+    assert [h.domain for h in unpers["window"]] == ["alpha.example", "beta.example", "gamma.example"]
+    assert unpers["hidden_count"] == 0
+    assert rep.get_domain_rules() == {"alpha.example": "block", "gamma.example": "pin"}
+
+
+def test_serp_domain_menu_smallweb_badge_and_site_links(env, tmp_path, monkeypatch):
+    rep = _fresh("reputation")
+    smallweb = _fresh("smallweb")
+    merge_mod = _fresh("merge")
+    providers = _fresh("providers")
+    render = _fresh("render")
+
+    sw_file = tmp_path / "smallweb.txt"
+    sw_file.write_text("https://indie.example/feed.xml\n", encoding="utf-8")
+    monkeypatch.setattr(smallweb, "PATH", str(sw_file))
+    smallweb._state["mtime"] = 0.0
+    smallweb._state["domains"] = frozenset()
+
+    hits = [
+        merge_mod.MergedHit(
+            title="Indie Blog Post", url="https://indie.example/post",
+            snippet="Notes from an independent site.", engines=["brave"],
+            image_url="https://indie.example/img.jpg", thumb_url="https://indie.example/img.jpg",
+        ),
+        merge_mod.MergedHit(
+            title="Flagged Site", url="https://ads.example/article",
+            snippet="Some article on an ad host.", engines=["brave"],
+            image_url="https://ads.example/img.jpg", thumb_url="https://ads.example/img.jpg",
+        ),
+    ]
+    reps = {
+        "indie.example": rep.Reputation("indie.example", "none", "", "adguard"),
+        "ads.example": rep.Reputation("ads.example", "ads", "AdGuard DNS filter", "adguard"),
+    }
+    specs = [providers.BY_NAME["brave"]]
+    eng_res = [providers.EngineResult(name="brave", ok=True, ms=10)]
+
+    for mode in ("web", "news", "images"):
+        html = render.results_page(
+            q="android browser", hits=hits, page=1, per=10, total_unique=2,
+            elapsed=0.1, results=eng_res, engines_on={"brave"}, all_engines=specs,
+            time_range="any", ss="moderate", reps=reps, mode=mode,
+            personalized=True, hidden_count=1, domain_rules={"indie.example": "pin"},
+            csrf="tok123", return_path="/search?q=android+browser",
+        )
+        assert '<details class="dommenu"' in html
+        assert "Small Web</span>" in html
+        assert "Small Web: Independent site" in html
+        assert "Small Web: No" in html
+        assert "AdGuard DNS filter" in html
+        assert 'name="csrf" value="tok123"' in html
+        for tier in ("Block", "Lower", "Normal", "Raise", "Pin"):
+            assert f">{tier}</button>" in html
+        assert "More from this site" in html
+        assert "Exclude this site" in html
+        assert "site%3Aindie.example" in html
+        assert "-site%3Aindie.example" in html
+        assert "personalized=0" in html
+        assert "1 result hidden by domain rules" in html
+        assert "/preferences#domain-rules" in html
+
+
+def test_domain_rules_endpoint_csrf_safe_next_and_preferences_ui(env):
+    from fastapi.testclient import TestClient
+
+    rep = _fresh("reputation")
+    _fresh("auth")
+    app = _fresh("app")
+
+    client = TestClient(app.app)
+    # Sign in to establish a session cookie bound to _csrf.
+    login_resp = client.post("/login", data={"user": "admin", "password": "hunter2", "next": "/preferences"},
+                             follow_redirects=False)
+    assert login_resp.status_code == 303
+
+    prefs_resp = client.get("/preferences")
+    assert prefs_resp.status_code == 200
+    assert "Domain rules" in prefs_resp.text
+    import re
+    m = re.search(r'name="csrf" value="([^"]+)"', prefs_resp.text)
+    assert m, "CSRF token missing from /preferences domain rules form"
+    csrf = m.group(1)
+
+    # Missing or invalid CSRF token is rejected with 403 and does not persist.
+    bad_csrf = client.post("/domain-rules", data={
+        "csrf": "wrong-token", "domain": "example.com", "action": "block", "next": "/preferences"
+    }, follow_redirects=False)
+    assert bad_csrf.status_code == 403
+    assert rep.get_domain_rules() == {}
+
+    # Valid CSRF adds a rule and redirects back to /preferences#domain-rules.
+    ok_add = client.post("/domain-rules", data={
+        "csrf": csrf, "domain": "https://www.ZDNet.com/article", "action": "block", "next": "/preferences"
+    }, follow_redirects=False)
+    assert ok_add.status_code == 303
+    assert ok_add.headers["location"].startswith("/preferences?rule_saved=")
+    assert rep.get_domain_rules() == {"zdnet.com": "block"}
+
+    # Preferences page lists saved rules grouped by tier.
+    prefs_after = client.get("/preferences")
+    assert "Blocked (1)" in prefs_after.text
+    assert "zdnet.com" in prefs_after.text
+
+    # Update tier from block -> pin.
+    ok_upd = client.post("/domain-rules", data={
+        "csrf": csrf, "domain": "zdnet.com", "action": "pin", "next": "/preferences"
+    }, follow_redirects=False)
+    assert ok_upd.status_code == 303
+    assert rep.get_domain_rules() == {"zdnet.com": "pin"}
+
+    # Invalid hostname redirects with a clear error message.
+    bad_dom = client.post("/domain-rules", data={
+        "csrf": csrf, "domain": "not a valid host", "action": "block", "next": "/preferences"
+    }, follow_redirects=False)
+    assert bad_dom.status_code == 303
+    assert "rule_error=" in bad_dom.headers["location"]
+
+    # Unsafe external next URL is sanitized to "/".
+    unsafe_next = client.post("/domain-rules", data={
+        "csrf": csrf, "domain": "zdnet.com", "action": "delete", "next": "//evil.example/phish"
+    }, follow_redirects=False)
+    assert unsafe_next.status_code == 303
+    assert unsafe_next.headers["location"] == "/"
+    assert rep.get_domain_rules() == {}
+

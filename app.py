@@ -256,7 +256,10 @@ def _csrf(request: Request) -> str:
     """Token bound to the session, so a cross-site POST cannot add or drop a key."""
     tok = _session(request)
     if not tok:
-        return ""
+        if not (AUTH_USER and AUTH_PASS) and _loopback(BIND_HOST):
+            tok = auth.session_secret()
+        else:
+            return ""
     return hmac.new(tok.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
 
 
@@ -328,13 +331,14 @@ MAX_QUERY = 512
 async def search(query: str, engine_names: list[str], page: int, per: int,
                  ss: str, time_range: str, use_cache: bool = True,
                  ranker: str = "v1", deep_policy: str = "auto",
-                 mode: str = "web") -> dict[str, Any]:
+                 mode: str = "web", personalized: bool = True) -> dict[str, Any]:
     query = query[:MAX_QUERY]
     specs = [BY_NAME[n] for n in engine_names if n in BY_NAME]
     cap = 60 if mode == "images" else 50
     fetch = min(cap, max(per, page * per))
     key = cache.make_key(query, [s.name for s in specs], time_range, ss, fetch,
                          deep_policy, mode=mode)
+    domain_rules = reputation.get_domain_rules() if personalized else {}
 
     if use_cache:
         ttl = cache.NEWS_TTL_SECONDS if mode == "news" else None
@@ -343,9 +347,12 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
         if cached:
             merged, engines = cached
             reps = await reputation.check_domains([h.url for h in merged])
-            ranked = _rank_for_mode(mode, merged, query, ranker, reps)
+            ranked = _rank_for_mode(mode, merged, query, ranker, reps,
+                                    domain_rules=domain_rules)
+            hidden_count = max(0, len(merged) - len(ranked))
             return {"results": engines, "merged": merged, "ranked": ranked,
-                    "reps": reps,
+                    "reps": reps, "domain_rules": domain_rules,
+                    "hidden_count": hidden_count, "personalized": personalized,
                     "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
                     "elapsed": 0.0, "fetch": fetch, "cached_age": hit["age_s"]}
 
@@ -392,63 +399,101 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
 
     stats.record(results)
     reps = await reputation.check_domains([h.url for h in merged])
-    ranked = _rank_for_mode(mode, merged, query, ranker, reps)
+    ranked = _rank_for_mode(mode, merged, query, ranker, reps,
+                            domain_rules=domain_rules)
+    hidden_count = max(0, len(merged) - len(ranked))
     return {"results": results, "merged": merged, "ranked": ranked, "reps": reps,
+            "domain_rules": domain_rules, "hidden_count": hidden_count,
+            "personalized": personalized,
             "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
             "elapsed": elapsed, "fetch": fetch, "cached_age": None}
 
 
-def _order(merged: list, query: str, ranker: str, reps: dict | None = None) -> list:
+def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
+           domain_rules: dict[str, str] | None = None) -> list:
     """Ranker v1 scores features; 'rrf' keeps the raw fusion order for comparison."""
     if ranker == "rrf":
-        ordered = sorted(merged, key=lambda h: (-h.score, h.best_rank))
-        return [ranking.Ranked(hit=h, score=h.score) for h in ordered]
-    return ranking.rank(merged, query, reputation=reps)
+        rules = domain_rules or {}
+        scored = []
+        for h in merged:
+            rule = reputation.match_domain_rule(h.domain, rules)
+            if rule == "block":
+                continue
+            s = h.score
+            if rule == "raise":
+                s += 0.015
+            elif rule == "lower":
+                s -= 0.015
+            scored.append((0 if rule == "pin" else 1, -s, h.best_rank, s, h))
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [ranking.Ranked(hit=h, score=s) for _, _, _, s, h in scored]
+    return ranking.rank(merged, query, reputation=reps, domain_rules=domain_rules)
 
 
 _IMAGE_REP_PENALTY = {"malware": 0.010, "spam": 0.006, "ads": 0.002, "suspicious": 0.002}
 
 
-def _order_images(merged: list, reps: dict | None = None) -> list:
+def _order_images(merged: list, reps: dict | None = None,
+                  domain_rules: dict[str, str] | None = None) -> list:
     """Rank image hits by RRF consensus, demoting flagged hosts and tiny icons."""
     reps = reps or {}
+    rules = domain_rules or {}
     scored = []
     for h in merged:
+        rule = reputation.match_domain_rule(h.domain, rules)
+        if rule == "block":
+            continue
         s = h.score
         rep = reps.get(h.domain)
         if rep is not None and getattr(rep, "flagged", False):
-            s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
+            if not (rule in ("pin", "raise") and getattr(rep, "source", "") == "list"):
+                s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
         if 0 < max(h.width, h.height) < 120:
             s -= 0.004
-        scored.append((s, h))
-    scored.sort(key=lambda pair: (-pair[0], pair[1].best_rank))
-    return [ranking.Ranked(hit=h, score=s) for s, h in scored]
+        if rule == "raise":
+            s += 0.012
+        elif rule == "lower":
+            s -= 0.012
+        scored.append((0 if rule == "pin" else 1, s, h))
+    scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
+    return [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
 
 
-def _order_news(merged: list, reps: dict | None = None) -> list:
+def _order_news(merged: list, reps: dict | None = None,
+                domain_rules: dict[str, str] | None = None) -> list:
     """Blend RRF consensus with a 36h half-life recency curve for news queries."""
     reps = reps or {}
+    rules = domain_rules or {}
     now = time.time()
     scored = []
     for h in merged:
+        rule = reputation.match_domain_rule(h.domain, rules)
+        if rule == "block":
+            continue
         s = h.score
         age = parse_age_hours(h.published, now=now)
         s += 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
         rep = reps.get(h.domain)
         if rep is not None and getattr(rep, "flagged", False):
-            s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
-        scored.append((s, h))
-    scored.sort(key=lambda pair: (-pair[0], pair[1].best_rank))
-    return [ranking.Ranked(hit=h, score=s) for s, h in scored]
+            if not (rule in ("pin", "raise") and getattr(rep, "source", "") == "list"):
+                s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
+        if rule == "raise":
+            s += 0.015
+        elif rule == "lower":
+            s -= 0.015
+        scored.append((0 if rule == "pin" else 1, s, h))
+    scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
+    return [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
 
 
 def _rank_for_mode(mode: str, merged: list, query: str, ranker: str,
-                   reps: dict | None) -> list:
+                   reps: dict | None,
+                   domain_rules: dict[str, str] | None = None) -> list:
     if mode == "images":
-        return _order_images(merged, reps)
+        return _order_images(merged, reps, domain_rules=domain_rules)
     if mode == "news":
-        return _order_news(merged, reps)
-    return _order(merged, query, ranker, reps)
+        return _order_news(merged, reps, domain_rules=domain_rules)
+    return _order(merged, query, ranker, reps, domain_rules=domain_rules)
 
 
 # ------------------------------------------------------------------- routes
@@ -535,10 +580,12 @@ async def search_page(
     tab: str = Query("web"),
     nocache: int = Query(0),
     rank: str = Query("v1"),
+    personalized: int = Query(1),
 ) -> HTMLResponse:
     q = q.strip()
     mode = tab if tab in ("images", "news") else "web"
     theme = _cookie(request, "theme")
+    personalized_on = personalized != 0
     if q and not _rate_ok(_session(request) or _client_ip(request)):
         return HTMLResponse(render.rate_limited(theme), status_code=429,
                             headers={"Retry-After": "60"})
@@ -560,7 +607,8 @@ async def search_page(
 
     search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
                          use_cache=not nocache, ranker=rank,
-                         deep_policy=_cookie(request, "deep", "auto"), mode=mode)
+                         deep_policy=_cookie(request, "deep", "auto"), mode=mode,
+                         personalized=personalized_on)
     if _answer_wanted(request, q, mode, page):
         data, quick_answer = await asyncio.gather(
             search_coro,
@@ -574,14 +622,18 @@ async def search_page(
         feedback.log_impression(impression_id, q, rank, chosen,
                                 data["ranked"][(page - 1) * per_cur: page * per_cur],
                                 start_position=(page - 1) * per_cur + 1)
+    return_path = request.url.path + (("?" + request.url.query) if request.url.query else "")
     return HTMLResponse(render.results_page(
         q=q, hits=data["window"], page=page, per=per_cur,
-        total_unique=len(data["merged"]), elapsed=data["elapsed"],
+        total_unique=len(data["ranked"]), elapsed=data["elapsed"],
         results=data["results"], engines_on=set(chosen), all_engines=pool,
         time_range=time_range, ss=ss_cur, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
-        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer))
+        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
+        personalized=personalized_on, hidden_count=data.get("hidden_count", 0),
+        domain_rules=data.get("domain_rules"), csrf=_csrf(request),
+        return_path=return_path))
 
 
 @app.get("/img")
@@ -667,7 +719,44 @@ async def preferences(request: Request) -> Response:
                                            suggest=_suggest_enabled(request),
                                            answer_engines=_answer_specs(),
                                            answer=_answer_enabled(request),
-                                           answer_engine=_answer_engine(request)))
+                                           answer_engine=_answer_engine(request),
+                                           domain_rules=reputation.list_domain_rules(),
+                                           csrf=_csrf(request),
+                                           rule_saved=params.get("rule_saved", ""),
+                                           rule_error=params.get("rule_error", "")))
+
+
+@app.post("/domain-rules")
+async def domain_rules_post(request: Request) -> Response:
+    if not (AUTH_USER and AUTH_PASS) and not _loopback(BIND_HOST):
+        return Response("Domain rule changes require authentication.",
+                        status_code=403, media_type="text/plain")
+    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    expected = _csrf(request)
+    if not expected or not hmac.compare_digest(form.get("csrf", ""), expected):
+        return Response("Bad or expired form token.",
+                        status_code=403, media_type="text/plain")
+    nxt = _safe_next(form.get("next", "/preferences"))
+    raw_domain = form.get("domain", "")
+    action = form.get("action", "").strip().lower()
+    if action == "delete":
+        action = "normal"
+    from_prefs = nxt == "/preferences" or nxt.startswith("/preferences?")
+    try:
+        domain, saved_action = reputation.set_domain_rule(raw_domain, action)
+    except ValueError as exc:
+        if from_prefs:
+            return RedirectResponse(
+                "/preferences?rule_error=" + quote(str(exc)) + "#domain-rules",
+                status_code=303)
+        return Response(str(exc), status_code=400, media_type="text/plain")
+    if from_prefs:
+        msg = (f"Removed rule for {domain}." if saved_action is None
+               else f"Set {domain} to {saved_action}.")
+        return RedirectResponse(
+            "/preferences?rule_saved=" + quote(msg) + "#domain-rules",
+            status_code=303)
+    return RedirectResponse(nxt, status_code=303)
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
@@ -841,7 +930,8 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
                      tab: str = Query("web"),
                      nocache: int = Query(0),
                      rank: str = Query("v1"),
-                     explain: int = Query(0)) -> JSONResponse:
+                     explain: int = Query(0),
+                     personalized: int = Query(1)) -> JSONResponse:
     if not _rate_ok(_session(request) or _client_ip(request)):
         return JSONResponse({"ok": False, "error": "rate limited"},
                             status_code=429, headers={"Retry-After": "60"})
@@ -856,7 +946,8 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
     ss_cur, _, time_range = _prefs(request, ss, None, time)
     search_coro = search(q, chosen, page, per, ss_cur, time_range,
                          use_cache=not nocache, ranker=rank,
-                         deep_policy=_cookie(request, "deep", "auto"), mode=mode)
+                         deep_policy=_cookie(request, "deep", "auto"), mode=mode,
+                         personalized=personalized != 0)
     if _answer_wanted(request, q, mode, page):
         data, quick_answer = await asyncio.gather(
             search_coro,
@@ -896,7 +987,9 @@ async def api_search(request: Request, q: str = Query(..., min_length=1, max_len
             "ms": quick_answer.ms, "cached_age_s": quick_answer.cached_age,
             "error": quick_answer.error or None,
         } if quick_answer else None),
-        "unique": len(data["merged"]),
+        "unique": len(data["ranked"]),
+        "hidden_count": data.get("hidden_count", 0),
+        "personalized": data.get("personalized", True),
         "raw": sum(len(r.hits) for r in data["results"] if r.ok),
         "consensus": engine_consensus(data["results"]),
         "engines": [{"name": r.name, "ok": r.ok, "count": len(r.hits), "ms": r.ms,

@@ -17,6 +17,8 @@ from _version import __version__ as VERSION
 from merge import MergedHit
 from providers import (BY_NAME, EngineResult, RECOMMENDED, RECOMMENDED_CAVEAT,
                        RECOMMENDED_NOTE, Spec, fmt_news_age)
+import reputation
+import smallweb
 import thumb_proxy
 
 TIME_LABELS = (("any", "Any time"), ("day", "Past day"), ("week", "Past week"),
@@ -166,6 +168,10 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .filters a.on{background:var(--chip);color:var(--fg);font-weight:600;
   border-color:var(--line)}
 .filters .sep{width:1px;height:16px;background:var(--line);margin:0 8px}
+.filters a.pers-toggle{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.filters a.pers-toggle svg{width:13px;height:13px;flex:0 0 auto}
+.status .hidden-note{color:var(--muted);margin-left:4px}
+.status .hidden-note a{color:var(--link)}
 article.res{padding:17px 0 18px;border-bottom:1px solid var(--line)}
 article.res:last-of-type{border-bottom:0}
 .quick{border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));
@@ -190,10 +196,55 @@ article.res:last-of-type{border-bottom:0}
 .qsources ol{margin:6px 0 0;padding-left:22px}
 .qsources li{margin:4px 0;padding-left:2px}
 .qsources .qdomain{color:var(--muted);margin-left:5px}
-.src{display:flex;align-items:baseline;gap:8px;font-size:12px;color:var(--muted);margin-bottom:4px}
+.src{position:relative;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-bottom:4px;flex-wrap:wrap}
 .src .outlet{color:var(--fg);font-weight:500;white-space:nowrap;flex:0 0 auto}
 .src .dom{color:var(--muted);font-weight:500;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .src .date{margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+.sw-badge{display:inline-flex;align-items:center;padding:0 7px;border-radius:99px;
+  border:1px solid var(--line);color:var(--muted);font-size:10.5px;font-weight:500;
+  line-height:1.65;white-space:nowrap;flex:0 0 auto}
+.rule-tag{display:inline-flex;align-items:center;padding:0 6px;border-radius:99px;
+  border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line));
+  color:var(--accent);font-size:10.5px;font-weight:500;line-height:1.6;white-space:nowrap;flex:0 0 auto}
+.rule-tag[data-rule="lower"]{color:#b45309;border-color:color-mix(in srgb,#b45309 38%,var(--line))}
+html[data-theme="dark"] .rule-tag[data-rule="lower"]{color:#e0a458}
+.dommenu{position:relative;display:inline-block;flex:0 0 auto}
+.dommenu > summary.dombtn{list-style:none;display:inline-flex;align-items:center;
+  justify-content:center;width:22px;height:22px;border-radius:6px;color:var(--muted);
+  cursor:pointer;vertical-align:middle}
+.dommenu > summary.dombtn::-webkit-details-marker{display:none}
+.dommenu > summary.dombtn:hover,.dommenu[open] > summary.dombtn{background:var(--chip);color:var(--fg)}
+.dommenu[data-rule="pin"] > summary.dombtn,.dommenu[data-rule="raise"] > summary.dombtn{color:var(--accent)}
+.dommenu[data-rule="lower"] > summary.dombtn{color:#b45309}
+html[data-theme="dark"] .dommenu[data-rule="lower"] > summary.dombtn{color:#e0a458}
+.dommenu > summary.dombtn svg{width:14px;height:14px;display:block}
+.dompop{position:absolute;left:0;top:calc(100% + 6px);z-index:50;width:286px;
+  max-width:calc(100vw - 28px);background:var(--field);border:1px solid var(--line);
+  border-radius:12px;padding:12px 13px;box-shadow:0 12px 30px rgba(0,0,0,.16);
+  color:var(--fg);text-align:left}
+.dompop-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:4px}
+.dompop-host{font-size:12.5px;font-weight:600;color:var(--fg);min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dompop-rep{font-size:11px;color:var(--muted);text-align:right;flex:0 0 auto}
+.dompop-rep.flagged{color:var(--danger);font-weight:500}
+.dompop-meta{font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.45}
+.dompop-lbl{font-size:11px;font-weight:500;color:var(--muted);margin-bottom:5px}
+.dompop-tiers{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;
+  padding:2px;border:1px solid var(--line);border-radius:8px;background:var(--chip);margin:0 0 10px}
+.dompop-tiers button{border:0;background:transparent;color:var(--muted);font:inherit;
+  font-size:11px;font-weight:500;padding:5px 2px;border-radius:6px;cursor:pointer;
+  text-align:center;line-height:1.25}
+.dompop-tiers button:hover{color:var(--fg)}
+.dompop-tiers button.on{background:var(--bg);color:var(--fg);font-weight:600;
+  box-shadow:0 1px 2px rgba(0,0,0,.1)}
+.dompop-acts{border-top:1px solid var(--line);padding-top:7px;display:flex;
+  flex-direction:column;gap:1px}
+.dompop-acts a{display:block;padding:5px 6px;border-radius:6px;font-size:12px;
+  color:var(--fg);text-decoration:none}
+.dompop-acts a:hover{background:var(--chip);text-decoration:none}
+.dompop-foot{margin-top:7px;border-top:1px solid var(--line);padding-top:7px}
+.dompop-foot a{display:block;padding:2px 6px;font-size:11px;color:var(--muted);text-decoration:none}
+.dompop-foot a:hover{color:var(--fg);text-decoration:underline}
 article.res h2{margin:0 0 5px;font-size:20px;font-weight:600;line-height:1.28;letter-spacing:-.005em}
 article.res h2 a{color:var(--link)}
 article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1.55;
@@ -227,7 +278,7 @@ html[data-theme="dark"] .flag[data-cat="suspicious"]{color:#e0a458}
 .ititle{font-size:13px;font-weight:500;line-height:1.35;color:var(--fg);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ititle:hover{color:var(--link)}
-.imeta{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);min-width:0}
+.imeta{position:relative;display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);min-width:0;flex-wrap:wrap}
 .imeta .dom{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .iagree{color:var(--ok);font-weight:600;font-size:11px;flex:0 0 auto}
 .ifull{margin-left:auto;flex:0 0 auto;color:var(--muted);font-size:11px;
@@ -517,7 +568,21 @@ addEventListener('keydown',e=>{{
   if(e.key==='/'&&document.activeElement.tagName!=='INPUT'){{
     const i=document.querySelector('input[type=search]'); if(i){{e.preventDefault();i.focus();i.select();}}
   }}
-  if(e.key==='Escape'){{const i=document.querySelector('input[type=search]'); if(i) i.blur();}}
+  if(e.key==='Escape'){{
+    const i=document.querySelector('input[type=search]'); if(i) i.blur();
+    document.querySelectorAll('details.dommenu[open]').forEach(d=>d.removeAttribute('open'));
+  }}
+}});
+document.addEventListener('toggle',e=>{{
+  const d=e.target;
+  if(d&&d.matches&&d.matches('details.dommenu')&&d.open){{
+    document.querySelectorAll('details.dommenu[open]').forEach(o=>{{if(o!==d)o.removeAttribute('open');}});
+  }}
+}},true);
+document.addEventListener('pointerdown',e=>{{
+  document.querySelectorAll('details.dommenu[open]').forEach(d=>{{
+    if(!d.contains(e.target)) d.removeAttribute('open');
+  }});
 }});
 </script></body></html>"""
 
@@ -560,7 +625,8 @@ def _search_form(q: str, mode: str = "web", suggest: bool = False) -> str:
 </form>"""
 
 
-def _tabs(q: str, time_range: str, ss: str, mode: str = "web") -> str:
+def _tabs(q: str, time_range: str, ss: str, mode: str = "web",
+          personalized: bool = True) -> str:
     """Primary Web / Images mode switcher.
 
     Switching tabs intentionally drops per-tab `engines` and `per` overrides so
@@ -574,6 +640,8 @@ def _tabs(q: str, time_range: str, ss: str, mode: str = "web") -> str:
             params["time"] = time_range
         if ss and ss != "moderate":
             params["ss"] = ss
+        if not personalized:
+            params["personalized"] = "0"
         return "/search?" + urlencode(params)
 
     def link(key: str, label: str) -> str:
@@ -607,7 +675,8 @@ def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
 
 
 def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
-             time_range: str, ss: str, per: int, mode: str = "web") -> str:
+             time_range: str, ss: str, per: int, mode: str = "web",
+             personalized: bool = True) -> str:
     def base(**over):
         params: dict[str, object] = {
             "q": q,
@@ -616,9 +685,10 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
             "time": time_range,
             "ss": ss,
             "per": per,
+            "personalized": "" if personalized else "0",
         }
         params.update(over)
-        return "/search?" + urlencode({k: v for k, v in params.items() if v})
+        return "/search?" + urlencode({k: v for k, v in params.items() if v != "" and v is not None})
 
     times = "".join(
         f'<a class="{"on" if time_range == key else ""}" href="{escape(base(time=key))}">'
@@ -635,16 +705,49 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         chips.append(
             f'<a class="{"on" if on else ""}" href="{escape(base(engines=",".join(sorted(nxt))))}" '
             f'title="{escape(spec.blurb)}">{escape(spec.label)}</a>')
+
+    pers_href = base(personalized="0" if personalized else "")
+    pers_cls = "pers-toggle on" if personalized else "pers-toggle"
+    pers_icon = (
+        '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2.3"><path d="M5 13l4 4L19 7" stroke-linecap="round" '
+        'stroke-linejoin="round"/></svg>'
+        if personalized else
+        '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2"><circle cx="12" cy="12" r="8"/></svg>'
+    )
+    pers_title = ("Personal domain rules are active. Click to view unpersonalized results."
+                  if personalized else
+                  "Personal domain rules are bypassed for this query. Click to re-enable.")
+    pers_link = (f'<a class="{pers_cls}" href="{escape(pers_href)}" '
+                 f'aria-pressed="{"true" if personalized else "false"}" '
+                 f'title="{escape(pers_title)}">{pers_icon}<span>Personalized</span></a>')
     return (f'<div class="filters">'
             f'<div class="fgroup"><span class="lbl">Time</span>'
             f'<div class="strip">{times}</div></div>'
             f'<div class="fgroup"><span class="lbl">Engines</span>'
             f'<div class="strip">{"".join(chips)}</div></div>'
+            f'<span class="sep" aria-hidden="true"></span>'
+            f'<div class="fgroup">{pers_link}</div>'
             f'</div>')
 
 
 FLAG_LABELS = {"malware": "malware / phishing", "spam": "spam",
                "ads": "ad domain", "suspicious": "suspicious"}
+
+RULE_TIERS = (
+    ("block", "Block"),
+    ("lower", "Lower"),
+    ("normal", "Normal"),
+    ("raise", "Raise"),
+    ("pin", "Pin"),
+)
+RULE_GROUP_LABELS = (
+    ("pin", "Pinned"),
+    ("raise", "Raised"),
+    ("lower", "Lowered"),
+    ("block", "Blocked"),
+)
 
 
 def _flag(rep) -> str:
@@ -659,8 +762,124 @@ def _flag(rep) -> str:
             f'{escape(label)}</span>')
 
 
+def _smallweb_badge(is_small: bool) -> str:
+    if not is_small:
+        return ""
+    return ('<span class="sw-badge" title="Independent site on Kagi\'s Small Web list">'
+            'Small Web</span>')
+
+
+def _site_query(q: str, host: str, exclude: bool = False) -> str:
+    cleaned = re.sub(
+        rf"(?:^|\s)-?site:{re.escape(host)}(?=\s|$)",
+        " ",
+        q,
+        flags=re.I,
+    )
+    cleaned = " ".join(cleaned.split())
+    op = f"-site:{host}" if exclude else f"site:{host}"
+    return f"{cleaned} {op}".strip()
+
+
+def _site_action_href(q: str, host: str, *, exclude: bool,
+                      engines_on: set[str] | None, time_range: str,
+                      ss: str, per: int, mode: str, personalized: bool) -> str:
+    params: dict[str, object] = {
+        "q": _site_query(q, host, exclude=exclude),
+        "tab": mode if mode in ("images", "news") else "",
+        "engines": ",".join(sorted(engines_on)) if engines_on else "",
+        "time": time_range if time_range and time_range != "any" else "",
+        "ss": ss if ss and ss != "moderate" else "",
+        "per": per if per else "",
+        "personalized": "" if personalized else "0",
+    }
+    return "/search?" + urlencode({k: v for k, v in params.items() if v != "" and v is not None})
+
+
+def _domain_menu(host: str, *, rep=None, is_small: bool = False,
+                 rule: str | None = None, matched_domain: str = "",
+                 csrf: str = "", return_path: str = "/search",
+                 q: str = "", engines_on: set[str] | None = None,
+                 time_range: str = "any", ss: str = "moderate",
+                 per: int = 10, mode: str = "web",
+                 personalized: bool = True) -> str:
+    if not host:
+        return ""
+    flagged = bool(rep is not None and getattr(rep, "flagged", False))
+    if flagged:
+        rep_status = FLAG_LABELS.get(rep.category, rep.category)
+        rep_detail = rep.detail or rep.source or ""
+    else:
+        rep_status = "No reputation flags"
+        rep_detail = (rep.detail if rep is not None and getattr(rep, "category", "") == "none"
+                      and getattr(rep, "detail", "") else "")
+    meta_bits: list[str] = []
+    if rep_detail:
+        meta_bits.append(f"Reputation: {rep_detail}")
+    meta_bits.append("Small Web: Independent site" if is_small else "Small Web: No")
+    if rule and matched_domain and matched_domain != host:
+        meta_bits.append(f"Rule inherited from {matched_domain}")
+    meta_html = f'<div class="dompop-meta">{escape(" · ".join(meta_bits))}</div>'
+
+    active_tier = rule if rule in ("block", "lower", "raise", "pin") else "normal"
+    tier_buttons = "".join(
+        f'<button type="submit" name="action" value="{val}"'
+        f' class="{"on" if active_tier == val else ""}"'
+        f' aria-pressed="{"true" if active_tier == val else "false"}">{lbl}</button>'
+        for val, lbl in RULE_TIERS
+    )
+    more_href = _site_action_href(
+        q, host, exclude=False, engines_on=engines_on, time_range=time_range,
+        ss=ss, per=per, mode=mode, personalized=personalized)
+    excl_href = _site_action_href(
+        q, host, exclude=True, engines_on=engines_on, time_range=time_range,
+        ss=ss, per=per, mode=mode, personalized=personalized)
+    rule_attr = f' data-rule="{escape(rule)}"' if rule else ""
+    rep_cls = "dompop-rep flagged" if flagged else "dompop-rep"
+    return (
+        f'<details class="dommenu"{rule_attr}>'
+        f'<summary class="dombtn" aria-label="Domain options for {escape(host)}" '
+        f'title="Domain options for {escape(host)}">'
+        f'<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        f'stroke-width="1.8"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" '
+        f'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        f'</summary>'
+        f'<div class="dompop" role="region" aria-label="Domain ranking and actions for {escape(host)}">'
+        f'<div class="dompop-head"><span class="dompop-host">{escape(host)}</span>'
+        f'<span class="{rep_cls}">{escape(rep_status)}</span></div>'
+        f'{meta_html}'
+        f'<div class="dompop-lbl">Domain ranking</div>'
+        f'<form class="dompop-tiers" method="post" action="/domain-rules">'
+        f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
+        f'<input type="hidden" name="domain" value="{escape(host)}">'
+        f'<input type="hidden" name="next" value="{escape(return_path)}">'
+        f'{tier_buttons}'
+        f'</form>'
+        f'<div class="dompop-acts">'
+        f'<a href="{escape(more_href)}">More from this site</a>'
+        f'<a href="{escape(excl_href)}">Exclude this site</a>'
+        f'</div>'
+        f'<div class="dompop-foot">'
+        f'<a href="/preferences#domain-rules">Manage domain rules in Preferences</a>'
+        f'</div>'
+        f'</div></details>'
+    )
+
+
+def _rule_tag(rule: str | None) -> str:
+    labels = {"pin": "Pinned", "raise": "Raised", "lower": "Lowered"}
+    if rule not in labels:
+        return ""
+    return f'<span class="rule-tag" data-rule="{escape(rule)}">{labels[rule]}</span>'
+
+
 def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
-            rep=None, new_tab: bool = False, mode: str = "web") -> str:
+            rep=None, new_tab: bool = False, mode: str = "web",
+            *, domain_rules: dict[str, str] | None = None,
+            csrf: str = "", return_path: str = "/search",
+            q: str = "", engines_on: set[str] | None = None,
+            time_range: str = "any", ss: str = "moderate",
+            per: int = 10, personalized: bool = True) -> str:
     if mode == "news":
         date = escape(fmt_news_age(hit.published)) if hit.published else ""
     else:
@@ -670,6 +889,12 @@ def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
                     f'<span class="dom">{escape(hit.domain)}</span>')
     else:
         src_lead = f'<span class="dom">{escape(hit.domain)}</span>'
+    is_small = smallweb.is_small(hit.domain)
+    rule, matched = reputation.match_domain_rule_detail(hit.domain, domain_rules)
+    menu = _domain_menu(
+        hit.domain, rep=rep, is_small=is_small, rule=rule, matched_domain=matched,
+        csrf=csrf, return_path=return_path, q=q, engines_on=engines_on,
+        time_range=time_range, ss=ss, per=per, mode=mode, personalized=personalized)
     # stable badge order (Spec order), so the same page always renders the same way
     order = {s.name: i for i, s in enumerate(engines.values())}
     names = [engines[e].label for e in sorted(hit.engines, key=lambda n: order.get(n, 99))
@@ -682,7 +907,7 @@ def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
     if len(hit.duplicates) >= 2:
         dupe = f'<div class="dupes">{len(hit.duplicates) + 1} URLs merged</div>'
     return f"""<article class="res">
-  <div class="src">{src_lead}{_flag(rep)}<span class="date">{date}</span></div>
+  <div class="src">{src_lead}{menu}{_smallweb_badge(is_small)}{_rule_tag(rule)}{_flag(rep)}<span class="date">{date}</span></div>
   <h2><a href="{escape(_safe_href(hit.url))}" rel="noopener"{' target="_blank"' if new_tab else ''} data-pos="{position}">{escape(hit.title)}</a></h2>
   {f'<p>{escape(hit.snippet)}</p>' if hit.snippet else ''}
   {provenance}
@@ -691,7 +916,12 @@ def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
 
 
 def _image_result(hit: MergedHit, engines: dict[str, Spec],
-                  rep=None, new_tab: bool = False) -> str:
+                  rep=None, new_tab: bool = False,
+                  *, domain_rules: dict[str, str] | None = None,
+                  csrf: str = "", return_path: str = "/search",
+                  q: str = "", engines_on: set[str] | None = None,
+                  time_range: str = "any", ss: str = "moderate",
+                  per: int = 24, personalized: bool = True) -> str:
     src = thumb_proxy.proxy_path(hit.thumb_url or hit.image_url)
     if not src:
         return ""
@@ -707,6 +937,12 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
     full_href = _safe_href(hit.image_url or hit.url)
     target = ' target="_blank"' if new_tab else ""
     prov_attr = f' title="{escape(prov)}"' if prov else ""
+    is_small = smallweb.is_small(hit.domain)
+    rule, matched = reputation.match_domain_rule_detail(hit.domain, domain_rules)
+    menu = _domain_menu(
+        hit.domain, rep=rep, is_small=is_small, rule=rule, matched_domain=matched,
+        csrf=csrf, return_path=return_path, q=q, engines_on=engines_on,
+        time_range=time_range, ss=ss, per=per, mode="images", personalized=personalized)
     return f"""<figure class="ires"{prov_attr}>
   <a class="ithumb" href="{escape(page_href)}" rel="noopener"{target}>
     <img src="{escape(src)}" alt="{escape(hit.title)}" loading="lazy" decoding="async">
@@ -715,7 +951,7 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
   <figcaption class="icap">
     <a class="ititle" href="{escape(page_href)}" rel="noopener"{target}>{escape(hit.title)}</a>
     <div class="imeta">
-      <span class="dom">{escape(hit.domain)}</span>{_flag(rep)}{agree}
+      <span class="dom">{escape(hit.domain)}</span>{menu}{_smallweb_badge(is_small)}{_rule_tag(rule)}{_flag(rep)}{agree}
       <a class="ifull" href="{escape(full_href)}" target="_blank" rel="noopener"
          aria-label="Open full image from {escape(hit.domain)}">Full</a>
     </div>
@@ -810,7 +1046,12 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  reps: dict | None = None,
                  new_tab: bool = False,
                  mode: str = "web", suggest: bool = False,
-                 quick_answer=None) -> str:
+                 quick_answer=None,
+                 personalized: bool = True,
+                 hidden_count: int = 0,
+                 domain_rules: dict[str, str] | None = None,
+                 csrf: str = "",
+                 return_path: str = "") -> str:
     by_name = {s.name: s for s in all_engines}
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
     ok = [r for r in results if r.ok]
@@ -837,30 +1078,55 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     else:
         unit = "result" if total_unique == 1 else "results"
     count_plain = f"{total_unique:,} {unit}"
+    unpers_url = _page_url(q, page, engines_on, time_range, ss, per, mode, personalized=False)
+    if hidden_count > 0 and personalized:
+        hidden_noun = "result" if hidden_count == 1 else "results"
+        count_html = (f'{count_plain}<span class="hidden-note"> · '
+                      f'{hidden_count:,} {hidden_noun} hidden by domain rules '
+                      f'(<a href="{escape(unpers_url)}">show all</a>)</span>')
+    elif not personalized:
+        count_html = f'{count_plain}<span class="hidden-note"> · unpersonalized</span>'
+    else:
+        count_html = count_plain
     answer_hint = answered
+
+    cur_return = return_path or _page_url(
+        q, page, engines_on, time_range, ss, per, mode, personalized=personalized)
 
     pager_bits = []
     if page > 1:
         pager_bits.append(f"page {page}")
     pager_bits.append(
         f'<a class="refresh" href="'
-        f'{escape(_page_url(q, page, engines_on, time_range, ss, per, mode) + chr(38) + "nocache=1")}" '
+        f'{escape(_page_url(q, page, engines_on, time_range, ss, per, mode, personalized=personalized) + chr(38) + "nocache=1")}" '
         f'title="Search the engines again instead of using the cache">↻ refresh</a>')
     pager_html = f'<span class="pager">{" · ".join(pager_bits)}</span>'
 
     reps = reps or {}
     if mode == "images":
-        tiles = "".join(_image_result(h, by_name, reps.get(h.domain), new_tab)
+        tiles = "".join(_image_result(
+            h, by_name, reps.get(h.domain), new_tab,
+            domain_rules=domain_rules, csrf=csrf, return_path=cur_return,
+            q=q, engines_on=engines_on, time_range=time_range, ss=ss,
+            per=per, personalized=personalized)
                         for h in hits)
         body_hits = f'<div class="igrid">{tiles}</div>' if tiles else ""
     else:
-        body_hits = "".join(_result(h, by_name, (page - 1) * per + i, reps.get(h.domain),
-                                    new_tab, mode=mode)
+        body_hits = "".join(_result(
+            h, by_name, (page - 1) * per + i, reps.get(h.domain),
+            new_tab, mode=mode, domain_rules=domain_rules, csrf=csrf,
+            return_path=cur_return, q=q, engines_on=engines_on,
+            time_range=time_range, ss=ss, per=per, personalized=personalized)
                             for i, h in enumerate(hits, start=1))
     if not body_hits:
         if mode in ("images", "news") and not all_engines:
             body_hits = (f'<div class="none">No {mode}-capable engines are configured. '
                          f'<a href="/settings/keys">Add an API key</a>.</div>')
+        elif hidden_count > 0 and personalized:
+            hidden_noun = "result was" if hidden_count == 1 else "results were"
+            body_hits = (f'<div class="none">All {hidden_count:,} {hidden_noun} hidden by your '
+                         f'domain rules. <a href="{escape(unpers_url)}">Show unpersonalized results</a> '
+                         f'or <a href="/preferences#domain-rules">manage rules</a>.</div>')
         else:
             kind = {"images": "images", "news": "news articles"}.get(mode, "results")
             body_hits = (f'<div class="none">No {kind} for <b>{escape(q)}</b>. '
@@ -874,15 +1140,15 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     if hits or page > 1:
         if page > 1:
             prev_link = (f'<a class="side" rel="prev" href="'
-                         f'{escape(_page_url(q, page - 1, engines_on, time_range, ss, per, mode))}">← Previous</a>')
+                         f'{escape(_page_url(q, page - 1, engines_on, time_range, ss, per, mode, personalized=personalized))}">← Previous</a>')
         for p in range(max(1, page - 2), page + 3):
             if p == page:
                 nums.append(f'<span class="cur">{p}</span>')
             elif p == 1 or p <= page + 2:
-                nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode))}">{p}</a>')
+                nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode, personalized=personalized))}">{p}</a>')
         if len(hits) == per:
             next_link = (f'<a class="side" rel="next" href="'
-                         f'{escape(_page_url(q, page + 1, engines_on, time_range, ss, per, mode))}">Next →</a>')
+                         f'{escape(_page_url(q, page + 1, engines_on, time_range, ss, per, mode, personalized=personalized))}">Next →</a>')
     pages = ([prev_link or '<span class="side gap"></span>'],
              [f'<span class="nums">{"".join(nums)}</span>',
               f'<span class="pos">page {page}</span>'],
@@ -892,11 +1158,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, mode, suggest=suggest)}
   <div class="nav"><a href="/preferences">Preferences</a><a href="/about">About</a><a href="/logout">Log out</a></div>
-</div><div class="wrap">{_tabs(q, time_range, ss, mode)}</div></header>
+</div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized)}</div></header>
 <div class="wrap">
   {_quick_answer(quick_answer, new_tab)}
   <div class="status">
-    <span class="count">{count_plain}</span>
+    <span class="count">{count_html}</span>
     <details class="diag">
       <summary aria-label="Search details: {answer_hint}">{timing}<span class="dtxt">details</span><span class="plus" aria-hidden="true">+</span></summary>
       <div class="diagbody">
@@ -910,7 +1176,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     </details>
   </div>
   {fail_box}
-  {_filters(q, engines_on, all_engines, time_range, ss, per, mode)}
+  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, personalized=personalized)}
   {body_hits}
   <nav class="pages" aria-label="Result pages">{''.join(pages[0] + pages[1] + pages[2])}</nav>
   <footer><span>trivet</span><span>{len(all_engines)} engines available</span>
@@ -956,7 +1222,8 @@ def _human_age(seconds: float) -> str:
     return f"{int(seconds // 86400)}d"
 
 
-def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web") -> str:
+def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web",
+              personalized: bool = True) -> str:
     params: dict[str, object] = {
         "q": q,
         "tab": mode if mode in ("images", "news") else "",
@@ -965,8 +1232,9 @@ def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web") -> st
         "time": time_range,
         "ss": ss,
         "per": per,
+        "personalized": "" if personalized else "0",
     }
-    return "/search?" + urlencode({k: v for k, v in params.items() if v})
+    return "/search?" + urlencode({k: v for k, v in params.items() if v != "" and v is not None})
 
 
 def login(next_path: str = "/", error: str = "") -> str:
@@ -1226,11 +1494,94 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
     return layout("Ranking debug", body, "").replace("</style>", extra + "</style>")
 
 
+def _domain_rules_section(domain_rules: list[dict], csrf: str,
+                          rule_saved: str = "", rule_error: str = "") -> str:
+    msg = ""
+    if rule_error:
+        msg = f'<p class="drule-err">{escape(rule_error)}</p>'
+    elif rule_saved:
+        msg = f'<p class="drule-ok">{escape(rule_saved)}</p>'
+
+    grouped: dict[str, list[dict]] = {k: [] for k, _ in RULE_GROUP_LABELS}
+    for row in domain_rules:
+        act = row.get("action", "")
+        if act in grouped:
+            grouped[act].append(row)
+
+    groups_html = []
+    for key, label in RULE_GROUP_LABELS:
+        items = grouped[key]
+        if not items:
+            continue
+        rows = []
+        for item in items:
+            dom = item["domain"]
+            opts = "".join(
+                f'<option value="{k}"{" selected" if k == key else ""}>{lbl}</option>'
+                for k, lbl in (("pin", "Pin"), ("raise", "Raise"),
+                               ("lower", "Lower"), ("block", "Block"))
+            )
+            rows.append(
+                f'<div class="drule-row">'
+                f'<span class="drule-dom">{escape(dom)}</span>'
+                f'<div class="drule-acts">'
+                f'<form class="drule-upd" method="post" action="/domain-rules">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
+                f'<input type="hidden" name="domain" value="{escape(dom)}">'
+                f'<input type="hidden" name="next" value="/preferences">'
+                f'<select name="action" aria-label="Rule for {escape(dom)}">{opts}</select>'
+                f'<button type="submit" class="drule-btn">Update</button>'
+                f'</form>'
+                f'<form class="drule-rm" method="post" action="/domain-rules">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
+                f'<input type="hidden" name="domain" value="{escape(dom)}">'
+                f'<input type="hidden" name="action" value="delete">'
+                f'<input type="hidden" name="next" value="/preferences">'
+                f'<button type="submit" class="drule-del">Remove</button>'
+                f'</form>'
+                f'</div></div>'
+            )
+        groups_html.append(
+            f'<div class="drule-group">'
+            f'<h3 class="egt">{escape(label)} ({len(items)})</h3>'
+            f'{"".join(rows)}</div>'
+        )
+    if not groups_html:
+        list_html = ('<p class="drule-empty">No domain rules saved yet. Add a domain above '
+                     'or use the shield menu on any search result.</p>')
+    else:
+        list_html = "".join(groups_html)
+
+    return f"""<section id="domain-rules" class="prefs drules">
+  <fieldset><legend>Domain rules</legend>
+    <p class="drule-intro">Pin, raise, lower, or block domains across web, news, and image results. Rules apply immediately to cached queries.</p>
+    {msg}
+    <form class="drule-add" method="post" action="/domain-rules">
+      <input type="hidden" name="csrf" value="{escape(csrf)}">
+      <input type="hidden" name="next" value="/preferences">
+      <input type="text" name="domain" placeholder="example.com" aria-label="Domain name" required>
+      <select name="action" aria-label="Rule action">
+        <option value="pin">Pin</option>
+        <option value="raise">Raise</option>
+        <option value="lower">Lower</option>
+        <option value="block" selected>Block</option>
+      </select>
+      <button type="submit">Save rule</button>
+    </form>
+    {list_html}
+  </fieldset>
+</section>"""
+
+
 def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
                 per: int, q: str = "", new_tab: bool = False,
                 deep: str = "auto", serper_available: bool = False,
                 suggest: bool = False, answer_engines: list[Spec] | None = None,
-                answer: bool = False, answer_engine: str = "") -> str:
+                answer: bool = False, answer_engine: str = "",
+                domain_rules: list[dict] | None = None,
+                csrf: str = "",
+                rule_saved: str = "",
+                rule_error: str = "") -> str:
     def _group(specs: list[Spec]) -> str:
         out = []
         for spec in specs:
@@ -1306,9 +1657,11 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   </fieldset>
   <button type="submit">Save preferences</button>
 </form>
+{_domain_rules_section(domain_rules or [], csrf, rule_saved=rule_saved, rule_error=rule_error)}
+<div class="prefs" style="margin-top:0">
 <p style="margin-top:14px;font-size:13px"><a href="/settings/keys">API keys →</a>
   <span class="sub" style="display:inline">encrypted at rest, write-only</span></p>
-</div>"""
+</div></div>"""
     extra = """
 .prefs .suggest-pref{flex-wrap:wrap}
 .prefs .suggest-pref .sub{flex:1 1 auto;text-align:right}
@@ -1344,11 +1697,40 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   border-radius:7px;padding-left:6px;margin-left:-6px}
 /* on a phone the icon sits after the heading text, so a tip pinned to it would run
    off the right edge: drop the anchor to the whole heading and let the tip span it */
+.drules{margin-top:18px;margin-bottom:20px}
+.drule-intro{margin:2px 0 12px;font-size:12.5px;color:var(--muted);line-height:1.45}
+.drule-add{display:flex;gap:8px;align-items:center;margin-bottom:14px}
+.drule-add input[type="text"]{flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;
+  background:var(--field);color:var(--fg);padding:8px 10px;font:inherit;font-size:13.5px}
+.drule-add select,.drule-upd select{border:1px solid var(--line);border-radius:8px;
+  background:var(--field);color:var(--fg);padding:7px 8px;font:inherit;font-size:13px}
+.drule-add button{flex:0 0 auto;padding:8px 14px;font-size:13px}
+.drule-group{margin-top:12px}
+.drule-row{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:8px 0;border-top:1px solid var(--line)}
+.drule-dom{font-size:13.5px;font-weight:500;color:var(--fg);min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.drule-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.drule-upd,.drule-rm{display:inline-flex;align-items:center;gap:6px;margin:0}
+.drules button.drule-btn,.drules button.drule-del{background:var(--chip);color:var(--fg);
+  border:1px solid var(--line);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:500;width:auto}
+.drules button.drule-del{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 40%,transparent)}
+html[data-theme="dark"] .drules button.drule-btn{color:var(--fg)}
+html[data-theme="dark"] .drules button.drule-del{color:var(--danger)}
+.drule-empty{margin:8px 0 2px;font-size:12.5px;color:var(--muted)}
+.drule-ok{margin:0 0 12px;padding:8px 11px;border-left:2px solid var(--accent);
+  border-radius:0 8px 8px 0;background:color-mix(in srgb,var(--accent) 8%,transparent);font-size:12.5px}
+.drule-err{margin:0 0 12px;padding:8px 11px;border-left:2px solid var(--danger);
+  border-radius:0 8px 8px 0;background:color-mix(in srgb,var(--danger) 10%,transparent);
+  color:var(--danger);font-size:12.5px}
 @media (max-width:640px){
   .prefs select{max-width:52vw}
   .prefs label{flex-wrap:wrap}
   .help{position:static}
   .help .tip{left:0;right:0;width:auto;max-width:none}
+  .drule-add{flex-wrap:wrap}
+  .drule-add input[type="text"]{flex:1 1 100%}
+  .drule-row{flex-wrap:wrap}
 }
 """
     return layout("Preferences · trivet", body, theme).replace("</style>", extra + "</style>")

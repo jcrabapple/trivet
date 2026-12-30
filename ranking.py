@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 
 import providers
 import quality
+import reputation as rep_mod
 import smallweb
 
 CONFIG_PATH = os.path.expanduser("~/.config/trivet/ranking.json")
@@ -70,6 +71,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "fresh_half_life_days": 240,
     "diversify_max_per_domain": 2,
+    "domain_rules": {
+        "raise": 0.30,
+        "lower": -0.30,
+    },
     # Per-engine trust multiplier applied when computing weighted RRF from
     # hit.sources (so weight updates apply immediately even to cached queries).
     # Bounded to a modest range so 2-engine consensus always beats a single #1.
@@ -289,6 +294,7 @@ class Features:
     published_days: int | None = None
     intent: str = "general"
     reputation: str = "none"
+    domain_rule: str = ""
     seo: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
@@ -622,7 +628,8 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
               max_rrf: float, cfg: dict[str, Any], rep: Any = None,
               *, multi_engine_pool: bool = True,
               pool_engines: int = 4,
-              hit_rrf: float | None = None) -> Ranked:
+              hit_rrf: float | None = None,
+              domain_rule: str | None = None) -> Ranked:
     w = cfg["weights"]
     pen = cfg["penalties"]
     choice = is_choice_query(query, terms)
@@ -657,8 +664,14 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
         f.seo = seo.penalty
         f.penalties += pen.get("seo_listicle", 0.0) * seo.penalty
     if rep is not None and getattr(rep, "category", "none") in pen:
-        f.penalties += pen[rep.category]
+        # When no SQLite rule exists (or the user lowered the host), seed/local
+        # overrides and reputation flags apply normally; explicit pin/raise wins
+        # over local domains.json list penalties.
+        if not (domain_rule in ("pin", "raise") and getattr(rep, "source", "") == "list"):
+            f.penalties += pen[rep.category]
         f.reputation = rep.category
+    if domain_rule:
+        f.domain_rule = domain_rule
 
     now_dt = datetime.now(timezone.utc)
     current_year = now_dt.year
@@ -713,6 +726,11 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
     else:
         fresh_weight = w["fresh"] * 0.2
 
+    rule_adj = 0.0
+    if domain_rule in ("raise", "lower"):
+        rule_cfg = cfg.get("domain_rules") or DEFAULT_CONFIG["domain_rules"]
+        rule_adj = float(rule_cfg.get(domain_rule, 0.0))
+
     score = (w["rrf"] * f.rrf
              + w["rank"] * f.rank
              + w["agree"] * f.agree
@@ -721,6 +739,7 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
              + w["domain"] * f.domain
              + fresh_weight * f.fresh
              + w["quality"] * f.quality
+             + rule_adj
              - f.penalties)
     return Ranked(hit=hit, score=score, features=f)
 
@@ -748,24 +767,39 @@ def diversify(ranked: list[Ranked], max_per_domain: int) -> list[Ranked]:
 
 def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
          diversify_results: bool = True,
-         reputation: dict[str, Any] | None = None) -> list[Ranked]:
+         reputation: dict[str, Any] | None = None,
+         domain_rules: dict[str, str] | None = None) -> list[Ranked]:
     cfg = config or load_config()
     terms = query_terms(query)
     intent = detect_intent(query)
     reputation = reputation or {}
+    rules = domain_rules or {}
     engine_weights = cfg.get("engine_weights") or {}
-    rrfs = [_weighted_rrf(h, engine_weights) for h in hits]
+    kept_hits: list[Any] = []
+    kept_rules: list[str | None] = []
+    for h in hits:
+        rule = rep_mod.match_domain_rule(host_of(h.url), rules)
+        if rule == "block":
+            continue
+        kept_hits.append(h)
+        kept_rules.append(rule)
+    rrfs = [_weighted_rrf(h, engine_weights) for h in kept_hits]
     max_rrf = max(rrfs, default=0.0)
-    pool_names = {s.get("e") for h in hits
+    pool_names = {s.get("e") for h in kept_hits
                   for s in (getattr(h, "sources", []) or []) if s.get("e")}
     pool_engines = len(pool_names) if pool_names else 4
-    multi_pool = any(len(getattr(h, "sources", []) or []) >= 2 for h in hits)
+    multi_pool = any(len(getattr(h, "sources", []) or []) >= 2 for h in kept_hits)
     scored = [score_hit(h, query, terms, intent, max_rrf, cfg,
                         rep=reputation.get(h.domain),
                         multi_engine_pool=multi_pool,
                         pool_engines=pool_engines,
-                        hit_rrf=rrf) for h, rrf in zip(hits, rrfs)]
-    scored.sort(key=lambda r: -r.score)
+                        hit_rrf=rrf,
+                        domain_rule=rule)
+              for h, rrf, rule in zip(kept_hits, rrfs, kept_rules)]
+    scored.sort(key=lambda r: (0 if r.features.domain_rule == "pin" else 1, -r.score))
     if diversify_results:
-        scored = diversify(scored, int(cfg["diversify_max_per_domain"]))
+        max_per = int(cfg["diversify_max_per_domain"])
+        pinned = [r for r in scored if r.features.domain_rule == "pin"]
+        rest = [r for r in scored if r.features.domain_rule != "pin"]
+        scored = diversify(pinned, max_per) + diversify(rest, max_per)
     return scored
