@@ -172,7 +172,7 @@ async def require_auth(request: Request, call_next):
     beacon should get a clean failure, not an HTML login page.
     """
     path = request.url.path
-    if not (AUTH_USER and AUTH_PASS) or path in PUBLIC_PATHS:
+    if not (AUTH_USER and AUTH_PASS) or path in PUBLIC_PATHS or path.startswith("/static/"):
         return await call_next(request)
     sess_user = auth.verify_token(_session(request))
     if sess_user is not None and hmac.compare_digest(sess_user, AUTH_USER):
@@ -205,14 +205,13 @@ async def require_auth(request: Request, call_next):
 async def security_headers(request: Request, call_next):
     """Registered after require_auth, so it also wraps redirects and 401s.
 
-    The page has one inline <style> and one inline <script> and loads nothing
-    external, so a strict policy costs nothing. `unsafe-inline` is required by the
-    inline beacon; frame-ancestors, base-uri and form-action still bite.
+    The page loads self-hosted content-hashed static CSS/JS plus small page-specific
+    inline styles and confirmation handlers, and loads nothing external.
     """
     response = await call_next(request)
     response.headers.setdefault(
         "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
         "base-uri 'none'; frame-ancestors 'none'")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -319,7 +318,7 @@ def _auth_enabled() -> bool:
 
 
 def _has_keyed_engine() -> bool:
-    return any(key_for(s, ENV) for s in SPECS)
+    return providers.has_configured_keys(ENV)
 
 
 def _is_authenticated_request(request: Request) -> bool:
@@ -420,7 +419,9 @@ def _local_csrf_enabled() -> bool:
 
 
 def _sign_local_csrf(nonce: str) -> str:
-    return hmac.new(_LOCAL_CSRF_SECRET, f"tv-csrf:{nonce}".encode(), "sha256").hexdigest()[:32]
+    sec = auth.session_secret()
+    key = (b"trivet-local-csrf:" + sec.encode()) if sec else _LOCAL_CSRF_SECRET
+    return hmac.new(key, f"tv-csrf:{nonce}".encode(), "sha256").hexdigest()[:32]
 
 
 def _issue_local_csrf() -> str:
@@ -1378,31 +1379,20 @@ async def preferences_post(request: Request) -> Response:
 
 def _key_status() -> dict[str, dict[str, Any]]:
     """Combine SQLite metadata with effective active key sources (last 4 chars only)."""
-    db_status = secrets_store.status()
-    env, sources = load_env_with_sources()
-    combined: dict[str, dict[str, Any]] = {}
-    all_keys = {name for spec in SPECS for name in spec.env} | set(db_status)
-    for name in all_keys:
-        db_info = db_status.get(name)
-        val = env.get(name, "")
-        src = sources.get(name, "")
-        if val and src:
-            entry: dict[str, Any] = {
-                "last4": val[-4:],
-                "source": src,
-                "stored": db_info is not None,
-                "readable": db_info.get("readable", True) if db_info is not None else True,
-            }
-            if db_info is not None:
-                entry["updated_at"] = db_info["updated_at"]
-            combined[name] = entry
-        elif db_info is not None:
-            entry = dict(db_info)
-            entry["source"] = "saved"
-            entry["stored"] = True
-            entry["readable"] = db_info.get("readable", False)
-            combined[name] = entry
-    return combined
+    return providers.key_metadata()
+
+
+def _format_key_test_error(label: str, error: str | None) -> str:
+    err = (error or "").strip()
+    if err in ("HTTP 401", "HTTP 403"):
+        return f"{label} test failed: {err} — check API key."
+    if err == "HTTP 429":
+        return f"{label} test failed: HTTP 429 — rate limited, try again shortly."
+    if err == "timeout":
+        return f"{label} test failed: timed out — provider did not respond in time."
+    if err == "no key":
+        return f"{label} test failed: no API key configured."
+    return f"{label} test failed: {err or 'unknown error'}."
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
@@ -1420,7 +1410,20 @@ async def keys_get(
     elif saved:
         message = f"Saved {saved}. The engine is available now."
     elif removed:
-        message = f"Removed {removed} from saved keys."
+        _, active_sources = load_env_with_sources()
+        active_src = active_sources.get(removed, "")
+        if active_src == "env":
+            message = (
+                f"Removed {removed} from saved keys. "
+                "The environment variable key remains active."
+            )
+        elif active_src:
+            message = (
+                f"Removed {removed} from saved keys. "
+                f"A key from {active_src} remains active."
+            )
+        else:
+            message = f"Removed {removed} from saved keys."
         message_kind = "removed"
     elif error:
         message = error
@@ -1491,7 +1494,7 @@ async def keys_post(request: Request) -> Response:
                 msg = f"{spec.label}: OK ({res.ms}ms, {len(res.hits)} result{'s' if len(res.hits) != 1 else ''})"
                 return RedirectResponse("/settings/keys?tested=" + quote(msg), status_code=303)
             return RedirectResponse(
-                "/settings/keys?error=" + quote(f"{spec.label}: test failed ({res.error or 'unknown error'})"),
+                "/settings/keys?error=" + quote(_format_key_test_error(spec.label, res.error)),
                 status_code=303)
         if action == "delete":
             secrets_store.delete(key)
@@ -1611,6 +1614,38 @@ async def opensearch(request: Request) -> Response:
 @app.get("/favicon.svg")
 async def favicon() -> Response:
     return Response(render.FAVICON, media_type="image/svg+xml")
+
+
+STATIC_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    for raw in if_none_match.split(","):
+        tag = raw.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
+@app.get("/static/{name}")
+async def static_asset(name: str, request: Request) -> Response:
+    asset = render.STATIC_ASSETS.get(name)
+    if asset is None:
+        return Response("Not Found", status_code=404, media_type="text/plain")
+    body, media_type, etag = asset
+    headers = {
+        "Cache-Control": STATIC_CACHE_CONTROL,
+        "ETag": etag,
+    }
+    if _etag_matches(request.headers.get("if-none-match", ""), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type=media_type, headers=headers)
 
 
 @app.post("/domains/action")

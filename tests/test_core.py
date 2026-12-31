@@ -2199,9 +2199,9 @@ def test_domains_and_capsules_routes_csrf_and_immediate_cache_effect(env, monkey
     app_mod.ENV = {"BRAVE_API_KEY": "k1", "SERPER_API_KEY": "k2"}
     r3 = client.get("/search?q=python+testing&engines=brave&engines=serper&time=week")
     assert r3.status_code == 200
-    assert 'aria-label="Capsule filter: All web"' in r3.text
-    assert 'aria-label="Time filter: Past week"' in r3.text
-    assert 'aria-label="Engines filter: All (2)"' in r3.text
+    assert '<summary><span class="fdd-lbl">Capsule</span> <span class="fdd-val">All web</span>' in r3.text
+    assert '<summary><span class="fdd-lbl">Time</span> <span class="fdd-val">Past week</span>' in r3.text
+    assert '<summary><span class="fdd-lbl">Engines</span> <span class="fdd-val">All (2)</span>' in r3.text
     assert 'class="fdd-form"' in r3.text
 
 
@@ -3042,7 +3042,7 @@ def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypat
     assert "Portrait Photo" not in r_wide.text
     assert "Tiny Icon" not in r_wide.text
     assert '<dialog id="ipreview"' in r_wide.text
-    assert 'aria-label="Image size filter: Wide"' in r_wide.text
+    assert '<summary><span class="fdd-lbl">Size</span> <span class="fdd-val">Wide</span>' in r_wide.text
     assert "size=wide" in r_wide.text
 
     r_port = client.get("/search?q=mountains&tab=images&size=portrait")
@@ -3379,7 +3379,7 @@ def test_pr4_pr8_results_layout_pagination_and_empty_recovery(env, monkeypatch):
         engines_on={"brave", "serper"}, all_engines=specs, time_range="week",
         ss="moderate", error="Top notice",
     )
-    assert "<main class=\"wrap\">" in html
+    assert '<main id="main" class="wrap" tabindex="-1">' in html
     header_end = html.index("</header>")
     assert 'role="alert">Top notice</div>' in html[header_end:]
     assert 'rel="next"' not in html
@@ -4814,3 +4814,777 @@ def test_stats_feedback_queries_domain_report_once(env, monkeypatch):
     assert "other.example" in resp.text
     aff = app_mod.feedback.domain_affinity()
     assert f"+{aff['fav.example']:.3f}" in resp.text or f"{aff['fav.example']:.3f}" in resp.text
+
+
+def test_render_shared_helpers():
+    import render
+    from providers import BY_NAME
+
+    # _top_header: brand markup, search form state, active nav link, and optional logout
+    hdr = render._top_header("/stats", auth_enabled=False, q="rust", suggest=True)
+    assert hdr.startswith('<header class="top"><div class="wrap inner">')
+    assert hdr.endswith("</div></header>")
+    assert render._BRAND in hdr
+    assert 'value="rust"' in hdr
+    assert 'data-suggest="1"' in hdr
+    assert '<a class="on" aria-current="page" href="/stats">Engine stats</a>' in hdr
+    assert "/logout" not in hdr
+
+    hdr_auth = render._top_header("/preferences", auth_enabled=True, q="", suggest=False)
+    assert '<a class="on" aria-current="page" href="/preferences">Preferences</a>' in hdr_auth
+    assert '<a href="/logout">Log out</a>' in hdr_auth
+    assert 'data-suggest="1"' not in hdr_auth
+
+    # _provenance_labels: stable Spec order and unknown engine filtering
+    specs = list(BY_NAME.values())[:3]
+    engines = {s.name: s for s in specs}
+    labels = render._provenance_labels([specs[2].name, "missing_engine", specs[0].name], engines)
+    assert labels == [specs[0].label, specs[2].label]
+    assert render._provenance_labels(["unknown_only"], engines) == []
+    assert render._provenance_labels([], engines) == []
+
+    # _search_url: parameter ordering, truthy filtering, mode-gating, and overrides
+    url_web = render._search_url(
+        "python", {"exa", "brave"}, "week", "moderate", 10, "web",
+        page=2, capsule="indie", img_size="large", web_override=True, personalized=False,
+    )
+    assert url_web == (
+        "/search?q=python&capsule=indie&page=2&engines=brave%2Cexa"
+        "&time=week&ss=moderate&per=10&web=1&personalized=0"
+    )
+
+    # Falsy page is omitted; images mode includes tab & size and drops capsule
+    url_img = render._search_url(
+        "cats", {"brave"}, "any", "strict", 24, "images",
+        page=None, capsule="indie", img_size="wide",
+    )
+    assert url_img == "/search?q=cats&tab=images&size=wide&engines=brave&time=any&ss=strict&per=24"
+
+    # Overrides can replace values, drop keys with falsy values, and append extra params
+    url_over = render._search_url(
+        "cats", {"brave"}, "day", "moderate", 10, "web",
+        page=0, capsule="indie", time="", engines="exa", nocache=1,
+    )
+    assert url_over == "/search?q=cats&capsule=indie&engines=exa&ss=moderate&per=10&nocache=1"
+
+
+def test_search_filter_aria_pagination_and_inline_script():
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from types import SimpleNamespace
+    import render
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult
+
+    specs = [BY_NAME["brave"], BY_NAME["serper"]]
+    caps = [
+        SimpleNamespace(slug="docs", name="Docs", description="Official docs", time_range=""),
+        SimpleNamespace(slug="news-cap", name="Fresh", description="Recent", time_range="week"),
+    ]
+    hits = [MergedHit(title=f"R{i}", url=f"https://ex.test/{i}", snippet="s",
+                      engines=["brave"], score=1.0, best_rank=i) for i in range(10)]
+
+    # Web tab with capsule, time, pagination, and Personalized active
+    web_html = render.results_page(
+        q="python", hits=hits, page=2, per=10, total_unique=30, elapsed=0.2,
+        results=[EngineResult("brave", True, ms=120)],
+        engines_on={"brave", "serper"}, all_engines=specs, time_range="week",
+        ss="strict", capsule=caps[0], all_capsules=caps,
+        web_override=True, user_rules={"ex.test": "raise"}, personalized=True,
+    )
+    # No mismatched aria-label on filter <summary> triggers, and space separates label/value
+    fdd_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', web_html)
+    assert len(fdd_summaries) == 3
+    for attrs, inner in fdd_summaries:
+        assert "aria-label=" not in attrs
+        assert '</span> <span class="fdd-val">' in inner
+
+    # Active capsule and time links expose aria-current="true" and aria-hidden checkmarks
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;capsule=docs' in web_html
+    assert '<span>Docs</span><span aria-hidden="true">✓</span></a>' in web_html
+    assert 'class="" href="/search?q=python&amp;engines=brave%2Cserper&amp;time=week' in web_html
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;capsule=docs&amp;engines=brave%2Cserper&amp;time=week' in web_html
+    assert '<span>Past week</span><span aria-hidden="true">✓</span></a>' in web_html
+
+    # Pagination active page has aria-current="page"
+    assert '<span class="cur" aria-current="page">2</span>' in web_html
+
+    # Personalized toggle is a GET form with button[aria-pressed] preserving query parameters
+    assert '<a class="pers-toggle' not in web_html
+    pers_m = re.search(r'<form class="pers-form" method="get" action="/search">(.*?)</form>', web_html)
+    assert pers_m is not None
+    pers_form = pers_m.group(1)
+    assert '<button type="submit" class="pers-toggle on" aria-pressed="true"' in pers_form
+    for name, val in [
+        ("q", "python"),
+        ("capsule", "docs"),
+        ("engines", "brave,serper"),
+        ("time", "week"),
+        ("ss", "strict"),
+        ("per", "10"),
+        ("web", "1"),
+        ("personalized", "0"),
+    ]:
+        assert f'<input type="hidden" name="{name}" value="{val}">' in pers_form
+
+    # Personalized Off form omits personalized=0 so submitting re-enables personalization
+    unpers_html = render.results_page(
+        q="python", hits=hits, page=1, per=10, total_unique=10, elapsed=0.1,
+        results=[EngineResult("brave", True, ms=100)],
+        engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        mode="images", img_size="wide", personalized=False,
+    )
+    img_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', unpers_html)
+    assert len(img_summaries) == 3  # Time, Size, Engines
+    for attrs, inner in img_summaries:
+        assert "aria-label=" not in attrs
+        assert '</span> <span class="fdd-val">' in inner
+    assert '<span>Wide</span><span aria-hidden="true">✓</span></a>' in unpers_html
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;tab=images&amp;size=wide' in unpers_html
+
+    unpers_m = re.search(r'<form class="pers-form" method="get" action="/search">(.*?)</form>', unpers_html)
+    assert unpers_m is not None
+    unpers_form = unpers_m.group(1)
+    assert '<button type="submit" class="pers-toggle is-off" aria-pressed="false"' in unpers_form
+    assert 'name="tab" value="images"' in unpers_form
+    assert 'name="size" value="wide"' in unpers_form
+    assert 'name="personalized"' not in unpers_form
+
+    # Static app script is linked with defer, keeps literal newlines, and returns focus on Escape
+    assert f'<script src="{render.APP_JS_URL}" defer></script>' in web_html
+    assert r"paras.join('\n\n')" in render.APP_JS
+    assert "d.contains(active)" in render.APP_JS
+    if shutil.which("node"):
+        for idx, script in enumerate((render.AUTOSUGGEST_JS, render.APP_JS)):
+            with tempfile.NamedTemporaryFile("w", suffix=f"_{idx}.js", delete=True) as f:
+                f.write(script)
+                f.flush()
+                proc = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
+                assert proc.returncode == 0, f"script[{idx}] failed node --check: {proc.stderr}"
+
+
+def test_serp_keyboard_navigation_and_help_overlay(env):
+    from merge import MergedHit
+    from providers import BY_NAME
+
+    render = _fresh("render")
+    hits = [
+        MergedHit(title="First Result", url="https://first.example/a",
+                  snippet="Alpha snippet", engines=["brave"], score=1.0, best_rank=1),
+        MergedHit(title="Second Result", url="https://second.example/b",
+                  snippet="Beta snippet", engines=["exa"], score=0.9, best_rank=2),
+    ]
+    html = render.results_page(
+        q="android browser", hits=hits, page=1, per=10, total_unique=2, elapsed=0.05,
+        results=[], engines_on={"brave", "exa"},
+        all_engines=[BY_NAME["brave"], BY_NAME["exa"]],
+        time_range="any", ss="moderate", mode="web", new_tab=True,
+    )
+
+    # Highlight styles for both web and image result cards (served from static CSS)
+    assert f'<link rel="stylesheet" href="{render.CSS_URL}">' in html
+    assert f'<script src="{render.APP_JS_URL}" defer></script>' in html
+    assert "article.res.kb-active{" in render.CSS
+    assert "figure.ires.kb-active{" in render.CSS
+    assert ".kb-help{" in render.CSS
+    assert ".kb-help[hidden]{display:none}" in render.CSS
+
+    # Shared editable-element guard and modifier key guard (served from static APP_JS)
+    assert "const isEditable = (el) =>" in render.APP_JS
+    assert "tag === 'INPUT'" in render.APP_JS
+    assert "tag === 'TEXTAREA'" in render.APP_JS
+    assert "tag === 'SELECT'" in render.APP_JS
+    assert "el.isContentEditable" in render.APP_JS
+    assert "if (e.ctrlKey || e.metaKey || e.altKey) return;" in render.APP_JS
+
+    # SERP navigation, opening, click beacon, new_tab support, and scrolling
+    assert "article.res, figure.ires" in render.APP_JS
+    assert "e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp'" in render.APP_JS
+    assert "scrollIntoView({block: 'nearest'})" in render.APP_JS
+    assert "e.key === 'Enter' || e.key === 't' || e.key === 'o'" in render.APP_JS
+    assert "sendClick(cur);" in render.APP_JS
+    assert "e.shiftKey || cur.target === '_blank'" in render.APP_JS
+    assert "window.open(cur.href, '_blank', 'noopener')" in render.APP_JS
+    assert "card.querySelector('h2 a') || card.querySelector('.ititle')" in render.APP_JS
+    assert 'target="_blank"' in html
+
+    # Help overlay markup (hidden by default for zero-JS baseline)
+    assert '<aside id="kb-help" class="kb-help" role="dialog" aria-label="Keyboard shortcuts" hidden>' in html
+    assert '<kbd class="kbd">j</kbd>' in html
+    assert '<kbd class="kbd">k</kbd>' in html
+    assert '<kbd class="kbd">Enter</kbd>' in html
+    assert '<kbd class="kbd">Shift</kbd>' in html
+    assert '<kbd class="kbd">t</kbd>' in html
+    assert '<kbd class="kbd">?</kbd>' in html
+    assert '<kbd class="kbd">Esc</kbd>' in html
+    assert "Press Esc to close" in html
+
+
+def test_settings_delete_buttons_use_data_confirm_without_inline_onclick(env, monkeypatch):
+    from html.parser import HTMLParser
+    import hmac
+
+    class _ButtonCollector(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.buttons = []
+            self._cur = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "button":
+                self._cur = {"attrs": dict(attrs), "text": ""}
+
+        def handle_data(self, data):
+            if self._cur is not None:
+                self._cur["text"] += data
+
+        def handle_endtag(self, tag):
+            if tag == "button" and self._cur is not None:
+                self._cur["text"] = self._cur["text"].strip()
+                self.buttons.append(self._cur)
+                self._cur = None
+
+    def _parse_buttons(html_text: str) -> list[dict]:
+        p = _ButtonCollector()
+        p.feed(html_text)
+        return p.buttons
+
+    monkeypatch.setenv("TRIVET_SECRET_KEY", "test-secret-key-for-confirm")
+    _fresh("secrets_store")
+    _fresh("capsules")
+    _fresh("bangs")
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    assert login.status_code == 303
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    assert sess_cookie
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    # 1. Capsules: single-quote JS breakout payload and quotes/backslashes/angle brackets.
+    marker_name = "Canary');//canary"
+    special_name = 'Edge "quote" \\ <script> & \'end\''
+    for name, slug in ((marker_name, "canary-cap"), (special_name, "special-cap")):
+        res = client.post(
+            "/settings/capsules",
+            data={
+                "csrf": csrf,
+                "action": "save",
+                "name": name,
+                "slug": slug,
+                "keywords": "example",
+            },
+            follow_redirects=False,
+        )
+        assert res.status_code == 303 and "saved=" in res.headers["location"]
+
+    caps_resp = client.get("/settings/capsules")
+    assert caps_resp.status_code == 200
+    assert f'<script src="{app_mod.render.APP_JS_URL}" defer></script>' in caps_resp.text
+    assert "button[data-confirm]" in client.get(app_mod.render.APP_JS_URL).text
+    cap_buttons = _parse_buttons(caps_resp.text)
+    delete_buttons = [b for b in cap_buttons if b["text"] == "Delete"]
+    assert len(delete_buttons) == 2
+    for btn in cap_buttons:
+        assert "onclick" not in btn["attrs"]
+    confirm_msgs = {b["attrs"].get("data-confirm") for b in delete_buttons}
+    assert f"Delete capsule {marker_name}?" in confirm_msgs
+    assert f"Delete capsule {special_name}?" in confirm_msgs
+
+    # 2. Bangs: custom bang delete button uses data-confirm with no onclick.
+    bang_res = client.post(
+        "/settings/bangs",
+        data={
+            "csrf": csrf,
+            "action": "save",
+            "trigger": "mytest",
+            "name": "My Test",
+            "template": "https://example.com/?q={{{s}}}",
+        },
+        follow_redirects=False,
+    )
+    assert bang_res.status_code == 303 and "saved=" in bang_res.headers["location"]
+    bangs_resp = client.get("/settings/bangs")
+    assert bangs_resp.status_code == 200
+    bang_buttons = _parse_buttons(bangs_resp.text)
+    for btn in bang_buttons:
+        assert "onclick" not in btn["attrs"]
+    bang_del = [b for b in bang_buttons if b["text"] == "Delete"]
+    assert len(bang_del) == 1
+    assert bang_del[0]["attrs"].get("data-confirm") == "Delete custom bang !mytest?"
+
+    # 3. Keys: stored key Remove button uses data-confirm with no onclick.
+    key_res = client.post(
+        "/settings/keys",
+        data={
+            "csrf": csrf,
+            "action": "save",
+            "key": "BRAVE_API_KEY",
+            "value": "test-brave-secret-1234",
+        },
+        follow_redirects=False,
+    )
+    assert key_res.status_code == 303
+    keys_resp = client.get("/settings/keys")
+    assert keys_resp.status_code == 200
+    key_buttons = _parse_buttons(keys_resp.text)
+    for btn in key_buttons:
+        assert "onclick" not in btn["attrs"]
+    remove_btns = [b for b in key_buttons if b["text"] == "Remove"]
+    assert len(remove_btns) >= 1
+    assert remove_btns[0]["attrs"].get("data-confirm") == (
+        "Remove this key? The engine stops working until a new one is saved."
+    )
+
+
+def test_unified_focus_visible_tokens_and_no_outline_suppression(env, monkeypatch):
+    import base64
+    import pathlib
+    import re
+    from providers import BY_NAME, EngineResult, Hit
+
+    render_src = (pathlib.Path(__file__).resolve().parent.parent / "render.py").read_text()
+    assert not re.search(r"outline\s*:\s*(none|0)\b", render_src, re.IGNORECASE)
+
+    render_mod = _fresh("render")
+    assert "--focus-ring:var(--accent)" in render_mod.CSS
+    assert "--focus-width:2px" in render_mod.CSS
+    assert "--focus-offset:2px" in render_mod.CSS
+    assert "outline:var(--focus-width) solid var(--focus-ring);outline-offset:var(--focus-offset)" in render_mod.CSS
+    assert "@media (forced-colors: active)" in render_mod.CSS
+    assert "outline:2px solid Highlight;outline-offset:2px" in render_mod.CSS
+    assert ".filters a:focus-visible{outline-offset:1px}" in render_mod.CSS
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    async def fake_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=20, hits=[
+            Hit("Example", "https://example.com/a", "example snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    css_resp = client.get(render_mod.CSS_URL)
+    assert css_resp.status_code == 200
+    assert "--focus-ring:var(--accent)" in css_resp.text
+    assert not re.search(r"outline\s*:\s*(none|0)\b", css_resp.text, re.IGNORECASE)
+    for path in ("/", "/search?q=example&engines=brave", "/login", "/preferences", "/settings/keys", "/about"):
+        resp = client.get(path, headers=hdrs)
+        assert resp.status_code == 200, path
+        assert not re.search(r"outline\s*:\s*(none|0)\b", resp.text, re.IGNORECASE), path
+        assert f'<link rel="stylesheet" href="{render_mod.CSS_URL}">' in resp.text, path
+
+
+def test_page_shell_landmarks_skip_links_and_headings(env):
+    import re
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult
+
+    rd = _fresh("render")
+    ranking = _fresh("ranking")
+    specs = [BY_NAME["brave"], BY_NAME["serper"]]
+    hit = MergedHit(title="Rust docs", url="https://doc.rust-lang.org/",
+                    snippet="The Rust Programming Language",
+                    engines=["brave"], score=1.0, best_rank=1)
+
+    pages = {
+        "home": rd.home(specs, {"brave"}),
+        "results_page": rd.results_page(
+            q="rust", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.1,
+            results=[EngineResult("brave", True, ms=120)],
+            engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        ),
+        "rate_limited": rd.rate_limited(),
+        "login": rd.login(),
+        "stats_page": rd.stats_page([], 24),
+        "feedback_page": rd.feedback_page(
+            {"pages": 0, "impressions": 0, "clicks": 0}, [], [], [], {}, [],
+        ),
+        "rank_debug": rd.rank_debug("rust", [], [], ranking.load_config(), False),
+        "preferences": rd.preferences(specs, {"brave"}, "", "moderate", 10),
+        "keys_page": rd.keys_page(specs, {}, True, "tok"),
+        "domains_page": rd.domains_page([], "tok"),
+        "capsules_page": rd.capsules_page([], None, "tok"),
+        "bangs_page": rd.bangs_page([], 100, None, "tok"),
+        "about": rd.about(specs),
+    }
+
+    skip_link = '<a class="skip-link" href="#main">Skip to main content</a>'
+    header_pages = {
+        "results_page", "stats_page", "feedback_page", "rank_debug",
+        "preferences", "keys_page", "domains_page", "capsules_page",
+        "bangs_page", "about",
+    }
+    footer_pages = {"home", "results_page"}
+
+    assert ".skip-link" in rd.CSS and ".sr-only" in rd.CSS
+    assert "main:focus-visible{" in rd.CSS
+
+    for name, html in pages.items():
+        body_start = html.index("<body")
+        body_html = html[body_start:]
+
+        # Skip link is first focusable element inside <body> before <header> and <main>.
+        assert skip_link in body_html, f"{name} missing skip link"
+        skip_pos = body_html.index(skip_link)
+        main_matches = re.findall(r'<main\b[^>]*>', body_html)
+        assert len(main_matches) == 1, f"{name} expected 1 <main>, got {len(main_matches)}"
+        main_tag = main_matches[0]
+        assert 'id="main"' in main_tag and 'class="wrap"' in main_tag and 'tabindex="-1"' in main_tag, (
+            f"{name} malformed <main>: {main_tag}"
+        )
+        main_pos = body_html.index(main_tag)
+        main_end = body_html.index("</main>")
+        assert skip_pos < main_pos, f"{name} skip link must precede <main>"
+
+        if name == "rank_debug":
+            assert 'max-width:1220px' in main_tag
+
+        # Header + primary nav outside <main>.
+        if name in header_pages:
+            assert '<header class="top' in body_html, f"{name} missing <header>"
+            assert '<nav class="nav" aria-label="Primary">' in body_html, f"{name} missing primary nav"
+            header_pos = body_html.index('<header class="top')
+            header_end = body_html.index("</header>")
+            assert skip_pos < header_pos < header_end < main_pos, f"{name} header/main order wrong"
+
+        # Footer as top-level sibling after </main> wrapped in .wrap.
+        if name in footer_pages:
+            footer_pos = body_html.index("<footer")
+            assert footer_pos > main_end, f"{name} <footer> must be outside </main>"
+            assert '<div class="wrap"><footer' in body_html[main_end:], f"{name} footer must be wrapped in .wrap"
+        else:
+            assert "<footer" not in body_html
+
+        # Exactly one <h1> per page inside <main>, and no heading skipped before first <h2>.
+        h1_matches = re.findall(r"<h1\b[^>]*>.*?</h1>", body_html, flags=re.S)
+        assert len(h1_matches) == 1, f"{name} expected 1 <h1>, got {len(h1_matches)}"
+        h1_pos = body_html.index("<h1")
+        assert main_pos < h1_pos < main_end, f"{name} <h1> must be inside <main>"
+        if "<h2" in body_html:
+            assert h1_pos < body_html.index("<h2"), f"{name} <h1> must precede <h2>"
+
+    assert '<h1 class="sr-only">Trivet search</h1>' in pages["home"]
+    assert '<h1 class="sr-only">Search results for rust</h1>' in pages["results_page"]
+    assert '<h1 class="tag">Too many searches. Wait a minute and try again.</h1>' in pages["rate_limited"]
+    assert '<h1 class="tag">Sign in to search.</h1>' in pages["login"]
+
+    empty_q_html = rd.results_page(
+        q="", hits=[], page=1, per=10, total_unique=0, elapsed=0.05,
+        results=[], engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+    )
+    assert '<h1 class="sr-only">Search results</h1>' in empty_q_html
+
+
+def test_loopback_keys_csrf_save_test_delete_and_error_states(env, monkeypatch):
+    import re
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    prov = _fresh("providers")
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+
+    # 1. GET /settings/keys issues HttpOnly SameSite=Lax tv_csrf cookie on loopback.
+    kpage = client.get("/settings/keys")
+    assert kpage.status_code == 200
+    assert "tv_csrf" in client.cookies
+    set_cookie_hdr = kpage.headers.get("set-cookie", "").lower()
+    assert "httponly" in set_cookie_hdr and "samesite=lax" in set_cookie_hdr
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+    assert csrf
+
+    def _row_form(html: str, key_name: str) -> str:
+        m = re.search(
+            r'<form class="krow"[^>]*>(?:(?!</form>).)*?value="' + re.escape(key_name) + r'".*?</form>',
+            html,
+            re.S,
+        )
+        assert m, f"missing row form for {key_name}"
+        return m.group(0)
+
+    # Before saving any key, non-optional unset engines (Valyu) have no Test button,
+    # while optional Firecrawl does have a Test button.
+    valyu_form = _row_form(kpage.text, "VALYU_API_KEY")
+    assert 'value="test"' not in valyu_form
+    fc_form = _row_form(kpage.text, "FIRECRAWL_API_KEY")
+    assert 'value="test"' in fc_form
+
+    # 2. Save a key on unauthenticated loopback and verify stored badge + Test/Remove buttons.
+    saved = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "action": "save", "value": "exa-secret-7958"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303 and "saved=EXA_API_KEY" in saved.headers["location"]
+    after_save = client.get(saved.headers["location"])
+    assert 'class="ok-msg"' in after_save.text
+    exa_form = _row_form(after_save.text, "EXA_API_KEY")
+    assert "Saved ···7958" in exa_form
+    assert '<span class="ktag">stored</span>' in exa_form
+    assert 'value="test"' in exa_form
+    assert 'value="delete"' in exa_form
+
+    # 3. Live Test action: OK, HTTP 401, HTTP 429, and timeout without mutating stored key.
+    async def probe_ok(cli, spec, query, limit, env_d, timeout, opts, mode="web", bypass_breaker=False):
+        return app_mod.EngineResult(spec.name, ok=True, ms=240,
+                                    hits=[prov.Hit("T", "https://t.example", "s", spec.name, 1)])
+
+    monkeypatch.setattr(app_mod, "run_engine", probe_ok)
+    ok_res = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "test"},
+                         follow_redirects=False)
+    assert ok_res.status_code == 303 and "tested=" in ok_res.headers["location"]
+    ok_page = client.get(ok_res.headers["location"])
+    assert 'class="ok-msg"' in ok_page.text and "240ms" in ok_page.text
+
+    for err_code, expected_text in (
+        ("HTTP 401", "Exa test failed: HTTP 401 — check API key."),
+        ("HTTP 429", "Exa test failed: HTTP 429 — rate limited"),
+        ("timeout", "Exa test failed: timed out"),
+    ):
+        async def probe_fail(cli, spec, query, limit, env_d, timeout, opts, mode="web",
+                             bypass_breaker=False, _err=err_code):
+            return app_mod.EngineResult(spec.name, ok=False, ms=120, error=_err)
+
+        monkeypatch.setattr(app_mod, "run_engine", probe_fail)
+        fail_res = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "test"},
+                               follow_redirects=False)
+        assert fail_res.status_code == 303 and "error=" in fail_res.headers["location"]
+        fail_page = client.get(fail_res.headers["location"])
+        assert 'class="err-msg"' in fail_page.text
+        assert expected_text in fail_page.text
+        # Stored key must remain untouched after failed live tests.
+        assert app_mod.secrets_store.load().get("EXA_API_KEY") == "exa-secret-7958"
+
+    # 4. Delete stored key uses ?removed= and .rm-msg banner.
+    deleted = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "delete"},
+                          follow_redirects=False)
+    assert deleted.status_code == 303 and "removed=EXA_API_KEY" in deleted.headers["location"]
+    del_page = client.get(deleted.headers["location"])
+    assert 'class="rm-msg"' in del_page.text
+    assert "Removed EXA_API_KEY from saved keys." in del_page.text
+    assert "EXA_API_KEY" not in app_mod.secrets_store.load()
+
+    # 5. Env-overrides-stored edge case: env badge is active, removing stored copy leaves env active.
+    client.post("/settings/keys",
+                data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-stored-1111"},
+                follow_redirects=False)
+    env.setenv("BRAVE_API_KEY", "brv-env-9876")
+    app_mod._reload_engines()
+    meta = prov.key_metadata()
+    assert meta["BRAVE_API_KEY"]["source"] == "env"
+    assert meta["BRAVE_API_KEY"]["last4"] == "9876"
+    assert meta["BRAVE_API_KEY"]["stored"] is True
+    assert "brv-env-9876" not in str(meta)
+
+    ov_page = client.get("/settings/keys")
+    brave_form = _row_form(ov_page.text, "BRAVE_API_KEY")
+    assert '<span class="ktag">env</span>' in brave_form
+    assert "overrides stored key" in brave_form
+    assert "environment key will remain active" in brave_form
+
+    rm_ov = client.post("/settings/keys", data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "delete"},
+                        follow_redirects=False)
+    rm_ov_page = client.get(rm_ov.headers["location"])
+    assert 'class="rm-msg"' in rm_ov_page.text
+    assert "The environment variable key remains active." in rm_ov_page.text
+    brave_after = _row_form(rm_ov_page.text, "BRAVE_API_KEY")
+    assert '<span class="ktag">env</span>' in brave_after
+    assert 'value="delete"' not in brave_after
+    assert 'value="test"' in brave_after
+
+
+def test_authenticated_csrf_and_non_loopback_rejection(env):
+    import re
+
+    # 1. Authenticated session CSRF check: bad token rejected with .err-msg, valid token succeeds.
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess)
+
+    kpage = client.get("/settings/keys")
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+
+    bad = client.post(
+        "/settings/keys",
+        data={"csrf": "wrong-token", "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert bad.status_code == 303 and "Bad%20or%20expired" in bad.headers["location"]
+    bad_page = client.get(bad.headers["location"])
+    assert 'class="err-msg"' in bad_page.text
+
+    good = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert good.status_code == 303 and "saved=BRAVE_API_KEY" in good.headers["location"]
+
+    # 2. Non-loopback unauthenticated POST is rejected with .err-msg.
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "0.0.0.0")
+    pub_app = _fresh("app")
+    pub_client = _SyncASGIClient(pub_app.app)
+    rej = pub_client.post(
+        "/settings/keys",
+        data={"csrf": "anything", "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert rej.status_code == 303 and "require%20authentication" in rej.headers["location"]
+    rej_page = pub_client.get(rej.headers["location"])
+    assert 'class="err-msg"' in rej_page.text
+    assert "Key changes require authentication." in rej_page.text
+
+
+def test_zero_key_onboarding_helper_home_and_preferences(env):
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    prov = _fresh("providers")
+
+    # Firecrawl is key_optional, so available({}) is non-empty, but has_configured_keys({}) is False.
+    assert [s.name for s in prov.available({})] == ["firecrawl"]
+    assert prov.has_configured_keys({}) is False
+    assert prov.has_configured_keys({"FIRECRAWL_API_KEY": "fc-12345678"}) is False
+    assert prov.has_configured_keys({"BRAVE_API_KEY": "brv-12345678"}) is True
+
+    app_mod = _fresh("app")
+    app_mod.ENV = {}
+    app_mod.ENGINES = prov.available({})
+    client = _SyncASGIClient(app_mod.app)
+
+    home_r = client.get("/")
+    assert home_r.status_code == 200
+    assert 'href="/settings/keys"' in home_r.text
+    assert "setup-banner" in home_r.text
+
+    prefs_r = client.get("/preferences")
+    assert prefs_r.status_code == 200
+    assert "Start here: ." not in prefs_r.text
+    assert "No recommended fast engines have API keys yet." in prefs_r.text
+    assert 'href="/settings/keys"' in prefs_r.text
+
+
+def test_static_hashed_assets_caching_csp_and_layout(env, monkeypatch):
+    import base64
+    from providers import BY_NAME, EngineResult, Hit
+
+    rd = _fresh("render")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    async def fake_run(cli, spec, query, limit, env_map, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=15, hits=[
+            Hit("Result One", "https://example.org/one", "python snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+
+    # 1. Unauthenticated access to hashed static assets works when TRIVET_USER/TRIVET_PASS are set.
+    expected_assets = [
+        (rd.CSS_URL, "text/css; charset=utf-8", rd.CSS, f'"{rd.CSS_HASH}"'),
+        (rd.AUTOSUGGEST_JS_URL, "text/javascript; charset=utf-8", rd.AUTOSUGGEST_JS, f'"{rd.AUTOSUGGEST_JS_HASH}"'),
+        (rd.APP_JS_URL, "text/javascript; charset=utf-8", rd.APP_JS, f'"{rd.APP_JS_HASH}"'),
+    ]
+    for url, ctype, content, etag in expected_assets:
+        resp = client.get(url)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == ctype
+        assert resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert resp.headers["etag"] == etag
+        assert resp.text == content
+
+        # Conditional GET with exact, weak, and multi-tag If-None-Match returns 304 + empty body.
+        for inm in (etag, f"W/{etag}", f'"other", {etag}'):
+            r304 = client.get(url, headers={"If-None-Match": inm})
+            assert r304.status_code == 304
+            assert r304.content == b""
+            assert r304.headers["etag"] == etag
+            assert r304.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        # Mismatched If-None-Match returns 200.
+        r200 = client.get(url, headers={"If-None-Match": '"stale"'})
+        assert r200.status_code == 200
+
+    # 2. Unknown names, mismatched hashes, and traversal paths under /static/ return 404.
+    for bad_path in ("/static/app.css", "/static/app.000000000000.css", "/static/app.py", "/static/..%2Fapp.py"):
+        assert client.get(bad_path).status_code == 404
+
+    # 3. Unauthenticated /login loads CSS link, includes login extra_css, omits both JS files, and has updated CSP.
+    r_login = client.get("/login")
+    assert r_login.status_code == 200
+    csp = r_login.headers["content-security-policy"]
+    assert "style-src 'self' 'unsafe-inline'" in csp
+    assert "script-src 'self' 'unsafe-inline'" in csp
+    assert "base-uri 'none'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert r_login.headers["x-content-type-options"] == "nosniff"
+    assert r_login.headers["referrer-policy"] == "no-referrer"
+    assert r_login.headers["x-frame-options"] == "DENY"
+    assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in r_login.text
+    assert ".login .sb{" in r_login.text
+    assert rd.AUTOSUGGEST_JS_URL not in r_login.text
+    assert rd.APP_JS_URL not in r_login.text
+    assert rd.CSS not in r_login.text
+    assert rd.APP_JS not in r_login.text
+
+    # 4. Authenticated HTML pages link hashed CSS, do not inline CSS/JS, and respect suggest flag.
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    for path in ("/", "/search?q=python&engines=brave", "/preferences", "/stats"):
+        resp = client.get(path, headers=hdrs)
+        assert resp.status_code == 200
+        assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in resp.text
+        assert rd.CSS not in resp.text
+        assert rd.AUTOSUGGEST_JS not in resp.text
+        assert rd.APP_JS not in resp.text
+        assert f'<script src="{rd.APP_JS_URL}" defer></script>' in resp.text
+
+    # Regression guard: / stays compact (does not inline 56 KB of static assets) and omits autosuggest when disabled.
+    r_home = client.get("/", headers={**hdrs, "Cookie": "tv_suggest=0"})
+    assert r_home.status_code == 200
+    assert len(r_home.content) < 10_000
+    assert rd.AUTOSUGGEST_JS_URL not in r_home.text
+    assert f'<script src="{rd.APP_JS_URL}" defer></script>' in r_home.text
+
+    # Suggest enabled includes autosuggest script; rate_limited omits both scripts.
+    home_suggest = rd.home([BY_NAME["brave"]], [BY_NAME["brave"]], suggest=True)
+    assert f'<script src="{rd.AUTOSUGGEST_JS_URL}" defer></script>' in home_suggest
+    assert f'<script src="{rd.APP_JS_URL}" defer></script>' in home_suggest
+    rl_html = rd.rate_limited()
+    assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in rl_html
+    assert rd.AUTOSUGGEST_JS_URL not in rl_html
+    assert rd.APP_JS_URL not in rl_html
+    assert "<style>" not in rl_html
+
+    # 5. All nine secondary page renderers emit page-specific extra_css via <style>...</style>.
+    secondary_pages = [
+        (rd.login(), ".login .sb{"),
+        (rd.stats_page([], 24), ".qbar{"),
+        (rd.feedback_page({}, [], [], [], {}, []), ".expbtn{"),
+        (rd.rank_debug("q", [], [], _fresh("ranking").load_config(), False), ".evalbox{"),
+        (rd.preferences([BY_NAME["brave"]], {"brave"}, "", "moderate", 10), ".prefs select{"),
+        (rd.keys_page([BY_NAME["brave"]], {}, True, "tok"), ".krow{"),
+        (rd.domains_page([], "tok"), ".dadd{"),
+        (rd.capsules_page([], None, "tok"), ".cgrid{"),
+        (rd.bangs_page([], 0, None, "tok"), ".cfield{"),
+    ]
+    for html_out, marker in secondary_pages:
+        assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in html_out
+        assert "<style>" in html_out and "</style>" in html_out
+        assert marker in html_out
+        assert rd.CSS not in html_out
