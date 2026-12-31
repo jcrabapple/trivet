@@ -3298,3 +3298,122 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_settings_delete_buttons_use_data_confirm_without_inline_onclick(env, monkeypatch):
+    from html.parser import HTMLParser
+    import hmac
+
+    class _ButtonCollector(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.buttons = []
+            self._cur = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "button":
+                self._cur = {"attrs": dict(attrs), "text": ""}
+
+        def handle_data(self, data):
+            if self._cur is not None:
+                self._cur["text"] += data
+
+        def handle_endtag(self, tag):
+            if tag == "button" and self._cur is not None:
+                self._cur["text"] = self._cur["text"].strip()
+                self.buttons.append(self._cur)
+                self._cur = None
+
+    def _parse_buttons(html_text: str) -> list[dict]:
+        p = _ButtonCollector()
+        p.feed(html_text)
+        return p.buttons
+
+    monkeypatch.setenv("TRIVET_SECRET_KEY", "test-secret-key-for-confirm")
+    _fresh("secrets_store")
+    _fresh("capsules")
+    _fresh("bangs")
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    assert login.status_code == 303
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    assert sess_cookie
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    # 1. Capsules: single-quote JS breakout payload and quotes/backslashes/angle brackets.
+    marker_name = "Canary');//canary"
+    special_name = 'Edge "quote" \\ <script> & \'end\''
+    for name, slug in ((marker_name, "canary-cap"), (special_name, "special-cap")):
+        res = client.post(
+            "/settings/capsules",
+            data={
+                "csrf": csrf,
+                "action": "save",
+                "name": name,
+                "slug": slug,
+                "keywords": "example",
+            },
+            follow_redirects=False,
+        )
+        assert res.status_code == 303 and "saved=" in res.headers["location"]
+
+    caps_resp = client.get("/settings/capsules")
+    assert caps_resp.status_code == 200
+    assert "button[data-confirm]" in caps_resp.text
+    cap_buttons = _parse_buttons(caps_resp.text)
+    delete_buttons = [b for b in cap_buttons if b["text"] == "Delete"]
+    assert len(delete_buttons) == 2
+    for btn in cap_buttons:
+        assert "onclick" not in btn["attrs"]
+    confirm_msgs = {b["attrs"].get("data-confirm") for b in delete_buttons}
+    assert f"Delete capsule {marker_name}?" in confirm_msgs
+    assert f"Delete capsule {special_name}?" in confirm_msgs
+
+    # 2. Bangs: custom bang delete button uses data-confirm with no onclick.
+    bang_res = client.post(
+        "/settings/bangs",
+        data={
+            "csrf": csrf,
+            "action": "save",
+            "trigger": "mytest",
+            "name": "My Test",
+            "template": "https://example.com/?q={{{s}}}",
+        },
+        follow_redirects=False,
+    )
+    assert bang_res.status_code == 303 and "saved=" in bang_res.headers["location"]
+    bangs_resp = client.get("/settings/bangs")
+    assert bangs_resp.status_code == 200
+    bang_buttons = _parse_buttons(bangs_resp.text)
+    for btn in bang_buttons:
+        assert "onclick" not in btn["attrs"]
+    bang_del = [b for b in bang_buttons if b["text"] == "Delete"]
+    assert len(bang_del) == 1
+    assert bang_del[0]["attrs"].get("data-confirm") == "Delete custom bang !mytest?"
+
+    # 3. Keys: stored key Remove button uses data-confirm with no onclick.
+    key_res = client.post(
+        "/settings/keys",
+        data={
+            "csrf": csrf,
+            "action": "save",
+            "key": "BRAVE_API_KEY",
+            "value": "test-brave-secret-1234",
+        },
+        follow_redirects=False,
+    )
+    assert key_res.status_code == 303
+    keys_resp = client.get("/settings/keys")
+    assert keys_resp.status_code == 200
+    key_buttons = _parse_buttons(keys_resp.text)
+    for btn in key_buttons:
+        assert "onclick" not in btn["attrs"]
+    remove_btns = [b for b in key_buttons if b["text"] == "Remove"]
+    assert len(remove_btns) >= 1
+    assert remove_btns[0]["attrs"].get("data-confirm") == (
+        "Remove this key? The engine stops working until a new one is saved."
+    )
+

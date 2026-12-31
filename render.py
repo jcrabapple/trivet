@@ -922,6 +922,12 @@ addEventListener('keydown',e=>{{
   if(closeBtn) closeBtn.addEventListener('click',()=>dlg.close());
 }})();
 document.addEventListener('click',e=>{{
+  const confirmBtn=e.target.closest&&e.target.closest('button[data-confirm]');
+  if(confirmBtn&&!confirmBtn.disabled){{
+    const msg=confirmBtn.dataset.confirm;
+    if(msg&&!window.confirm(msg)) e.preventDefault();
+    return;
+  }}
   const copyBtn=e.target.closest&&e.target.closest('[data-copy-target]');
   if(copyBtn){{
     const input=document.getElementById(copyBtn.getAttribute('data-copy-target'));
@@ -1047,8 +1053,8 @@ document.addEventListener('click',e=>{{
       const u = a.href;
       if (u && !seen.has(u)) {{ seen.add(u); urls.push(u); }}
     }}
-    let text = paras.join('\n\n');
-    if (urls.length) text += (text ? '\n\n' : '') + 'Sources:\n' + urls.join('\n');
+    let text = paras.join('\\n\\n');
+    if (urls.length) text += (text ? '\\n\\n' : '') + 'Sources:\\n' + urls.join('\\n');
     return text;
   }};
   const loadAnswer = (url, fallbackHref, label, prefsHref, force) => {{
@@ -3251,8 +3257,8 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
             state += f'<span class="ksub">{hl["success"]}% ok · {hl["p50"]}ms p50</span>'
         disabled = "" if can_store else " disabled"
         remove = (f'<button class="kdel" name="action" value="delete" formnovalidate'
-                  f' onclick="return confirm(\'Remove this key? The engine stops working '
-                  f'until a new one is saved.\')"{disabled}>Remove</button>'
+                  f' data-confirm="Remove this key? The engine stops working '
+                  f'until a new one is saved."{disabled}>Remove</button>'
                   if stored else "")
         test_btn = '<button class="ktest" name="action" value="test" formnovalidate title="Run a live 1-result probe and clear any cooldown">Test</button>'
         return f"""<form class="krow" method="post" action="/settings/keys" autocomplete="off">
@@ -3537,7 +3543,7 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
                 f'<input type="hidden" name="action" value="delete">'
                 f'<input type="hidden" name="slug" value="{escape(c.slug)}">'
                 f'<button type="submit" class="kdel" '
-                f'onclick="return confirm(\'Delete capsule {escape(c.name)}?\')">Delete</button></form>'
+                f'data-confirm="Delete capsule {escape(c.name)}?">Delete</button></form>'
             )
         cls = "ccard" + ("" if c.enabled else " is-off")
         return f"""<div class="{cls}">
@@ -3694,7 +3700,7 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
           <input type="hidden" name="action" value="delete">
           <input type="hidden" name="trigger" value="{escape(trig)}">
           <button type="submit" class="kdel"
-                  onclick="return confirm('Delete custom bang !{escape(trig)}?')">Delete</button>
+                  data-confirm="Delete custom bang !{escape(trig)}?">Delete</button>
         </form>
       </div>
     </div>"""
