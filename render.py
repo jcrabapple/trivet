@@ -5,6 +5,7 @@ URL you can bookmark or share, and there is no build step.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -761,49 +762,37 @@ AUTOSUGGEST_JS = r"""
 """
 
 
-def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> str:
-    theme_attr = f' data-theme="{escape(theme)}"' if theme in ("light", "dark") else ""
-    return f"""<!doctype html>
-<html lang="en"{theme_attr}><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{escape(title)}</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="search" type="application/opensearchdescription+xml" title="trivet"
-      href="/opensearch.xml">
-<style>{CSS}</style></head>
-<body data-imp="{escape(impression_id)}">{body}
-<script>{AUTOSUGGEST_JS}</script>
-<script>
+APP_JS = r"""
 // click beacon: send before navigation so the click is attributed to this
 // impression and position; capture phase runs before the anchor navigates
-const sendClick = (el) => {{
+const sendClick = (el) => {
   const imp = document.body.dataset.imp;
   if(!imp || !el || !el.dataset.pos) return;
-  const payload = JSON.stringify({{impression_id: imp, position: +el.dataset.pos, url: el.href}});
-  if (navigator.sendBeacon) {{
-    navigator.sendBeacon('/api/click', new Blob([payload], {{type: 'application/json'}}));
-  }} else {{
-    fetch('/api/click', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:payload, keepalive:true}});
-  }}
-}};
+  const payload = JSON.stringify({impression_id: imp, position: +el.dataset.pos, url: el.href});
+  if (navigator.sendBeacon) {
+    navigator.sendBeacon('/api/click', new Blob([payload], {type: 'application/json'}));
+  } else {
+    fetch('/api/click', {method:'POST', headers:{'Content-Type':'application/json'}, body:payload, keepalive:true});
+  }
+};
 const resultLink = (e) => (e.target.closest && e.target.closest('article.res h2 a'));
 document.addEventListener('click', e => sendClick(resultLink(e)), true);
 document.addEventListener('auxclick', e => sendClick(resultLink(e)), true);
-addEventListener('keydown',e=>{{
+addEventListener('keydown',e=>{
   if(document.querySelector('dialog[open]')) return;
   const active=document.activeElement;
   const tag=(active&&active.tagName)||'';
   const typing=tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||(active&&active.isContentEditable);
   const interactive=tag==='A'||tag==='BUTTON'||tag==='SUMMARY'||(active&&active.getAttribute&&active.getAttribute('role')==='button');
-  if(e.key==='/'&&!typing){{
-    const i=document.querySelector('input[type=search]'); if(i){{e.preventDefault();i.focus();i.select();}}
-  }}
-  if(e.key==='Escape'){{
+  if(e.key==='/'&&!typing){
+    const i=document.querySelector('input[type=search]'); if(i){e.preventDefault();i.focus();i.select();}
+  }
+  if(e.key==='Escape'){
     const i=document.querySelector('input[type=search]'); if(i) i.blur();
     document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>d.open=false);
-  }}
+  }
   if(typing||e.metaKey||e.ctrlKey||e.altKey) return;
-  if(e.key==='j'||e.key==='k'){{
+  if(e.key==='j'||e.key==='k'){
     const cards=[...document.querySelectorAll('article.res')];
     if(!cards.length) return;
     e.preventDefault();
@@ -812,29 +801,29 @@ addEventListener('keydown',e=>{{
     idx=e.key==='j'?(idx+1)%cards.length:(idx<=0?cards.length-1:idx-1);
     cards[idx].classList.add('kb-cur');
     const link=cards[idx].querySelector('h2 a');
-    if(link) link.focus({{preventScroll:true}});
-    cards[idx].scrollIntoView({{block:'nearest',behavior:'smooth'}});
-  }} else if(e.key==='Enter'||e.key==='o'){{
+    if(link) link.focus({preventScroll:true});
+    cards[idx].scrollIntoView({block:'nearest',behavior:'smooth'});
+  } else if(e.key==='Enter'||e.key==='o'){
     const cur=document.querySelector('article.res.kb-cur h2 a');
     if(!cur) return;
     if(e.key==='Enter'&&interactive&&active!==cur) return;
     if(e.key==='o'&&interactive&&active!==cur) return;
     e.preventDefault();
-    if(e.key==='o'){{ sendClick(cur); window.open(cur.href,'_blank','noopener'); }}
-    else {{ cur.click(); }}
-  }} else if(e.key==='1'||e.key==='2'||e.key==='3'){{
+    if(e.key==='o'){ sendClick(cur); window.open(cur.href,'_blank','noopener'); }
+    else { cur.click(); }
+  } else if(e.key==='1'||e.key==='2'||e.key==='3'){
     const tabs=document.querySelectorAll('.tabs a');
     const t=tabs[Number(e.key)-1];
-    if(t){{ e.preventDefault(); window.location.href=t.href; }}
-  }} else if(e.key==='q'){{
+    if(t){ e.preventDefault(); window.location.href=t.href; }
+  } else if(e.key==='q'){
     const qa=document.getElementById('qa-trigger');
-    if(qa&&!qa.hidden){{ e.preventDefault(); qa.click(); return; }}
+    if(qa&&!qa.hidden){ e.preventDefault(); qa.click(); return; }
     const card=document.querySelector('#qa-slot .quick');
-    if(card){{ e.preventDefault(); card.scrollIntoView({{behavior:'smooth',block:'nearest'}}); }}
-  }}
-}});
+    if(card){ e.preventDefault(); card.scrollIntoView({behavior:'smooth',block:'nearest'}); }
+  }
+});
 // Progressive inline lightbox for image search thumbnails
-(() => {{
+(() => {
   const dlg=document.getElementById('ipreview');
   if(!dlg||!dlg.showModal) return;
   const img=dlg.querySelector('.ipimg'), title=dlg.querySelector('.iptitle'),
@@ -844,7 +833,7 @@ addEventListener('keydown',e=>{{
         prevBtn=dlg.querySelector('.ipprev'), nextBtn=dlg.querySelector('.ipnext');
   const getTiles=()=>[...document.querySelectorAll('.igrid a.ithumb[data-thumb]')];
   let curIdx=-1, lastTrigger=null, loadToken=0, touchX=null;
-  const showTile=(idx)=>{{
+  const showTile=(idx)=>{
     const tiles=getTiles();
     if(!tiles.length) return;
     curIdx=(idx+tiles.length)%tiles.length;
@@ -856,40 +845,40 @@ addEventListener('keydown',e=>{{
     img.src=thumb;
     img.alt=a.dataset.title||'';
     if(noteEl) noteEl.hidden=true;
-    if(preview&&preview!==thumb){{
+    if(preview&&preview!==thumb){
       const pre=new Image();
-      pre.onload=()=>{{ if(tok===loadToken) img.src=preview; }};
-      pre.onerror=()=>{{ if(tok===loadToken&&noteEl) noteEl.hidden=false; }};
+      pre.onload=()=>{ if(tok===loadToken) img.src=preview; };
+      pre.onerror=()=>{ if(tok===loadToken&&noteEl) noteEl.hidden=false; };
       pre.src=preview;
-    }}
+    }
     title.textContent=a.dataset.title||'';
     meta.textContent=[a.dataset.domain,a.dataset.dim].filter(Boolean).join(' · ');
-    if(provEl){{
+    if(provEl){
       const eng=a.dataset.engines||'';
       provEl.textContent=eng?('Found by '+eng):'';
       provEl.hidden=!eng;
-    }}
-    if(flagEl){{
+    }
+    if(flagEl){
       const fc=a.dataset.flagCat||'', fl=a.dataset.flagLabel||'';
-      if(fc&&fl){{
+      if(fc&&fl){
         flagEl.textContent=fl;
         flagEl.dataset.cat=fc;
         flagEl.title=a.dataset.flagTitle||fl;
         flagEl.hidden=false;
-      }}else{{
+      }else{
         flagEl.hidden=true;
         flagEl.textContent='';
         delete flagEl.dataset.cat;
-      }}
-    }}
+      }
+    }
     pageA.href=a.dataset.pageUrl||a.href;
     fullA.href=a.dataset.fullUrl||a.href;
     const multi=tiles.length>1;
     if(prevBtn) prevBtn.disabled=!multi;
     if(nextBtn) nextBtn.disabled=!multi;
     if(!dlg.open) dlg.showModal();
-  }};
-  document.addEventListener('click',e=>{{
+  };
+  document.addEventListener('click',e=>{
     const a=e.target.closest&&e.target.closest('.igrid a.ithumb[data-thumb], .igrid a.ititle');
     if(!a||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0) return;
     const fig=a.closest('.ires');
@@ -900,63 +889,63 @@ addEventListener('keydown',e=>{{
     if(idx<0) return;
     e.preventDefault();
     showTile(idx);
-  }});
+  });
   if(prevBtn) prevBtn.addEventListener('click',()=>showTile(curIdx-1));
   if(nextBtn) nextBtn.addEventListener('click',()=>showTile(curIdx+1));
-  dlg.addEventListener('keydown',e=>{{
-    if(e.key==='ArrowLeft'){{ e.preventDefault(); showTile(curIdx-1); }}
-    else if(e.key==='ArrowRight'){{ e.preventDefault(); showTile(curIdx+1); }}
-  }});
-  dlg.addEventListener('touchstart',e=>{{
+  dlg.addEventListener('keydown',e=>{
+    if(e.key==='ArrowLeft'){ e.preventDefault(); showTile(curIdx-1); }
+    else if(e.key==='ArrowRight'){ e.preventDefault(); showTile(curIdx+1); }
+  });
+  dlg.addEventListener('touchstart',e=>{
     if(e.touches&&e.touches.length===1) touchX=e.touches[0].clientX;
-  }},{{passive:true}});
-  dlg.addEventListener('touchend',e=>{{
+  },{passive:true});
+  dlg.addEventListener('touchend',e=>{
     if(touchX===null||!e.changedTouches||!e.changedTouches.length) return;
     const dx=e.changedTouches[0].clientX-touchX;
     touchX=null;
     if(Math.abs(dx)>50) showTile(curIdx+(dx<0?1:-1));
-  }},{{passive:true}});
-  dlg.addEventListener('click',e=>{{if(e.target===dlg) dlg.close();}});
-  dlg.addEventListener('close',()=>{{ if(lastTrigger&&lastTrigger.focus) lastTrigger.focus(); }});
+  },{passive:true});
+  dlg.addEventListener('click',e=>{if(e.target===dlg) dlg.close();});
+  dlg.addEventListener('close',()=>{ if(lastTrigger&&lastTrigger.focus) lastTrigger.focus(); });
   const closeBtn=dlg.querySelector('.ipclose');
   if(closeBtn) closeBtn.addEventListener('click',()=>dlg.close());
-}})();
-document.addEventListener('click',e=>{{
+})();
+document.addEventListener('click',e=>{
   const copyBtn=e.target.closest&&e.target.closest('[data-copy-target]');
-  if(copyBtn){{
+  if(copyBtn){
     const input=document.getElementById(copyBtn.getAttribute('data-copy-target'));
     if(!input) return;
-    const done=()=>{{
+    const done=()=>{
       const prev=copyBtn.textContent.trim();
       copyBtn.textContent='Copied';
-      setTimeout(()=>{{ copyBtn.textContent=prev; }},1500);
-    }};
-    if(navigator.clipboard&&navigator.clipboard.writeText){{
-      navigator.clipboard.writeText(input.value).then(done,()=>{{
+      setTimeout(()=>{ copyBtn.textContent=prev; },1500);
+    };
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(input.value).then(done,()=>{
         input.focus(); input.select(); document.execCommand('copy'); done();
-      }});
-    }}else{{
+      });
+    }else{
       input.focus(); input.select(); document.execCommand('copy'); done();
-    }}
+    }
     return;
-  }}
+  }
   const cur=e.target.closest&&e.target.closest('details.dact,details.fdd');
-  document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>{{if(d!==cur) d.open=false;}});
-}});
+  document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>{if(d!==cur) d.open=false;});
+});
 // Progressive quick answers: non-blocking load, AbortController, Copy, and in-place Retry
-(() => {{
+(() => {
   const slot = document.getElementById('qa-slot');
   if (!slot) return;
   let activeCtrl = null, ticket = 0, inFlight = false, lastApiUrl = '', lastFallback = '', lastLabel = '', lastPrefs = '/preferences';
-  const withNoCache = (url) => {{
+  const withNoCache = (url) => {
     if (!url) return '';
     return /[?&]nocache=/.test(url) ? url : (url + (url.includes('?') ? '&' : '?') + 'nocache=1');
-  }};
-  const setTriggerBusy = (busy) => {{
+  };
+  const setTriggerBusy = (busy) => {
     const trig = document.getElementById('qa-trigger');
     if (trig) trig.setAttribute('aria-busy', busy ? 'true' : 'false');
-  }};
-  const renderPending = (label, prefsHref) => {{
+  };
+  const renderPending = (label, prefsHref) => {
     slot.replaceChildren();
     const aside = document.createElement('aside');
     aside.className = 'quick qpending qloading';
@@ -966,13 +955,13 @@ document.addEventListener('click',e=>{{
     const h2 = document.createElement('h2');
     h2.textContent = 'Quick answer';
     head.append(h2);
-    if (label) {{
+    if (label) {
       const sep = document.createElement('span');
       sep.className = 'qsep'; sep.setAttribute('aria-hidden', 'true'); sep.textContent = '·';
       const eng = document.createElement('span');
       eng.className = 'qengine'; eng.textContent = label;
       head.append(sep, eng);
-    }}
+    }
     const meta = document.createElement('span');
     meta.className = 'qmeta'; meta.textContent = 'loading…';
     head.append(meta);
@@ -985,9 +974,9 @@ document.addEventListener('click',e=>{{
     load.append(dot, txt);
     const skel = document.createElement('div');
     skel.className = 'qskel'; skel.setAttribute('aria-hidden', 'true');
-    for (const cls of ['qskel-line', 'qskel-line mid', 'qskel-line short']) {{
+    for (const cls of ['qskel-line', 'qskel-line mid', 'qskel-line short']) {
       const bar = document.createElement('div'); bar.className = cls; skel.append(bar);
-    }}
+    }
     const foot = document.createElement('div');
     foot.className = 'qfoot';
     const sw = document.createElement('a');
@@ -995,8 +984,8 @@ document.addEventListener('click',e=>{{
     foot.append(sw);
     aside.append(head, load, skel, foot);
     slot.append(aside);
-  }};
-  const renderError = (msg, retryUrl, fallbackHref, label, prefsHref) => {{
+  };
+  const renderError = (msg, retryUrl, fallbackHref, label, prefsHref) => {
     slot.replaceChildren();
     const aside = document.createElement('aside');
     aside.className = 'quick';
@@ -1010,13 +999,13 @@ document.addEventListener('click',e=>{{
     const h2 = document.createElement('h2');
     h2.id = 'quick-answer-title'; h2.textContent = 'Quick answer';
     head.append(h2);
-    if (label) {{
+    if (label) {
       const sep = document.createElement('span');
       sep.className = 'qsep'; sep.setAttribute('aria-hidden', 'true'); sep.textContent = '·';
       const eng = document.createElement('span');
       eng.className = 'qengine'; eng.textContent = label;
       head.append(sep, eng);
-    }}
+    }
     const row = document.createElement('div');
     row.className = 'qerror-row';
     const p = document.createElement('p');
@@ -1027,31 +1016,31 @@ document.addEventListener('click',e=>{{
     foot.className = 'qfoot';
     const acts = document.createElement('div');
     acts.className = 'qactions';
-    if (retryUrl) {{
+    if (retryUrl) {
       const retry = document.createElement('button');
       retry.type = 'button'; retry.className = 'qretry'; retry.dataset.answerRetry = '1';
       retry.textContent = 'Retry';
       acts.append(retry);
-    }}
+    }
     const sw = document.createElement('a');
     sw.className = 'qaction'; sw.href = prefsHref || '/preferences'; sw.textContent = 'Switch provider';
     acts.append(sw);
     foot.append(acts);
     aside.append(head, row, foot);
     slot.append(aside);
-  }};
-  const copyCardText = (card) => {{
+  };
+  const copyCardText = (card) => {
     const paras = [...card.querySelectorAll('.qbody p')].map(p => p.textContent.trim()).filter(Boolean);
     const seen = new Set(), urls = [];
-    for (const a of card.querySelectorAll('.qsources ol a[href]')) {{
+    for (const a of card.querySelectorAll('.qsources ol a[href]')) {
       const u = a.href;
-      if (u && !seen.has(u)) {{ seen.add(u); urls.push(u); }}
-    }}
+      if (u && !seen.has(u)) { seen.add(u); urls.push(u); }
+    }
     let text = paras.join('\n\n');
     if (urls.length) text += (text ? '\n\n' : '') + 'Sources:\n' + urls.join('\n');
     return text;
-  }};
-  const loadAnswer = (url, fallbackHref, label, prefsHref, force) => {{
+  };
+  const loadAnswer = (url, fallbackHref, label, prefsHref, force) => {
     if (!url || (inFlight && !force)) return;
     if (activeCtrl) activeCtrl.abort();
     const myTicket = ++ticket;
@@ -1063,73 +1052,73 @@ document.addEventListener('click',e=>{{
     lastPrefs = prefsHref || '/preferences';
     setTriggerBusy(true);
     renderPending(lastLabel, lastPrefs);
-    const fetchOpts = {{headers: {{'Accept': 'application/json'}}}};
+    const fetchOpts = {headers: {'Accept': 'application/json'}};
     if (activeCtrl) fetchOpts.signal = activeCtrl.signal;
     fetch(url, fetchOpts)
-      .then(async r => {{
+      .then(async r => {
         let d = null;
-        try {{ d = await r.json(); }} catch (_) {{ d = null; }}
-        return {{ok: r.ok, d}};
-      }})
-      .then(({{ok, d}}) => {{
+        try { d = await r.json(); } catch (_) { d = null; }
+        return {ok: r.ok, d};
+      })
+      .then(({ok, d}) => {
         if (myTicket !== ticket) return;
-        if (d && typeof d.html === 'string' && d.html) {{
+        if (d && typeof d.html === 'string' && d.html) {
           const tpl = document.createElement('template');
           tpl.innerHTML = d.html;
           slot.replaceChildren(tpl.content);
           const trig = document.getElementById('qa-trigger');
           if (trig) trig.hidden = true;
-        }} else {{
+        } else {
           throw new Error((d && d.error) || (ok ? 'Empty answer received.' : 'Could not load quick answer.'));
-        }}
-      }})
-      .catch(err => {{
+        }
+      })
+      .catch(err => {
         if (err && err.name === 'AbortError') return;
         if (myTicket !== ticket) return;
         renderError((err && err.message) || 'Could not load quick answer.',
                     lastApiUrl, lastFallback, lastLabel, lastPrefs);
-      }})
-      .finally(() => {{
-        if (myTicket === ticket) {{ inFlight = false; setTriggerBusy(false); }}
-      }});
-  }};
-  window.addEventListener('pagehide', () => {{ if (activeCtrl) activeCtrl.abort(); }});
+      })
+      .finally(() => {
+        if (myTicket === ticket) { inFlight = false; setTriggerBusy(false); }
+      });
+  };
+  window.addEventListener('pagehide', () => { if (activeCtrl) activeCtrl.abort(); });
   const pending = slot.querySelector('.qpending[data-answer-url]');
-  if (pending) {{
+  if (pending) {
     loadAnswer(pending.dataset.answerUrl, pending.dataset.fallbackUrl || '',
                pending.dataset.engineLabel || '', pending.dataset.prefsUrl || '/preferences', true);
-  }}
-  document.addEventListener('click', e => {{
+  }
+  document.addEventListener('click', e => {
     const copyBtn = e.target.closest && e.target.closest('.qcopy');
-    if (copyBtn) {{
+    if (copyBtn) {
       const card = copyBtn.closest('.quick');
       if (!card) return;
       const text = copyCardText(card);
-      const setLabel = (lbl) => {{
+      const setLabel = (lbl) => {
         copyBtn.textContent = lbl;
-        setTimeout(() => {{ copyBtn.textContent = 'Copy'; }}, 1500);
-      }};
-      if (navigator.clipboard && navigator.clipboard.writeText) {{
-        navigator.clipboard.writeText(text).then(() => setLabel('Copied'), () => {{
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => setLabel('Copied'), () => {
           const ta = document.createElement('textarea');
           ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
           document.body.append(ta); ta.select();
-          try {{ setLabel(document.execCommand('copy') ? 'Copied' : 'Copy failed'); }}
-          catch (_) {{ setLabel('Copy failed'); }}
+          try { setLabel(document.execCommand('copy') ? 'Copied' : 'Copy failed'); }
+          catch (_) { setLabel('Copy failed'); }
           ta.remove();
-        }});
-      }} else {{
+        });
+      } else {
         const ta = document.createElement('textarea');
         ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
         document.body.append(ta); ta.select();
-        try {{ setLabel(document.execCommand('copy') ? 'Copied' : 'Copy failed'); }}
-        catch (_) {{ setLabel('Copy failed'); }}
+        try { setLabel(document.execCommand('copy') ? 'Copied' : 'Copy failed'); }
+        catch (_) { setLabel('Copy failed'); }
         ta.remove();
-      }}
+      }
       return;
-    }}
+    }
     const retryBtn = e.target.closest && e.target.closest('button[data-answer-retry], .qretry');
-    if (retryBtn) {{
+    if (retryBtn) {
       const card = retryBtn.closest('.quick');
       const api = (card && card.dataset.answerUrl) || lastApiUrl;
       if (!api) return;
@@ -1137,15 +1126,65 @@ document.addEventListener('click',e=>{{
                  (card && card.dataset.engineLabel) || lastLabel,
                  (card && card.dataset.prefsUrl) || lastPrefs, true);
       return;
-    }}
+    }
     const btn = e.target.closest && e.target.closest('a.qa-btn[data-answer-url]');
     if (!btn || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     loadAnswer(btn.dataset.answerUrl, btn.href,
                btn.dataset.engineLabel || '', btn.dataset.prefsUrl || '/preferences', false);
-  }});
-}})();
-</script></body></html>"""
+  });
+})();
+"""
+
+
+def _asset_hash(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
+
+
+CSS_HASH = _asset_hash(CSS)
+AUTOSUGGEST_JS_HASH = _asset_hash(AUTOSUGGEST_JS)
+APP_JS_HASH = _asset_hash(APP_JS)
+
+CSS_URL = f"/static/app.{CSS_HASH}.css"
+AUTOSUGGEST_JS_URL = f"/static/autosuggest.{AUTOSUGGEST_JS_HASH}.js"
+APP_JS_URL = f"/static/app.{APP_JS_HASH}.js"
+
+STATIC_ASSETS: dict[str, tuple[bytes, str, str]] = {
+    f"app.{CSS_HASH}.css": (
+        CSS.encode("utf-8"), "text/css; charset=utf-8", f'"{CSS_HASH}"'),
+    f"autosuggest.{AUTOSUGGEST_JS_HASH}.js": (
+        AUTOSUGGEST_JS.encode("utf-8"), "text/javascript; charset=utf-8", f'"{AUTOSUGGEST_JS_HASH}"'),
+    f"app.{APP_JS_HASH}.js": (
+        APP_JS.encode("utf-8"), "text/javascript; charset=utf-8", f'"{APP_JS_HASH}"'),
+}
+
+
+def layout(
+    title: str,
+    body: str,
+    theme: str = "",
+    impression_id: str = "",
+    extra_css: str = "",
+    include_suggest: bool = False,
+    include_app_js: bool = True,
+) -> str:
+    theme_attr = f' data-theme="{escape(theme)}"' if theme in ("light", "dark") else ""
+    extra_style = f"\n<style>{extra_css}</style>" if extra_css else ""
+    scripts = []
+    if include_suggest:
+        scripts.append(f'<script src="{AUTOSUGGEST_JS_URL}" defer></script>')
+    if include_app_js:
+        scripts.append(f'<script src="{APP_JS_URL}" defer></script>')
+    scripts_html = ("\n" + "\n".join(scripts)) if scripts else ""
+    return f"""<!doctype html>
+<html lang="en"{theme_attr}><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{escape(title)}</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="search" type="application/opensearchdescription+xml" title="trivet"
+      href="/opensearch.xml">
+<link rel="stylesheet" href="{CSS_URL}">{extra_style}</head>
+<body data-imp="{escape(impression_id)}">{body}{scripts_html}</body></html>"""
 
 
 # One hue per engine so the same name is always the same colour, in every theme.
@@ -1261,7 +1300,7 @@ def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
     <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a><a href="/about">About</a>
   </footer>
 </div></div>"""
-    return layout("trivet", body, theme)
+    return layout("trivet", body, theme, include_suggest=suggest)
 
 
 IMAGE_SIZE_LABELS = (
@@ -2356,7 +2395,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 </main>"""
     title_prefix = f"{q} · {capsule.name}" if (q and capsule and mode == "web") else q
     return layout(f"{title_prefix} · trivet" if title_prefix else "trivet", body, theme,
-                  impression_id)
+                  impression_id, include_suggest=suggest)
 
 
 def _safe_href(url: str) -> str:
@@ -2379,7 +2418,8 @@ def rate_limited(theme: str = "") -> str:
   many one client can issue per minute.</p>
   <p><a href="/">Back to search</a></p>
 </div></div>"""
-    return layout("Slow down · trivet", body, theme)
+    return layout("Slow down · trivet", body, theme,
+                  include_suggest=False, include_app_js=False)
 
 
 def _human_age(seconds: float) -> str:
@@ -2443,7 +2483,8 @@ def login(next_path: str = "/", error: str = "", theme: str = "",
 .home .err{color:var(--danger);font-size:13px;margin-top:14px}
 .home .hint{color:var(--muted);font-size:12px;margin-top:22px}
 """
-    return layout("Sign in · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("Sign in · trivet", body, theme,
+                  extra_css=extra, include_suggest=False, include_app_js=False)
 
 
 # --- "report a problem" ------------------------------------------------------
@@ -2708,7 +2749,8 @@ html[data-theme="dark"] .tablewrap{
 .report a{color:var(--muted)}
 .report a:hover{color:var(--fg)}
 """
-    return layout("Engine speed · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("Engine speed · trivet", body, theme,
+                  extra_css=extra, include_suggest=suggest)
 
 
 def feedback_page(totals: dict[str, int], positions: list[dict],
@@ -2843,7 +2885,8 @@ def feedback_page(totals: dict[str, int], positions: list[dict],
 .ok-msg{margin:10px 0 0;padding:9px 11px;border-left:2px solid var(--accent);border-radius:0 8px 8px 0;
   background:color-mix(in srgb, var(--accent) 8%, transparent);font-size:12.5px}
 """
-    return layout("Feedback & eval · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("Feedback & eval · trivet", body, theme,
+                  extra_css=extra, include_suggest=suggest)
 
 
 def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
@@ -2940,7 +2983,8 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
   background:color-mix(in srgb, var(--accent) 8%, transparent);font-size:12.5px}
 @media (max-width:720px){.evalrow{grid-template-columns:1fr}}
 """
-    return layout(f"Ranking · {q} · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout(f"Ranking · {q} · trivet", body, theme,
+                  extra_css=extra, include_suggest=suggest)
 
 
 def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
@@ -3206,7 +3250,9 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   .help .tip{left:0;right:0;width:auto;max-width:none}
 }
 """
-    return layout("Preferences · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("Preferences · trivet", body, theme,
+                  extra_css=extra,
+                  include_suggest=suggest and (suggest_any or suggest_engine == "local"))
 
 
 def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
@@ -3348,7 +3394,8 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
   .kacts{justify-content:flex-start}
 }
 """
-    return layout("API keys · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("API keys · trivet", body, theme,
+                  extra_css=extra, include_suggest=suggest)
 
 
 def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "",
@@ -3489,7 +3536,8 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
   .dadd button,.impform button{width:100%;padding:12px}
 }
 """
-    return layout("Personal domains · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("Personal domains · trivet", body, theme,
+                  extra_css=extra, include_suggest=suggest)
 
 
 def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
@@ -3672,7 +3720,8 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
   .cfield input,.cfield select{font-size:16px}
 }
 """
-    return layout("Capsules · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("Capsules · trivet", body, theme,
+                  extra_css=extra, include_suggest=suggest)
 
 
 def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | None,
@@ -3790,7 +3839,8 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
   .cfield input{font-size:16px}
 }
 """
-    return layout("Custom bangs · trivet", body, theme).replace("</style>", extra + "</style>")
+    return layout("Custom bangs · trivet", body, theme,
+                  extra_css=extra, include_suggest=suggest)
 
 
 def about(engines: list[Spec], theme: str = "", suggest: bool = False,
@@ -3827,7 +3877,7 @@ def about(engines: list[Spec], theme: str = "", suggest: bool = False,
   Duplicate URLs are collapsed before ranking. Syndicated copies of the same
   article are noted under the result, not merged away.</p>
 </div></div>"""
-    return layout("About · trivet", body, theme)
+    return layout("About · trivet", body, theme, include_suggest=suggest)
 
 
 def opensearch_xml(base: str, suggest_url: str = "") -> str:

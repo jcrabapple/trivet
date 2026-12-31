@@ -3298,3 +3298,116 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_static_hashed_assets_caching_csp_and_layout(env, monkeypatch):
+    import base64
+    from providers import BY_NAME, EngineResult, Hit
+
+    rd = _fresh("render")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    async def fake_run(cli, spec, query, limit, env_map, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=15, hits=[
+            Hit("Result One", "https://example.org/one", "python snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+
+    # 1. Unauthenticated access to hashed static assets works when TRIVET_USER/TRIVET_PASS are set.
+    expected_assets = [
+        (rd.CSS_URL, "text/css; charset=utf-8", rd.CSS, f'"{rd.CSS_HASH}"'),
+        (rd.AUTOSUGGEST_JS_URL, "text/javascript; charset=utf-8", rd.AUTOSUGGEST_JS, f'"{rd.AUTOSUGGEST_JS_HASH}"'),
+        (rd.APP_JS_URL, "text/javascript; charset=utf-8", rd.APP_JS, f'"{rd.APP_JS_HASH}"'),
+    ]
+    for url, ctype, content, etag in expected_assets:
+        resp = client.get(url)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == ctype
+        assert resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert resp.headers["etag"] == etag
+        assert resp.text == content
+
+        # Conditional GET with exact, weak, and multi-tag If-None-Match returns 304 + empty body.
+        for inm in (etag, f"W/{etag}", f'"other", {etag}'):
+            r304 = client.get(url, headers={"If-None-Match": inm})
+            assert r304.status_code == 304
+            assert r304.content == b""
+            assert r304.headers["etag"] == etag
+            assert r304.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        # Mismatched If-None-Match returns 200.
+        r200 = client.get(url, headers={"If-None-Match": '"stale"'})
+        assert r200.status_code == 200
+
+    # 2. Unknown names, mismatched hashes, and traversal paths under /static/ return 404.
+    for bad_path in ("/static/app.css", "/static/app.000000000000.css", "/static/app.py", "/static/..%2Fapp.py"):
+        assert client.get(bad_path).status_code == 404
+
+    # 3. Unauthenticated /login loads CSS link, includes login extra_css, omits both JS files, and has updated CSP.
+    r_login = client.get("/login")
+    assert r_login.status_code == 200
+    csp = r_login.headers["content-security-policy"]
+    assert "style-src 'self' 'unsafe-inline'" in csp
+    assert "script-src 'self' 'unsafe-inline'" in csp
+    assert "base-uri 'none'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert r_login.headers["x-content-type-options"] == "nosniff"
+    assert r_login.headers["referrer-policy"] == "no-referrer"
+    assert r_login.headers["x-frame-options"] == "DENY"
+    assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in r_login.text
+    assert ".login .sb{" in r_login.text
+    assert rd.AUTOSUGGEST_JS_URL not in r_login.text
+    assert rd.APP_JS_URL not in r_login.text
+    assert rd.CSS not in r_login.text
+    assert rd.APP_JS not in r_login.text
+
+    # 4. Authenticated HTML pages link hashed CSS, do not inline CSS/JS, and respect suggest flag.
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    for path in ("/", "/search?q=python&engines=brave", "/preferences", "/stats"):
+        resp = client.get(path, headers=hdrs)
+        assert resp.status_code == 200
+        assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in resp.text
+        assert rd.CSS not in resp.text
+        assert rd.AUTOSUGGEST_JS not in resp.text
+        assert rd.APP_JS not in resp.text
+        assert f'<script src="{rd.APP_JS_URL}" defer></script>' in resp.text
+
+    # Regression guard: / stays compact (does not inline 56 KB of static assets) and omits autosuggest when disabled.
+    r_home = client.get("/", headers={**hdrs, "Cookie": "tv_suggest=0"})
+    assert r_home.status_code == 200
+    assert len(r_home.content) < 10_000
+    assert rd.AUTOSUGGEST_JS_URL not in r_home.text
+    assert f'<script src="{rd.APP_JS_URL}" defer></script>' in r_home.text
+
+    # Suggest enabled includes autosuggest script; rate_limited omits both scripts.
+    home_suggest = rd.home([BY_NAME["brave"]], [BY_NAME["brave"]], suggest=True)
+    assert f'<script src="{rd.AUTOSUGGEST_JS_URL}" defer></script>' in home_suggest
+    assert f'<script src="{rd.APP_JS_URL}" defer></script>' in home_suggest
+    rl_html = rd.rate_limited()
+    assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in rl_html
+    assert rd.AUTOSUGGEST_JS_URL not in rl_html
+    assert rd.APP_JS_URL not in rl_html
+    assert "<style>" not in rl_html
+
+    # 5. All nine secondary page renderers emit page-specific extra_css via <style>...</style>.
+    secondary_pages = [
+        (rd.login(), ".login .sb{"),
+        (rd.stats_page([], 24), ".qbar{"),
+        (rd.feedback_page({}, [], [], [], {}, []), ".expbtn{"),
+        (rd.rank_debug("q", [], [], _fresh("ranking").load_config(), False), ".evalbox{"),
+        (rd.preferences([BY_NAME["brave"]], {"brave"}, "", "moderate", 10), ".prefs select{"),
+        (rd.keys_page([BY_NAME["brave"]], {}, True, "tok"), ".krow{"),
+        (rd.domains_page([], "tok"), ".dadd{"),
+        (rd.capsules_page([], None, "tok"), ".cgrid{"),
+        (rd.bangs_page([], 0, None, "tok"), ".cfield{"),
+    ]
+    for html_out, marker in secondary_pages:
+        assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in html_out
+        assert "<style>" in html_out and "</style>" in html_out
+        assert marker in html_out
+        assert rd.CSS not in html_out
+

@@ -157,7 +157,7 @@ async def require_auth(request: Request, call_next):
     beacon should get a clean failure, not an HTML login page.
     """
     path = request.url.path
-    if not (AUTH_USER and AUTH_PASS) or path in PUBLIC_PATHS:
+    if not (AUTH_USER and AUTH_PASS) or path in PUBLIC_PATHS or path.startswith("/static/"):
         return await call_next(request)
     sess_user = auth.verify_token(_session(request))
     if sess_user is not None and hmac.compare_digest(sess_user, AUTH_USER):
@@ -190,14 +190,13 @@ async def require_auth(request: Request, call_next):
 async def security_headers(request: Request, call_next):
     """Registered after require_auth, so it also wraps redirects and 401s.
 
-    The page has one inline <style> and one inline <script> and loads nothing
-    external, so a strict policy costs nothing. `unsafe-inline` is required by the
-    inline beacon; frame-ancestors, base-uri and form-action still bite.
+    The page loads self-hosted content-hashed static CSS/JS plus small page-specific
+    inline styles and confirmation handlers, and loads nothing external.
     """
     response = await call_next(request)
     response.headers.setdefault(
         "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
         "base-uri 'none'; frame-ancestors 'none'")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -1600,6 +1599,38 @@ async def opensearch(request: Request) -> Response:
 @app.get("/favicon.svg")
 async def favicon() -> Response:
     return Response(render.FAVICON, media_type="image/svg+xml")
+
+
+STATIC_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    for raw in if_none_match.split(","):
+        tag = raw.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
+@app.get("/static/{name}")
+async def static_asset(name: str, request: Request) -> Response:
+    asset = render.STATIC_ASSETS.get(name)
+    if asset is None:
+        return Response("Not Found", status_code=404, media_type="text/plain")
+    body, media_type, etag = asset
+    headers = {
+        "Cache-Control": STATIC_CACHE_CONTROL,
+        "ETag": etag,
+    }
+    if _etag_matches(request.headers.get("if-none-match", ""), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type=media_type, headers=headers)
 
 
 @app.post("/domains/action")
