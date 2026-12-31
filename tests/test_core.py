@@ -767,6 +767,156 @@ def test_news_ranker_prefers_fresh_stories_and_consensus(env):
     assert urls[2] == "https://9to5linux.com/lk72"
 
 
+def test_order_images_rules_reputation_size_and_tiny_icons(env):
+    merge_mod = _fresh("merge")
+    rep_mod = _fresh("reputation")
+    qp_mod = _fresh("query_parser")
+    app_mod = _fresh("app")
+
+    blocked = merge_mod.MergedHit(
+        title="Blocked", url="https://blocked.example/a.jpg",
+        score=0.090, best_rank=1, width=1200, height=800,
+    )
+    pinned_low = merge_mod.MergedHit(
+        title="Pinned", url="https://pinned.example/b.jpg",
+        score=0.005, best_rank=5, width=1200, height=800,
+        published="2020-01-01T00:00:00Z",
+    )
+    normal_high = merge_mod.MergedHit(
+        title="Normal", url="https://normal.example/c.jpg",
+        score=0.050, best_rank=1, width=1200, height=800,
+        published="2020-01-01T00:00:00Z",
+    )
+    tiny_icon = merge_mod.MergedHit(
+        title="Tiny", url="https://tiny.example/icon.png",
+        score=0.050, best_rank=1, width=64, height=64,
+    )
+    unknown_dims = merge_mod.MergedHit(
+        title="UnknownDims", url="https://unknown.example/d.jpg",
+        score=0.050, best_rank=2, width=0, height=0,
+    )
+    raised_list_flagged = merge_mod.MergedHit(
+        title="RaisedList", url="https://listflag.example/e.jpg",
+        score=0.020, best_rank=3, width=1200, height=800,
+    )
+    raised_adguard_flagged = merge_mod.MergedHit(
+        title="RaisedAdguard", url="https://agflag.example/f.jpg",
+        score=0.020, best_rank=4, width=1200, height=800,
+    )
+
+    user_rules = {
+        "blocked.example": "block",
+        "pinned.example": "pin",
+        "listflag.example": "raise",
+        "agflag.example": "raise",
+    }
+    reps = {
+        "listflag.example": rep_mod.Reputation("listflag.example", category="spam", source="list"),
+        "agflag.example": rep_mod.Reputation("agflag.example", category="spam", source="adguard"),
+    }
+    # Image queries must ignore after:/before: date bounds even when hit.published is set.
+    parsed = qp_mod.parse("cats after:2025-01-01")
+
+    ranked = app_mod._order_images(
+        [blocked, pinned_low, normal_high, tiny_icon, unknown_dims,
+         raised_list_flagged, raised_adguard_flagged],
+        reps=reps, user_rules=user_rules, parsed_query=parsed,
+    )
+    by_url = {r.hit.url: r for r in ranked}
+    urls = [r.hit.url for r in ranked]
+
+    assert "https://blocked.example/a.jpg" not in by_url
+    # Pin-first sorting puts pinned_low ahead of higher-scoring normal_high.
+    assert urls[0] == "https://pinned.example/b.jpg"
+    assert by_url["https://pinned.example/b.jpg"].score == pytest.approx(0.025)
+    # Normal (best_rank=1) beats unknown_dims (best_rank=2, no tiny penalty) which beats tiny_icon (-0.004).
+    assert urls[1] == "https://normal.example/c.jpg"
+    assert urls[2] == "https://unknown.example/d.jpg"
+    assert by_url["https://unknown.example/d.jpg"].score == pytest.approx(0.050)
+    assert urls[3] == "https://tiny.example/icon.png"
+    assert by_url["https://tiny.example/icon.png"].score == pytest.approx(0.046)
+    # List-sourced reputation flag is exempt for raised domain; adguard-sourced flag is still penalized.
+    assert by_url["https://listflag.example/e.jpg"].score == pytest.approx(0.032)
+    assert by_url["https://agflag.example/f.jpg"].score == pytest.approx(0.026)
+
+    # img_size filter excludes small and unknown-dimension images.
+    large_only = app_mod._order_images(
+        [normal_high, tiny_icon, unknown_dims], img_size="large",
+    )
+    assert [r.hit.url for r in large_only] == ["https://normal.example/c.jpg"]
+
+
+def test_order_news_rules_reputation_date_bounds_and_recency(env, monkeypatch):
+    merge_mod = _fresh("merge")
+    rep_mod = _fresh("reputation")
+    qp_mod = _fresh("query_parser")
+    app_mod = _fresh("app")
+
+    now_calls = 0
+    fixed_now = 1_760_000_000.0
+
+    def fake_time():
+        nonlocal now_calls
+        now_calls += 1
+        return fixed_now
+
+    monkeypatch.setattr(app_mod.time, "time", fake_time)
+
+    blocked = merge_mod.MergedHit(
+        title="Blocked", url="https://blocked.example/1",
+        score=0.090, best_rank=1, published="1 hour ago",
+    )
+    too_old = merge_mod.MergedHit(
+        title="TooOld", url="https://old.example/2",
+        score=0.080, best_rank=1, published="2020-01-01T00:00:00Z",
+    )
+    pinned_list_flagged = merge_mod.MergedHit(
+        title="Pinned", url="https://pinned.example/3",
+        score=0.005, best_rank=5, published=None,
+    )
+    fresh = merge_mod.MergedHit(
+        title="Fresh", url="https://fresh.example/4",
+        score=0.020, best_rank=2, published="36 hours ago",
+    )
+    flagged_adguard = merge_mod.MergedHit(
+        title="Flagged", url="https://flagged.example/5",
+        score=0.020, best_rank=1, published="36 hours ago",
+    )
+
+    user_rules = {
+        "blocked.example": "block",
+        "pinned.example": "pin",
+    }
+    reps = {
+        "pinned.example": rep_mod.Reputation("pinned.example", category="malware", source="list"),
+        "flagged.example": rep_mod.Reputation("flagged.example", category="malware", source="adguard"),
+    }
+    parsed = qp_mod.parse("kernel after:2024-01-01")
+
+    ranked = app_mod._order_news(
+        [blocked, too_old, pinned_list_flagged, fresh, flagged_adguard],
+        reps=reps, user_rules=user_rules, parsed_query=parsed,
+    )
+    by_url = {r.hit.url: r for r in ranked}
+    urls = [r.hit.url for r in ranked]
+
+    # time.time() is captured once per _order_news call.
+    assert now_calls == 1
+    assert "https://blocked.example/1" not in by_url
+    assert "https://old.example/2" not in by_url
+    # Pin-first beats fresh; list-source malware flag is exempt on pinned domain; unknown age adds 0.0015.
+    assert urls == [
+        "https://pinned.example/3",
+        "https://fresh.example/4",
+        "https://flagged.example/5",
+    ]
+    assert by_url["https://pinned.example/3"].score == pytest.approx(0.005 + 0.020 + 0.0015)
+    # 36h age -> 0.018 / (1 + 36/36) = 0.009 recency bonus.
+    assert by_url["https://fresh.example/4"].score == pytest.approx(0.020 + 0.009)
+    # Adguard malware penalty (-0.010) applies to flagged.example.
+    assert by_url["https://flagged.example/5"].score == pytest.approx(0.020 + 0.009 - 0.010)
+
+
 def test_strip_leading_title_cleans_duplicated_headlines(env):
     providers = _fresh("providers")
     title = "Longtime Linux Developer Steps Down From Some Roles"
@@ -1795,7 +1945,7 @@ def test_capsules_indie_web_discussions_docs_academic_and_custom(env, tmp_path, 
     sw_file = tmp_path / "smallweb.txt"
     sw_file.write_text("https://coolperson.blog/feed.xml\nhttps://www.reddit.com/r/x.rss\n")
     monkeypatch.setattr(sw, "PATH", str(sw_file))
-    sw._state["mtime"] = 0.0
+    sw._dataset.invalidate()
 
     caps = _fresh("capsules")
     ranking = _fresh("ranking")
@@ -2331,7 +2481,7 @@ def test_custom_bangs_override_builtin_and_local_bang_search(env, tmp_path, monk
          "u": "https://hn.algolia.com/?q={{{s}}}"},
     ]))
     monkeypatch.setattr(b, "PATH", str(bfile))
-    b._state["mtime"] = 0.0
+    b._dataset.invalidate()
 
     # Custom bang supports %s placeholder and overrides built-in !hn.
     saved = b.save_custom("!hn", "My HN Mirror", "https://hn.local/search?q=%s")
@@ -2432,7 +2582,7 @@ def test_indie_web_capsule_upstream_steering_and_tiered_ranking(env, tmp_path, m
     sw_file = tmp_path / "smallweb.txt"
     sw_file.write_text("https://verified-author.blog/rss.xml\n")
     monkeypatch.setattr(sw, "PATH", str(sw_file))
-    sw._state["mtime"] = 0.0
+    sw._dataset.invalidate()
 
     caps = _fresh("capsules")
     providers = _fresh("providers")
@@ -3025,7 +3175,7 @@ def test_pipeline_fixes_capsules_operators_bangs_ublacklist_and_instant(env, tmp
          "u": "/search?q={{{s}}}+site:cppreference.com"},
     ]))
     monkeypatch.setattr(bg, "PATH", str(bfile))
-    bg._state["mtime"] = 0.0
+    bg._dataset.invalidate()
     assert bg.resolve("if !x in bash") is None
     cpp = bg.resolve("!cpp std::vector")
     assert cpp is not None and cpp["url"].startswith("/search?q=")
@@ -3483,6 +3633,211 @@ def test_pr10_pr11_pr12_pr13_lightbox_prefs_and_filters(env):
     assert post_res.cookies["tv_per"] == "30"
 
 
+def test_validate_prefs_shared_across_form_post_and_restore(env, monkeypatch):
+    import base64
+    import json
+    import re
+    import prefs_store
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [
+        app_mod.BY_NAME["brave"],
+        app_mod.BY_NAME["serper"],
+        app_mod.BY_NAME["exa"],
+    ]
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    prefs_page = client.get("/preferences", headers=hdrs)
+    assert prefs_page.status_code == 200
+    csrf = re.search(r'name="csrf" value="([^"]+)"', prefs_page.text).group(1)
+
+    def _unquote_cookie(val: str) -> str:
+        return val.strip('"').replace("\\054", ",")
+
+    def _encode_raw(payload: dict) -> str:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    # 1. Form POST covering all 12 ALLOWED_KEYS with multi-value engines.
+    form_resp = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "engines": ["brave", "exa"],
+            "theme": "dark",
+            "ss": "strict",
+            "per": "20",
+            "newtab": "1",
+            "suggest": "1",
+            "suggest_engine": "serper",
+            "answer": "1",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+            "deep": "always",
+            "affinity": "1",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert form_resp.status_code == 303
+    expected_form = {
+        "engines": "brave,exa",
+        "theme": "dark",
+        "ss": "strict",
+        "per": "20",
+        "newtab": "1",
+        "suggest": "1",
+        "suggest_engine": "serper",
+        "answer": "1",
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": "1",
+    }
+    assert set(expected_form) == prefs_store.ALLOWED_KEYS
+    for k, v in expected_form.items():
+        assert _unquote_cookie(form_resp.cookies[f"tv_{k}"]) == v
+    assert prefs_store.load("admin") == expected_form
+
+    # 2. Form POST edge cases: CSV engines, non-normalized engines (no strip/dedup),
+    #    newtab truthiness vs strict == "1" for other flags, invalid per/theme/ss/deep.
+    csv_resp = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "engines": " brave ,brave,brave,unknown",
+            "theme": "sepia",
+            "ss": "extreme",
+            "per": "abc",
+            "newtab": "yes",
+            "suggest": "yes",
+            "suggest_engine": "bogus",
+            "answer": "0",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+            "deep": "sometimes",
+            "affinity": "yes",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert csv_resp.status_code == 303
+    assert _unquote_cookie(csv_resp.cookies["tv_engines"]) == "brave,brave"
+    assert _unquote_cookie(csv_resp.cookies["tv_theme"]) == ""
+    assert csv_resp.cookies["tv_ss"] == "moderate"
+    assert csv_resp.cookies["tv_per"] == "10"
+    assert csv_resp.cookies["tv_newtab"] == "1"
+    assert csv_resp.cookies["tv_suggest"] == "0"
+    assert csv_resp.cookies["tv_suggest_engine"] == "auto"
+    assert csv_resp.cookies["tv_answer"] == "0"
+    assert csv_resp.cookies["tv_answer_auto"] == "0"
+    assert csv_resp.cookies["tv_deep"] == "auto"
+    assert csv_resp.cookies["tv_affinity"] == "0"
+
+    # 3. Sync-code restore covering all 12 keys, stripping/deduping engines, JSON types.
+    restore_payload = {
+        "engines": " brave , exa , brave , bogus ",
+        "theme": "light",
+        "ss": "off",
+        "per": 30,
+        "newtab": True,
+        "suggest": 1,
+        "suggest_engine": "local",
+        "answer": True,
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": True,
+    }
+    code = _encode_raw(restore_payload)
+    res = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert res.status_code == 303 and "restored=1" in res.headers["location"]
+    expected_restore = {
+        "engines": "brave,exa",
+        "theme": "light",
+        "ss": "off",
+        "per": "30",
+        "newtab": "1",
+        "suggest": "1",
+        "suggest_engine": "local",
+        "answer": "1",
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": "1",
+    }
+    for k, v in expected_restore.items():
+        assert _unquote_cookie(res.cookies[f"tv_{k}"]) == v
+    assert prefs_store.load("admin") == expected_restore
+
+    # 4. Restore edge cases: JSON null per, strict _pref_flag for newtab, list engines dedup.
+    edge_code = _encode_raw({
+        "engines": [" serper ", "serper", "unknown"],
+        "per": None,
+        "newtab": "yes",
+        "answer": False,
+        "answer_auto": True,
+    })
+    edge_res = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": edge_code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert edge_res.status_code == 303
+    assert edge_res.cookies["tv_engines"] == "serper"
+    assert edge_res.cookies["tv_per"] == "10"
+    assert edge_res.cookies["tv_newtab"] == "0"
+    assert edge_res.cookies["tv_answer"] == "0"
+    assert edge_res.cookies["tv_answer_auto"] == "0"
+
+    # 5. Missing provider keys gate answer and suggest (except local suggest) on both paths.
+    app_mod.ENGINES = []
+    monkeypatch.setattr(app_mod, "_suggest_providers", lambda: [])
+    no_prov_form = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "suggest": "1",
+            "suggest_engine": "serper",
+            "answer": "1",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert no_prov_form.cookies["tv_suggest"] == "0"
+    assert no_prov_form.cookies["tv_suggest_engine"] == "auto"
+    assert no_prov_form.cookies["tv_answer"] == "0"
+    assert no_prov_form.cookies["tv_answer_engine"].strip('"') == ""
+    assert no_prov_form.cookies["tv_answer_auto"] == "0"
+
+    local_code = _encode_raw({
+        "suggest": True,
+        "suggest_engine": "local",
+        "answer": True,
+        "answer_engine": "exa",
+        "answer_auto": True,
+    })
+    no_prov_restore = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": local_code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert no_prov_restore.cookies["tv_suggest"] == "1"
+    assert no_prov_restore.cookies["tv_suggest_engine"] == "local"
+    assert no_prov_restore.cookies["tv_answer"] == "0"
+    assert no_prov_restore.cookies["tv_answer_engine"].strip('"') == ""
+    assert no_prov_restore.cookies["tv_answer_auto"] == "0"
+
+
 def test_pr14_classify_error_cooldown_cache_and_stats_latest(env, monkeypatch):
     import asyncio
     from providers import BY_NAME, EngineResult, Hit
@@ -3644,3 +3999,818 @@ def test_debug_rank_enforces_shared_search_rate_limit(env, monkeypatch):
     r_empty_after = client.get("/debug/rank?q=", headers=hdrs)
     assert r_empty_after.status_code == 200
     assert "Add ?q=your+query" in r_empty_after.text
+
+
+def test_provider_time_range_safesearch_and_firecrawl_auth_headers(env):
+    import asyncio
+    import json
+    import httpx
+
+    providers = _fresh("providers")
+    seen: list[tuple[str, str, dict[str, str], dict[str, str], dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        seen.append((
+            request.method,
+            str(request.url).split("?", 1)[0],
+            dict(request.url.params),
+            {k.lower(): v for k, v in request.headers.items()},
+            body,
+        ))
+        url = str(request.url)
+        if "api.search.brave.com/res/v1/web/search" in url:
+            return httpx.Response(200, json={"web": {"results": []}})
+        if "api.search.brave.com/res/v1/images/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "api.search.brave.com/res/v1/news/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "api.tavily.com/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "google.serper.dev/search" in url:
+            return httpx.Response(200, json={"organic": []})
+        if "google.serper.dev/images" in url:
+            return httpx.Response(200, json={"images": []})
+        if "google.serper.dev/news" in url:
+            return httpx.Response(200, json={"news": []})
+        if "api.firecrawl.dev/v2/search" in url:
+            return httpx.Response(200, json={"data": {"web": [], "images": [], "news": []}})
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            # Brave web, images (moderate -> strict, off -> off), and news
+            await providers.brave(client, "rust", 10, "b-key",
+                                  providers.QueryOpts(time_range="week", safesearch="moderate"))
+            await providers.brave_images(client, "rust", 150, "b-key",
+                                         providers.QueryOpts(time_range="month", safesearch="moderate"))
+            await providers.brave_images(client, "rust", 10, "b-key",
+                                         providers.QueryOpts(time_range="any", safesearch="off"))
+            await providers.brave_news(client, "rust", 10, "b-key",
+                                       providers.QueryOpts(time_range="day", safesearch="strict"))
+
+            # Tavily web and news day counts
+            await providers.tavily(client, "rust", 10, "t-key",
+                                   providers.QueryOpts(time_range="year"))
+            await providers.tavily_news(client, "rust", 10, "t-key",
+                                        providers.QueryOpts(time_range="any"))
+
+            # Serper web, images, and news (tbs + safe="active" only when strict)
+            await providers.serper(client, "rust", 10, "s-key",
+                                   providers.QueryOpts(time_range="day", safesearch="strict"))
+            await providers.serper_images(client, "rust", 150, "s-key",
+                                          providers.QueryOpts(time_range="week", safesearch="moderate"))
+            await providers.serper_news(client, "rust", 10, "s-key",
+                                        providers.QueryOpts(time_range="any", safesearch="off"))
+
+            # Firecrawl web, images, and news (tbs + conditional Authorization header)
+            await providers.firecrawl(client, "rust", 10, "",
+                                      providers.QueryOpts(time_range="month"))
+            await providers.firecrawl_images(client, "rust", 80, "fc-key",
+                                             providers.QueryOpts(time_range="year"))
+            await providers.firecrawl_news(client, "rust", 80, "",
+                                           providers.QueryOpts(time_range="any"))
+
+    asyncio.run(exercise())
+
+    # Brave assertions
+    _, u0, p0, h0, _ = seen[0]
+    assert u0 == "https://api.search.brave.com/res/v1/web/search"
+    assert p0["freshness"] == "pw" and p0["safesearch"] == "moderate"
+    assert h0["x-subscription-token"] == "b-key"
+
+    _, u1, p1, _, _ = seen[1]
+    assert u1 == "https://api.search.brave.com/res/v1/images/search"
+    assert p1["freshness"] == "pm" and p1["safesearch"] == "strict" and p1["count"] == "100"
+
+    _, _, p2, _, _ = seen[2]
+    assert "freshness" not in p2 and p2["safesearch"] == "off"
+
+    _, u3, p3, _, _ = seen[3]
+    assert u3 == "https://api.search.brave.com/res/v1/news/search"
+    assert p3["freshness"] == "pd" and p3["safesearch"] == "strict"
+
+    # Tavily assertions
+    assert seen[4][4]["days"] == 366
+    assert "days" not in seen[5][4] and seen[5][4]["topic"] == "news"
+
+    # Serper assertions
+    _, u6, _, h6, b6 = seen[6]
+    assert u6 == "https://google.serper.dev/search"
+    assert h6["x-api-key"] == "s-key"
+    assert b6["tbs"] == "qdr:d" and b6["safe"] == "active" and b6["num"] == 10
+
+    _, u7, _, _, b7 = seen[7]
+    assert u7 == "https://google.serper.dev/images"
+    assert b7["tbs"] == "qdr:w" and "safe" not in b7 and b7["num"] == 100
+
+    _, u8, _, _, b8 = seen[8]
+    assert u8 == "https://google.serper.dev/news"
+    assert "tbs" not in b8 and "safe" not in b8 and b8["num"] == 10
+
+    # Firecrawl assertions
+    _, u9, _, h9, b9 = seen[9]
+    assert u9 == "https://api.firecrawl.dev/v2/search"
+    assert "authorization" not in h9
+    assert b9["tbs"] == "qdr:m" and "sources" not in b9 and b9["limit"] == 10
+
+    _, u10, _, h10, b10 = seen[10]
+    assert u10 == "https://api.firecrawl.dev/v2/search"
+    assert h10["authorization"] == "Bearer fc-key"
+    assert b10["tbs"] == "qdr:y" and b10["sources"] == ["images"] and b10["limit"] == 50
+
+    _, u11, _, h11, b11 = seen[11]
+    assert u11 == "https://api.firecrawl.dev/v2/search"
+    assert "authorization" not in h11
+    assert "tbs" not in b11 and b11["sources"] == ["news"] and b11["limit"] == 50
+
+
+def test_news_adapters_normalize_hits_densely_and_clean_fields(env):
+    import asyncio
+    import httpx
+
+    providers = _fresh("providers")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.search.brave.com/res/v1/news/search" in url:
+            return httpx.Response(200, json={"results": [
+                "not-a-dict",
+                {"url": "javascript:alert(1)", "title": "XSS"},
+                {
+                    "url": "https://lwn.net/Articles/100",
+                    "title": "Linux Kernel 7.2 Released Today",
+                    "description": "Linux Kernel 7.2 Released Today - <b>Big</b> changes landed.",
+                    "page_age": "2026-11-10T12:00:00",
+                    "age": "6 hours ago",
+                    "profile": {"name": "<b>LWN.net</b>"},
+                },
+                {
+                    "url": "https://phoronix.com/news/200",
+                    "title": "Mesa Driver Update",
+                    "description": "Performance gains across GPUs.",
+                    "age": "2 hours ago",
+                    "profile": "unexpected-string",
+                },
+            ]})
+        if "google.serper.dev/news" in url:
+            return httpx.Response(200, json={"news": [
+                None,
+                {"link": "data:text/html,bad", "title": "Bad"},
+                {
+                    "link": "https://arstechnica.com/story-1",
+                    "title": "Ars Story Headline Here",
+                    "snippet": "Ars Story Headline Here — Detailed reporting follows.",
+                    "date": "3 hours ago",
+                    "source": "Ars Technica",
+                },
+                {
+                    "url": "https://example.org/fallback-url",
+                    "title": "Fallback URL Story",
+                    "snippet": "Uses **url** when link is absent.",
+                    "date": "1 day ago",
+                    "source": "Example News",
+                },
+            ]})
+        if "api.firecrawl.dev/v2/search" in url:
+            return httpx.Response(200, json={"data": {"news": [
+                42,
+                {"url": "ftp://example.com/nope", "title": "Bad scheme"},
+                {
+                    "url": "https://news.example/one",
+                    "title": "Firecrawl Primary Headline",
+                    "snippet": "Firecrawl Primary Headline: Actual summary text.",
+                    "date": "4 hours ago",
+                },
+                {
+                    "url": "https://news.example/two",
+                    "title": "",
+                    "description": "Falls back to **description** field.",
+                    "date": "2 days ago",
+                },
+            ]}})
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async def exercise():
+        opts = providers.QueryOpts(time_range="week")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            b_hits, b_cost = await providers.brave_news(client, "linux", 10, "b-key", opts)
+            s_hits, s_cost = await providers.serper_news(client, "linux", 10, "s-key", opts)
+            f_hits, f_cost = await providers.firecrawl_news(client, "linux", 10, "", opts)
+            return (b_hits, b_cost), (s_hits, s_cost), (f_hits, f_cost)
+
+    (b_hits, b_cost), (s_hits, s_cost), (f_hits, f_cost) = asyncio.run(exercise())
+
+    # Brave news
+    assert b_cost is None
+    assert [h.rank for h in b_hits] == [1, 2]
+    assert b_hits[0].engine == "brave"
+    assert b_hits[0].url == "https://lwn.net/Articles/100"
+    assert b_hits[0].snippet == "Big changes landed."
+    assert b_hits[0].published == "2026-11-10T12:00:00"  # page_age preferred over age
+    assert b_hits[0].source_name == "LWN.net"
+    assert b_hits[1].published == "2 hours ago"          # falls back to age
+    assert b_hits[1].source_name == ""                   # non-dict profile handled safely
+
+    # Serper news
+    assert s_cost is None
+    assert [h.rank for h in s_hits] == [1, 2]
+    assert s_hits[0].engine == "serper"
+    assert s_hits[0].url == "https://arstechnica.com/story-1"
+    assert s_hits[0].snippet == "Detailed reporting follows."
+    assert s_hits[0].published == "3 hours ago"
+    assert s_hits[0].source_name == "Ars Technica"
+    assert s_hits[1].url == "https://example.org/fallback-url"
+    assert s_hits[1].snippet == "Uses url when link is absent."
+    assert s_hits[1].source_name == "Example News"
+
+    # Firecrawl news
+    assert f_cost is None
+    assert [h.rank for h in f_hits] == [1, 2]
+    assert f_hits[0].engine == "firecrawl"
+    assert f_hits[0].snippet == "Actual summary text."
+    assert f_hits[0].published == "4 hours ago"
+    assert f_hits[0].source_name == ""
+    assert f_hits[1].title == "https://news.example/two"
+    assert f_hits[1].snippet == "Falls back to description field."
+    assert f_hits[1].source_name == ""
+
+
+def test_clicks_prune_uses_ts_index(env):
+    fb = _fresh("feedback")
+    with fb._conn() as conn:
+        rows = conn.execute(
+            "EXPLAIN QUERY PLAN DELETE FROM clicks WHERE ts < ?",
+            (0.0,),
+        ).fetchall()
+    plan = " ".join(str(row[-1]) for row in rows)
+    assert "idx_click_ts" in plan
+    assert "SCAN clicks" not in plan
+
+
+def test_feedback_prune_respects_retention_days(env):
+    import time
+
+    fb = _fresh("feedback")
+    now = time.time()
+    expired_ts = now - (fb.RETENTION_DAYS + 1) * 86400
+    recent_ts = now - (fb.RETENTION_DAYS - 1) * 86400
+
+    with fb._conn() as conn:
+        conn.executemany(
+            "INSERT INTO impressions (impression_id, ts, query, ranker, engines,"
+            " position, url, domain, score, features, is_test)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("imp_old", expired_ts, "old query", "v1", "brave", 1,
+                 "https://old.example/a", "old.example", 0.5, "{}", 0),
+                ("imp_new", recent_ts, "new query", "v1", "brave", 1,
+                 "https://new.example/a", "new.example", 0.5, "{}", 0),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO clicks (ts, impression_id, position, url, is_test)"
+            " VALUES (?,?,?,?,?)",
+            [
+                (expired_ts, "imp_old", 1, "https://old.example/a", 0),
+                (recent_ts, "imp_new", 1, "https://new.example/a", 0),
+            ],
+        )
+        fb._prune(conn)
+        imp_ids = [r[0] for r in conn.execute("SELECT impression_id FROM impressions").fetchall()]
+        click_ids = [r[0] for r in conn.execute("SELECT impression_id FROM clicks").fetchall()]
+
+    assert imp_ids == ["imp_new"]
+    assert click_ids == ["imp_new"]
+
+
+# --------------------------------------------------------------- RemoteDataset
+class _FakeHTTPResponse:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def read(self, n: int = -1) -> bytes:
+        return self._payload if n < 0 else self._payload[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_remote_dataset_atomic_refresh_and_failure_cleanup(env, tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    ds_mod = _fresh("dataset")
+    target = tmp_path / "nested" / "items.txt"
+
+    def parse_lines(path: str) -> list[str]:
+        with open(path) as fh:
+            return [line.strip() for line in fh if line.strip()]
+
+    ds = ds_mod.RemoteDataset("https://example.test/items.txt", str(target), 7, parse_lines, [])
+
+    # Initial refresh creates parent directories and atomically writes the file.
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda url, timeout=30: _FakeHTTPResponse(b"alpha\nbeta\n"),
+    )
+    assert ds.refresh() == 2
+    assert target.read_text() == "alpha\nbeta\n"
+    assert ds.size() == 2
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Network failure preserves the previous cached file and leaves no .tmp files.
+    def fail_open(url, timeout=30):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_open)
+    assert ds.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+    assert ds.load() == ["alpha", "beta"]
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Failure during os.replace cleans up the .tmp file and preserves existing data.
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda url, timeout=30: _FakeHTTPResponse(b"gamma\n"),
+    )
+    monkeypatch.setattr(ds_mod.os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("disk full")))
+    assert ds.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Oversized response is rejected without touching the existing file.
+    capped = ds_mod.RemoteDataset("https://example.test/items.txt", str(target), 7, parse_lines, [], max_bytes=4)
+    assert capped.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+
+
+def test_remote_dataset_mtime_cache_invalidation_and_ensure(env, tmp_path, monkeypatch):
+    import time
+    import urllib.request
+
+    ds_mod = _fresh("dataset")
+    target = tmp_path / "cached.txt"
+    parse_calls = 0
+
+    def parse_lines(path: str) -> list[str]:
+        nonlocal parse_calls
+        parse_calls += 1
+        with open(path) as fh:
+            text = fh.read()
+        if "BAD" in text:
+            raise ValueError("corrupt")
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
+    ds = ds_mod.RemoteDataset("https://example.test/cached.txt", str(target), 7, parse_lines, [])
+
+    # Missing file returns empty without invoking parser.
+    assert ds.load() == []
+    assert ds.size() == 0
+    assert parse_calls == 0
+
+    # First load parses; second load with same mtime hits cache.
+    target.write_text("one\ntwo\n")
+    assert ds.load() == ["one", "two"]
+    assert ds.load() == ["one", "two"]
+    assert parse_calls == 1
+
+    # Updating mtime invalidates cache and reloads.
+    target.write_text("one\ntwo\nthree\n")
+    st = target.stat()
+    os.utime(target, (st.st_atime, st.st_mtime + 10))
+    assert ds.load() == ["one", "two", "three"]
+    assert parse_calls == 2
+
+    # Explicit invalidate() forces a re-parse even at the same mtime.
+    ds.invalidate()
+    assert ds.load() == ["one", "two", "three"]
+    assert parse_calls == 3
+
+    # Parser ValueError returns empty collection.
+    target.write_text("BAD\n")
+    os.utime(target, (st.st_atime, st.st_mtime + 20))
+    assert ds.load() == []
+
+    # ensure() skips refresh when fresh, refreshes when stale or missing.
+    refresh_calls = 0
+
+    def fake_open(url, timeout=30):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return _FakeHTTPResponse(b"fresh\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+    target.write_text("ok\n")
+    now = time.time()
+    os.utime(target, (now, now))
+    ds.ensure()
+    assert refresh_calls == 0
+
+    # Make file older than max_age_days -> ensure() refreshes.
+    old = now - 8 * 86400
+    os.utime(target, (old, old))
+    ds.ensure()
+    assert refresh_calls == 1
+    assert ds.load() == ["fresh"]
+
+    # Missing file -> ensure() refreshes.
+    target.unlink()
+    ds.ensure()
+    assert refresh_calls == 2
+    assert ds.load() == ["fresh"]
+
+    # Explicit max_age_days=0 refreshes a file older than 0 seconds.
+    os.utime(target, (now - 5, now - 5))
+    ds.ensure(max_age_days=0)
+    assert refresh_calls == 3
+
+
+def test_bangs_and_smallweb_delegate_to_remote_dataset(env, tmp_path, monkeypatch):
+    import json
+    import urllib.request
+
+    b = _fresh("bangs")
+    sw = _fresh("smallweb")
+    bfile = tmp_path / "bangs.json"
+    swfile = tmp_path / "smallweb.txt"
+    monkeypatch.setattr(b, "PATH", str(bfile))
+    monkeypatch.setattr(sw, "PATH", str(swfile))
+
+    bang_payload = json.dumps([
+        {"t": "w", "ts": ["wiki"], "s": "Wikipedia", "d": "en.wikipedia.org",
+         "u": "https://en.wikipedia.org/w/index.php?search={{{s}}}"},
+        {"t": "gh", "s": "GitHub", "d": "github.com",
+         "u": "https://github.com/search?q={{{s}}}"},
+    ]).encode()
+    sw_payload = (
+        "# comment line\n"
+        "https://www.indieblog.org/feed.xml\n"
+        "https://feeds.personal.dev/atom.xml\n"
+        "https://feeds.feedburner.com/someblog\n"
+        "https://medium.com/feed/@someone\n"
+    ).encode()
+
+    def fake_open(url, timeout=30):
+        if url == b.URL:
+            return _FakeHTTPResponse(bang_payload)
+        if url == sw.URL:
+            return _FakeHTTPResponse(sw_payload)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+
+    # Missing files return empty / 0 before refresh.
+    assert b.size() == 0
+    assert b.resolve("!w python") is None
+    assert sw.size() == 0
+    assert sw.is_small("indieblog.org") is False
+
+    # ensure() populates missing datasets via RemoteDataset.refresh().
+    b.ensure()
+    sw.ensure()
+    assert b.size() == 3                     # w, wiki, gh
+    assert sw.size() == 3                    # indieblog.org, feeds.personal.dev, personal.dev
+
+    # bangs.resolve handles leading, trailing, alias, bare trigger, and quoted queries.
+    assert b.resolve("!w python")["url"] == "https://en.wikipedia.org/w/index.php?search=python"
+    assert b.resolve("rust !gh")["url"] == "https://github.com/search?q=rust"
+    assert b.resolve("!wiki fedora")["trigger"] == "wiki"
+    assert b.resolve("!gh")["url"] == "https://github.com"
+    assert b.resolve('"!w python"') is None
+    assert b.resolve("!unknown query") is None
+
+    # smallweb.is_small normalizes www/port/case, strips feed subdomains, excludes shared proxies.
+    assert sw.is_small("indieblog.org") is True
+    assert sw.is_small("WWW.INDIEBLOG.ORG:443") is True
+    assert sw.is_small("personal.dev") is True
+    assert sw.is_small("feeds.personal.dev") is True
+    assert sw.is_small("sub.indieblog.org") is False
+    assert sw.is_small("feeds.feedburner.com") is False
+    assert sw.is_small("medium.com") is False
+
+
+def test_recent_prefixes_covering_index_plan_and_semantics(env):
+    import sqlite3
+
+    db_mod = _fresh("db")
+    db_mod.reset_init_cache()
+    db_file = db_mod.db_path()
+
+    # Simulate a pre-existing DB created before idx_queries_query_created existed.
+    conn = sqlite3.connect(db_file)
+    conn.execute("""
+        CREATE TABLE queries (
+            key        TEXT PRIMARY KEY,
+            query      TEXT NOT NULL,
+            payload    TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )""")
+    conn.execute("CREATE INDEX idx_created ON queries(created_at)")
+    conn.commit()
+    conn.close()
+
+    cache_mod = _fresh("cache")
+
+    # Opening via cache._connect() must auto-create the covering index.
+    with cache_mod._connect() as c:
+        indexes = {
+            r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='queries'"
+            ).fetchall()
+        }
+        assert "idx_queries_query_created" in indexes
+
+        plan_rows = [
+            r[3] for r in c.execute(
+                "EXPLAIN QUERY PLAN SELECT query, MAX(created_at) AS ts FROM queries "
+                "WHERE query COLLATE NOCASE > ? AND query COLLATE NOCASE <= ? "
+                "GROUP BY query COLLATE NOCASE ORDER BY ts DESC LIMIT ?",
+                ("pyth", "pyth\U0010ffff", 8),
+            ).fetchall()
+        ]
+        plan_text = " | ".join(plan_rows)
+        assert "SEARCH queries USING COVERING INDEX idx_queries_query_created" in plan_text
+        assert "SCAN queries" not in plan_text
+        assert "USE TEMP B-TREE FOR GROUP BY" not in plan_text
+
+        # Seed mixed-case, duplicate-recency, exact-match, and special-character rows.
+        rows = [
+            ("k_exact_lo", "python", "{}", 500.0),
+            ("k_exact_hi", "PYTHON", "{}", 600.0),
+            ("k_old", "Python Docs", "{}", 100.0),
+            ("k_mid", "python asyncio", "{}", 200.0),
+            ("k_new_dup", "python docs", "{}", 300.0),
+            ("k_other", "pythoo unrelated", "{}", 400.0),
+            ("k_at_ok", "a@example.com", "{}", 100.0),
+            ("k_at_bracket", "a[bracket]", "{}", 200.0),
+            ("k_at_alpha", "aAlpha", "{}", 300.0),
+            ("k_pct_ok", "100% pure", "{}", 100.0),
+            ("k_pct_wild", "1000 miles", "{}", 200.0),
+            ("k_us_ok", "foo_bar", "{}", 100.0),
+            ("k_us_wild", "fooa", "{}", 200.0),
+            ("k_bs_ok", "c:\\users\\me", "{}", 100.0),
+            ("k_bs_no", "c:users", "{}", 200.0),
+        ]
+        c.executemany(
+            "INSERT INTO queries (key, query, payload, created_at) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+
+    # Exact matches (any case) excluded; grouped case-insensitively and ordered by MAX(created_at) DESC.
+    py_res = cache_mod.recent_prefixes("PYTHON", limit=5)
+    assert [q.lower() for q in py_res] == ["python docs", "python asyncio"]
+
+    # Special characters are matched literally without wildcard expansion or NOCASE range leaks.
+    assert cache_mod.recent_prefixes("a@", limit=5) == ["a@example.com"]
+    assert cache_mod.recent_prefixes("100%", limit=5) == ["100% pure"]
+    assert cache_mod.recent_prefixes("foo_", limit=5) == ["foo_bar"]
+    assert cache_mod.recent_prefixes("c:\\", limit=5) == ["c:\\users\\me"]
+    assert cache_mod.recent_prefixes("p", limit=5) == []
+
+
+def test_api_suggest_local_mode_scans_once_and_returns_up_to_eight(env, monkeypatch):
+    import base64
+
+    db_mod = _fresh("db")
+    db_mod.reset_init_cache()
+    cache_mod = _fresh("cache")
+    with cache_mod._connect() as c:
+        c.executemany(
+            "INSERT INTO queries (key, query, payload, created_at) VALUES (?, ?, ?, ?)",
+            [(f"k{i}", f"rust async topic {i}", "{}", 100.0 + i) for i in range(10)],
+        )
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    calls: list[tuple[str, int]] = []
+    real_recent = app_mod.suggest.cache.recent_prefixes
+
+    def spy_recent(prefix: str, limit: int = 5) -> list[str]:
+        calls.append((prefix, limit))
+        return real_recent(prefix, limit=limit)
+
+    monkeypatch.setattr(app_mod.suggest.cache, "recent_prefixes", spy_recent)
+
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client.cookies.set("tv_suggest_engine", "local")
+    resp = client.get("/api/suggest?q=rust+as", headers=hdrs)
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "private, max-age=30"
+    suggestions = resp.json()["suggestions"]
+    assert len(suggestions) == 8
+    assert suggestions[0] == "rust async topic 9"
+    assert calls == [("rust as", 8)]
+
+
+def _legacy_domain_report(conn, fb, include_test: bool = False):
+    flt = "" if include_test else "WHERE i.is_test = 0"
+    q = f"""
+        SELECT i.domain,
+               COUNT(*) AS impressions,
+               SUM(1.0 / (1.0 + 0.85 * MAX(0, i.position - 1))) AS eff_impressions,
+               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+        FROM impressions i
+        LEFT JOIN clicks c
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+        {flt}
+        GROUP BY i.domain
+        ORDER BY impressions DESC
+    """
+    out = []
+    for domain, impressions, eff_impr, clicks in conn.execute(q):
+        c = int(clicks or 0)
+        impr = int(impressions or 0)
+        eff = float(eff_impr or 0.0)
+        smoothed = min(1.0, (c + fb.PRIOR_CTR * fb.PRIOR_WEIGHT) / (eff + fb.PRIOR_WEIGHT))
+        out.append({"domain": domain, "impressions": impr,
+                    "eff_impressions": round(eff, 2),
+                    "clicks": c,
+                    "ctr": round(c / impr, 3) if impr else 0.0,
+                    "smoothed_ctr": round(smoothed, 3)})
+    return out
+
+
+def _assert_domain_parity(fb):
+    with fb._conn() as conn:
+        for include_test in (False, True):
+            got = fb.domain_report(include_test=include_test)
+            exp = _legacy_domain_report(conn, fb, include_test=include_test)
+            assert [r["impressions"] for r in got] == [r["impressions"] for r in exp]
+            assert {r["domain"]: r for r in got} == {r["domain"]: r for r in exp}
+            assert fb.domain_affinity(include_test=include_test) == fb.domain_affinity_from_rows(exp)
+
+
+def test_domain_stats_backfill_on_upgrade(env):
+    import sqlite3
+    import time
+
+    db_mod = _fresh("db")
+    db_path = db_mod.db_path()
+    # Create a legacy database with impressions + clicks but no domain_stats table.
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE impressions (
+            impression_id TEXT NOT NULL, ts REAL NOT NULL, query TEXT NOT NULL,
+            ranker TEXT NOT NULL, engines TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, domain TEXT NOT NULL, score REAL NOT NULL,
+            features TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (impression_id, position)
+        )""")
+    conn.execute("""
+        CREATE TABLE clicks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+            impression_id TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (impression_id, position)
+        )""")
+    now = time.time()
+    for i in range(6):
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", now, "q", "v1", "brave", 1, "https://alpha.example/a", "alpha.example", 0.5, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", now, "q", "v1", "brave", 2, "https://beta.example/b", "beta.example", 0.4, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+            (now, f"leg{i}", 2, "https://beta.example/b", 0),
+        )
+    # Include test-mode rows and a mismatched is_test click.
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("legtest", now, "q", "v1", "brave", 1, "https://beta.example/t", "beta.example", 0.5, "{}", 1),
+    )
+    conn.execute(
+        "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+        (now, "legtest", 1, "https://beta.example/t", 1),
+    )
+    conn.execute(
+        "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+        (now, "leg0", 1, "https://alpha.example/a", 1),  # mismatched is_test
+    )
+    conn.commit()
+    conn.close()
+
+    db_mod.reset_init_cache()
+    fb = _fresh("feedback")
+    _assert_domain_parity(fb)
+    aff = fb.domain_affinity()
+    assert aff["beta.example"] > 0
+    assert aff["alpha.example"] < 0
+
+
+def test_domain_stats_incremental_replace_click_and_prune_parity(env):
+    import time
+
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    def mk_ranked(domain: str, path: str = "/p"):
+        h = mg.MergedHit(title=domain, url=f"https://{domain}{path}",
+                         snippet="docs", engines=["brave"], best_rank=1, score=0.5)
+        return rk.Ranked(hit=h, score=0.5, features=rk.Features())
+
+    # 1. Normal inserts + clicks + duplicate click + mismatched is_test click.
+    for i in range(6):
+        iid = f"inc{i}"
+        fb.log_impression(iid, "q", "v1", ["brave"], [mk_ranked("cold.example"), mk_ranked("hot.example")])
+        assert fb.log_click(iid, 2, "https://hot.example/p") is True
+        # Duplicate click must be ignored and not double-counted.
+        assert fb.log_click(iid, 2, "https://hot.example/p") is False
+    # Mismatched is_test click: inserted in clicks table, but must not affect domain_stats.
+    assert fb.log_click("inc0", 1, "https://cold.example/p", is_test=True) is True
+    # Test-mode impressions & click.
+    fb.log_impression("test1", "q", "v1", ["brave"], [mk_ranked("hot.example"), mk_ranked("testonly.example")], is_test=True)
+    assert fb.log_click("test1", 1, "https://hot.example/p", is_test=True) is True
+    _assert_domain_parity(fb)
+
+    # 2. INSERT OR REPLACE collisions:
+    #    - Replace an unclicked impression with a new domain (old domain drops to 0 impressions).
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("ephemeral.example"), mk_ranked("keep.example")])
+    assert fb.log_click("rep1", 2, "https://keep.example/p") is True
+    _assert_domain_parity(fb)
+    # Replace position 1 (ephemeral -> moved1) and position 2 (keep [clicked] -> moved2).
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("moved1.example"), mk_ranked("moved2.example")])
+    _assert_domain_parity(fb)
+    # Ephemeral and keep should no longer appear in domain_report.
+    domains_now = {r["domain"] for r in fb.domain_report(include_test=True)}
+    assert "ephemeral.example" not in domains_now
+    assert "keep.example" not in domains_now
+    # Replace position 2 changing is_test from 0 to 1 while click has is_test=0.
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("moved1.example"), mk_ranked("moved2.example")], is_test=True)
+    _assert_domain_parity(fb)
+
+    # 3. _prune() reconciliation:
+    #    - Expired impression with expired click (full domain expiration).
+    #    - Expired impression with non-expired click.
+    #    - Non-expired impression with expired click.
+    fb.log_impression("old_all", "q", "v1", ["brave"], [mk_ranked("expired.example"), mk_ranked("hot.example")])
+    assert fb.log_click("old_all", 1, "https://expired.example/p") is True
+    assert fb.log_click("old_all", 2, "https://hot.example/p") is True
+    fb.log_impression("fresh_imp_old_click", "q", "v1", ["brave"], [mk_ranked("hot.example")])
+    assert fb.log_click("fresh_imp_old_click", 1, "https://hot.example/p") is True
+    _assert_domain_parity(fb)
+
+    old_ts = time.time() - (fb.RETENTION_DAYS + 5) * 86400
+    with fb._conn() as conn:
+        conn.execute("UPDATE impressions SET ts = ? WHERE impression_id = 'old_all'", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'old_all' AND position = 1", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'fresh_imp_old_click'", (old_ts,))
+        fb._prune(conn)
+
+    _assert_domain_parity(fb)
+    domains_after_prune = {r["domain"] for r in fb.domain_report(include_test=True)}
+    assert "expired.example" not in domains_after_prune
+
+
+def test_stats_feedback_queries_domain_report_once(env, monkeypatch):
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    h_fav = mg.MergedHit(title="Fav", url="https://fav.example/a",
+                         snippet="python", engines=["brave"], best_rank=1, score=0.5)
+    h_other = mg.MergedHit(title="Other", url="https://other.example/b",
+                           snippet="python", engines=["brave"], best_rank=1, score=0.5)
+    r_fav = rk.Ranked(hit=h_fav, score=0.5, features=rk.Features())
+    r_other = rk.Ranked(hit=h_other, score=0.5, features=rk.Features())
+
+    for i in range(6):
+        iid = f"sf{i}"
+        fb.log_impression(iid, "python", "v1", ["brave"], [r_other, r_fav])
+        fb.log_click(iid, 2, h_fav.url)
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk"}
+
+    calls = 0
+    orig_domain_report = app_mod.feedback.domain_report
+
+    def counted_domain_report(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_domain_report(*args, **kwargs)
+
+    monkeypatch.setattr(app_mod.feedback, "domain_report", counted_domain_report)
+
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, login.cookies.get(app_mod.auth.COOKIE_NAME))
+
+    resp = client.get("/stats/feedback")
+    assert resp.status_code == 200
+    assert calls == 1
+    assert "fav.example" in resp.text
+    assert "other.example" in resp.text
+    aff = app_mod.feedback.domain_affinity()
+    assert f"+{aff['fav.example']:.3f}" in resp.text or f"{aff['fav.example']:.3f}" in resp.text

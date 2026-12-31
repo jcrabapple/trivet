@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 
 import capsules
 import domains
+import hosts
 import providers
 import quality
 import query_parser
@@ -417,11 +418,7 @@ def _phrase_bonus(query: str, text: str) -> float:
 
 # --------------------------------------------------------------- domain prior
 def host_of(url: str) -> str:
-    try:
-        host = (urlsplit(url).hostname or "").lower().rstrip(".")
-    except ValueError:
-        return ""
-    return host[4:] if host.startswith("www.") else host
+    return hosts.host_of(url)
 
 
 # Multi-tenant hosting suffixes where each subdomain is an independent site/project.
@@ -445,9 +442,7 @@ def grouping_domain(host: str) -> str:
     simple.wikipedia.org to wikipedia.org while keeping multi-tenant hosts
     (e.g. user.github.io, pkg.readthedocs.io) distinct.
     """
-    h = (host or "").lower().rstrip(".")
-    if h.startswith("www."):
-        h = h[4:]
+    h = hosts.normalize_host(host, strip_port=False)
     if not h or h.replace(".", "").isdigit() or ":" in h:
         return h
     for mt in MULTI_TENANT_SUFFIXES:
