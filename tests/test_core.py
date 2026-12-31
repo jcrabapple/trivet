@@ -3193,6 +3193,211 @@ def test_pr10_pr11_pr12_pr13_lightbox_prefs_and_filters(env):
     assert post_res.cookies["tv_per"] == "30"
 
 
+def test_validate_prefs_shared_across_form_post_and_restore(env, monkeypatch):
+    import base64
+    import json
+    import re
+    import prefs_store
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [
+        app_mod.BY_NAME["brave"],
+        app_mod.BY_NAME["serper"],
+        app_mod.BY_NAME["exa"],
+    ]
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    prefs_page = client.get("/preferences", headers=hdrs)
+    assert prefs_page.status_code == 200
+    csrf = re.search(r'name="csrf" value="([^"]+)"', prefs_page.text).group(1)
+
+    def _unquote_cookie(val: str) -> str:
+        return val.strip('"').replace("\\054", ",")
+
+    def _encode_raw(payload: dict) -> str:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    # 1. Form POST covering all 12 ALLOWED_KEYS with multi-value engines.
+    form_resp = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "engines": ["brave", "exa"],
+            "theme": "dark",
+            "ss": "strict",
+            "per": "20",
+            "newtab": "1",
+            "suggest": "1",
+            "suggest_engine": "serper",
+            "answer": "1",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+            "deep": "always",
+            "affinity": "1",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert form_resp.status_code == 303
+    expected_form = {
+        "engines": "brave,exa",
+        "theme": "dark",
+        "ss": "strict",
+        "per": "20",
+        "newtab": "1",
+        "suggest": "1",
+        "suggest_engine": "serper",
+        "answer": "1",
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": "1",
+    }
+    assert set(expected_form) == prefs_store.ALLOWED_KEYS
+    for k, v in expected_form.items():
+        assert _unquote_cookie(form_resp.cookies[f"tv_{k}"]) == v
+    assert prefs_store.load("admin") == expected_form
+
+    # 2. Form POST edge cases: CSV engines, non-normalized engines (no strip/dedup),
+    #    newtab truthiness vs strict == "1" for other flags, invalid per/theme/ss/deep.
+    csv_resp = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "engines": " brave ,brave,brave,unknown",
+            "theme": "sepia",
+            "ss": "extreme",
+            "per": "abc",
+            "newtab": "yes",
+            "suggest": "yes",
+            "suggest_engine": "bogus",
+            "answer": "0",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+            "deep": "sometimes",
+            "affinity": "yes",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert csv_resp.status_code == 303
+    assert _unquote_cookie(csv_resp.cookies["tv_engines"]) == "brave,brave"
+    assert _unquote_cookie(csv_resp.cookies["tv_theme"]) == ""
+    assert csv_resp.cookies["tv_ss"] == "moderate"
+    assert csv_resp.cookies["tv_per"] == "10"
+    assert csv_resp.cookies["tv_newtab"] == "1"
+    assert csv_resp.cookies["tv_suggest"] == "0"
+    assert csv_resp.cookies["tv_suggest_engine"] == "auto"
+    assert csv_resp.cookies["tv_answer"] == "0"
+    assert csv_resp.cookies["tv_answer_auto"] == "0"
+    assert csv_resp.cookies["tv_deep"] == "auto"
+    assert csv_resp.cookies["tv_affinity"] == "0"
+
+    # 3. Sync-code restore covering all 12 keys, stripping/deduping engines, JSON types.
+    restore_payload = {
+        "engines": " brave , exa , brave , bogus ",
+        "theme": "light",
+        "ss": "off",
+        "per": 30,
+        "newtab": True,
+        "suggest": 1,
+        "suggest_engine": "local",
+        "answer": True,
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": True,
+    }
+    code = _encode_raw(restore_payload)
+    res = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert res.status_code == 303 and "restored=1" in res.headers["location"]
+    expected_restore = {
+        "engines": "brave,exa",
+        "theme": "light",
+        "ss": "off",
+        "per": "30",
+        "newtab": "1",
+        "suggest": "1",
+        "suggest_engine": "local",
+        "answer": "1",
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": "1",
+    }
+    for k, v in expected_restore.items():
+        assert _unquote_cookie(res.cookies[f"tv_{k}"]) == v
+    assert prefs_store.load("admin") == expected_restore
+
+    # 4. Restore edge cases: JSON null per, strict _pref_flag for newtab, list engines dedup.
+    edge_code = _encode_raw({
+        "engines": [" serper ", "serper", "unknown"],
+        "per": None,
+        "newtab": "yes",
+        "answer": False,
+        "answer_auto": True,
+    })
+    edge_res = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": edge_code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert edge_res.status_code == 303
+    assert edge_res.cookies["tv_engines"] == "serper"
+    assert edge_res.cookies["tv_per"] == "10"
+    assert edge_res.cookies["tv_newtab"] == "0"
+    assert edge_res.cookies["tv_answer"] == "0"
+    assert edge_res.cookies["tv_answer_auto"] == "0"
+
+    # 5. Missing provider keys gate answer and suggest (except local suggest) on both paths.
+    app_mod.ENGINES = []
+    monkeypatch.setattr(app_mod, "_suggest_providers", lambda: [])
+    no_prov_form = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "suggest": "1",
+            "suggest_engine": "serper",
+            "answer": "1",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert no_prov_form.cookies["tv_suggest"] == "0"
+    assert no_prov_form.cookies["tv_suggest_engine"] == "auto"
+    assert no_prov_form.cookies["tv_answer"] == "0"
+    assert no_prov_form.cookies["tv_answer_engine"].strip('"') == ""
+    assert no_prov_form.cookies["tv_answer_auto"] == "0"
+
+    local_code = _encode_raw({
+        "suggest": True,
+        "suggest_engine": "local",
+        "answer": True,
+        "answer_engine": "exa",
+        "answer_auto": True,
+    })
+    no_prov_restore = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": local_code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert no_prov_restore.cookies["tv_suggest"] == "1"
+    assert no_prov_restore.cookies["tv_suggest_engine"] == "local"
+    assert no_prov_restore.cookies["tv_answer"] == "0"
+    assert no_prov_restore.cookies["tv_answer_engine"].strip('"') == ""
+    assert no_prov_restore.cookies["tv_answer_auto"] == "0"
+
+
 def test_pr14_classify_error_cooldown_cache_and_stats_latest(env, monkeypatch):
     import asyncio
     from providers import BY_NAME, EngineResult, Hit
