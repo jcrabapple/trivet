@@ -243,10 +243,11 @@ dialog.ipreview .ipfoot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
   font-size:12.5px;color:var(--muted)}
 dialog.ipreview .ipprov{font-size:11.5px;color:var(--muted)}
 dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
+.pers-form{margin:0;display:inline-flex}
 .pers-toggle{display:inline-flex;align-items:center;gap:6px;min-height:30px;
-  padding:4px 11px;border-radius:16px;font-size:12.5px;line-height:1.25;
+  padding:4px 11px;border-radius:16px;font:inherit;font-size:12.5px;line-height:1.25;
   border:1px solid var(--line);background:var(--field);color:var(--fg);
-  font-weight:500;text-decoration:none;white-space:nowrap}
+  font-weight:500;text-decoration:none;white-space:nowrap;cursor:pointer}
 .pers-toggle:hover{border-color:color-mix(in srgb,var(--fg) 28%,var(--line));
   background:var(--chip);color:var(--fg);text-decoration:none}
 .pers-toggle.is-off{border-color:color-mix(in srgb,var(--warn) 45%,var(--line));
@@ -800,7 +801,11 @@ addEventListener('keydown',e=>{{
   }}
   if(e.key==='Escape'){{
     const i=document.querySelector('input[type=search]'); if(i) i.blur();
-    document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>d.open=false);
+    document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>{{
+      const hadFocus=active&&d.contains(active);
+      d.open=false;
+      if(hadFocus){{ const s=d.querySelector('summary'); if(s) s.focus(); }}
+    }});
   }}
   if(typing||e.metaKey||e.ctrlKey||e.altKey) return;
   if(e.key==='j'||e.key==='k'){{
@@ -1047,8 +1052,8 @@ document.addEventListener('click',e=>{{
       const u = a.href;
       if (u && !seen.has(u)) {{ seen.add(u); urls.push(u); }}
     }}
-    let text = paras.join('\n\n');
-    if (urls.length) text += (text ? '\n\n' : '') + 'Sources:\n' + urls.join('\n');
+    let text = paras.join('\\n\\n');
+    if (urls.length) text += (text ? '\\n\\n' : '') + 'Sources:\\n' + urls.join('\\n');
     return text;
   }};
   const loadAnswer = (url, fallbackHref, label, prefsHref, force) => {{
@@ -1360,7 +1365,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
     cap_slug = getattr(capsule, "slug", "") if capsule else ""
     time_map = dict(TIME_LABELS)
 
-    def base(**over):
+    def base_params(**over) -> dict[str, object]:
         params: dict[str, object] = {
             "q": q,
             "tab": mode if mode in ("images", "news") else "",
@@ -1374,7 +1379,10 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
             "personalized": "0" if not personalized else "",
         }
         params.update(over)
-        return "/search?" + urlencode({k: v for k, v in params.items() if v})
+        return {k: v for k, v in params.items() if v}
+
+    def base(**over):
+        return "/search?" + urlencode(base_params(**over))
 
     dropdowns: list[str] = []
 
@@ -1384,41 +1392,44 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         cap_active = " is-active" if capsule else ""
         reset_time = ("any" if (capsule and capsule.time_range and time_range == capsule.time_range)
                       else time_range)
+        all_web_cur = ' aria-current="true"' if not cap_slug else ""
         cap_items = [
-            f'<a class="{"on" if not cap_slug else ""}" href="{escape(base(capsule="", time=reset_time))}">'
-            f'<span>All web</span><span>{"✓" if not cap_slug else ""}</span></a>'
+            f'<a class="{"on" if not cap_slug else ""}"{all_web_cur} href="{escape(base(capsule="", time=reset_time))}">'
+            f'<span>All web</span><span aria-hidden="true">{"✓" if not cap_slug else ""}</span></a>'
         ]
         for c in all_capsules:
             on = cap_slug == c.slug
+            on_cur = ' aria-current="true"' if on else ""
             over_time = "" if (c.time_range and not on) else time_range
             cap_items.append(
-                f'<a class="{"on" if on else ""}" href="{escape(base(capsule=c.slug, time=over_time))}" '
+                f'<a class="{"on" if on else ""}"{on_cur} href="{escape(base(capsule=c.slug, time=over_time))}" '
                 f'title="{escape(c.description or c.name)}">'
-                f'<span>{escape(c.name)}</span><span>{"✓" if on else ""}</span></a>'
+                f'<span>{escape(c.name)}</span><span aria-hidden="true">{"✓" if on else ""}</span></a>'
             )
         cap_items.append('<div class="fsep"></div>')
         cap_items.append('<a class="fmanage" href="/settings/capsules">Manage capsules →</a>')
         dropdowns.append(
             f'<details class="fdd{cap_active}">'
-            f'<summary aria-label="Capsule filter: {escape(cap_label)}">'
-            f'<span class="fdd-lbl">Capsule</span>'
+            f'<summary>'
+            f'<span class="fdd-lbl">Capsule</span> '
             f'<span class="fdd-val">{escape(cap_label)}</span>'
             f'<span class="fdd-chev" aria-hidden="true">▾</span></summary>'
             f'<div class="fdd-menu">{"".join(cap_items)}</div></details>'
         )
 
     # 2. Time dropdown
+    aria_cur = ' aria-current="true"'
     time_label = time_map.get(time_range, "Any time")
     time_active = " is-active" if time_range and time_range != "any" else ""
     time_items = [
-        f'<a class="{"on" if time_range == key else ""}" href="{escape(base(time=key))}">'
-        f'<span>{escape(label)}</span><span>{"✓" if time_range == key else ""}</span></a>'
+        f'<a class="{"on" if time_range == key else ""}"{aria_cur if time_range == key else ""} href="{escape(base(time=key))}">'
+        f'<span>{escape(label)}</span><span aria-hidden="true">{"✓" if time_range == key else ""}</span></a>'
         for key, label in TIME_LABELS
     ]
     dropdowns.append(
         f'<details class="fdd{time_active}">'
-        f'<summary aria-label="Time filter: {escape(time_label)}">'
-        f'<span class="fdd-lbl">Time</span>'
+        f'<summary>'
+        f'<span class="fdd-lbl">Time</span> '
         f'<span class="fdd-val">{escape(time_label)}</span>'
         f'<span class="fdd-chev" aria-hidden="true">▾</span></summary>'
         f'<div class="fdd-menu">{"".join(time_items)}</div></details>'
@@ -1430,14 +1441,14 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         size_label = size_map.get(img_size, "All sizes")
         size_active = " is-active" if img_size else ""
         size_items = [
-            f'<a class="{"on" if img_size == key else ""}" href="{escape(base(size=key))}">'
-            f'<span>{escape(lbl)}</span><span>{"✓" if img_size == key else ""}</span></a>'
+            f'<a class="{"on" if img_size == key else ""}"{aria_cur if img_size == key else ""} href="{escape(base(size=key))}">'
+            f'<span>{escape(lbl)}</span><span aria-hidden="true">{"✓" if img_size == key else ""}</span></a>'
             for key, lbl in IMAGE_SIZE_LABELS
         ]
         dropdowns.append(
             f'<details class="fdd{size_active}">'
-            f'<summary aria-label="Image size filter: {escape(size_label)}">'
-            f'<span class="fdd-lbl">Size</span>'
+            f'<summary>'
+            f'<span class="fdd-lbl">Size</span> '
             f'<span class="fdd-val">{escape(size_label)}</span>'
             f'<span class="fdd-chev" aria-hidden="true">▾</span></summary>'
             f'<div class="fdd-menu">{"".join(size_items)}</div></details>'
@@ -1492,8 +1503,8 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
     )
     dropdowns.append(
         f'<details class="fdd">'
-        f'<summary aria-label="Engines filter: {escape(eng_summary)}">'
-        f'<span class="fdd-lbl">Engines</span>'
+        f'<summary>'
+        f'<span class="fdd-lbl">Engines</span> '
         f'<span class="fdd-val">{escape(eng_summary)}</span>'
         f'<span class="fdd-chev" aria-hidden="true">▾</span></summary>'
         f'<div class="fdd-menu">'
@@ -1505,16 +1516,21 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
 
     pers_html = ""
     if show_personalized:
-        pers_href = base(personalized="" if not personalized else "0")
+        pers_params = base_params(personalized="" if not personalized else "0")
+        pers_hidden = "".join(
+            f'<input type="hidden" name="{escape(str(k))}" value="{escape(str(v))}">'
+            for k, v in pers_params.items()
+        )
         pers_cls = "pers-toggle on" if personalized else "pers-toggle is-off"
         pers_pressed = "true" if personalized else "false"
         pers_label = "Personalized" if personalized else "Personalized: Off"
         pers_title = ("Personal domain rules are active — click to show unpersonalized results"
                       if personalized else "Showing unpersonalized results — click to re-enable domain rules")
         pers_html = (
-            f'<a class="{pers_cls}" href="{escape(pers_href)}" '
+            f'<form class="pers-form" method="get" action="/search">{pers_hidden}'
+            f'<button type="submit" class="{pers_cls}" '
             f'aria-pressed="{pers_pressed}" title="{escape(pers_title)}">'
-            f'<span>{pers_label}</span></a>'
+            f'<span>{pers_label}</span></button></form>'
         )
     return f'<div class="filters">{"".join(dropdowns)}{pers_html}{extra_html}</div>'
 
@@ -2223,7 +2239,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         end_p = min(total_pages, page + 2)
         for p in range(start_p, end_p + 1):
             if p == page:
-                nums.append(f'<span class="cur">{p}</span>')
+                nums.append(f'<span class="cur" aria-current="page">{p}</span>')
             else:
                 nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">{p}</a>')
         if page < total_pages:

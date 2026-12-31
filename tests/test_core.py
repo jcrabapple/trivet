@@ -1761,9 +1761,9 @@ def test_domains_and_capsules_routes_csrf_and_immediate_cache_effect(env, monkey
     app_mod.ENV = {"BRAVE_API_KEY": "k1", "SERPER_API_KEY": "k2"}
     r3 = client.get("/search?q=python+testing&engines=brave&engines=serper&time=week")
     assert r3.status_code == 200
-    assert 'aria-label="Capsule filter: All web"' in r3.text
-    assert 'aria-label="Time filter: Past week"' in r3.text
-    assert 'aria-label="Engines filter: All (2)"' in r3.text
+    assert '<summary><span class="fdd-lbl">Capsule</span> <span class="fdd-val">All web</span>' in r3.text
+    assert '<summary><span class="fdd-lbl">Time</span> <span class="fdd-val">Past week</span>' in r3.text
+    assert '<summary><span class="fdd-lbl">Engines</span> <span class="fdd-val">All (2)</span>' in r3.text
     assert 'class="fdd-form"' in r3.text
 
 
@@ -2604,7 +2604,7 @@ def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypat
     assert "Portrait Photo" not in r_wide.text
     assert "Tiny Icon" not in r_wide.text
     assert '<dialog id="ipreview"' in r_wide.text
-    assert 'aria-label="Image size filter: Wide"' in r_wide.text
+    assert '<summary><span class="fdd-lbl">Size</span> <span class="fdd-val">Wide</span>' in r_wide.text
     assert "size=wide" in r_wide.text
 
     r_port = client.get("/search?q=mountains&tab=images&size=portrait")
@@ -3298,3 +3298,103 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_search_filter_aria_pagination_and_inline_script():
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from types import SimpleNamespace
+    import render
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult
+
+    specs = [BY_NAME["brave"], BY_NAME["serper"]]
+    caps = [
+        SimpleNamespace(slug="docs", name="Docs", description="Official docs", time_range=""),
+        SimpleNamespace(slug="news-cap", name="Fresh", description="Recent", time_range="week"),
+    ]
+    hits = [MergedHit(title=f"R{i}", url=f"https://ex.test/{i}", snippet="s",
+                      engines=["brave"], score=1.0, best_rank=i) for i in range(10)]
+
+    # Web tab with capsule, time, pagination, and Personalized active
+    web_html = render.results_page(
+        q="python", hits=hits, page=2, per=10, total_unique=30, elapsed=0.2,
+        results=[EngineResult("brave", True, ms=120)],
+        engines_on={"brave", "serper"}, all_engines=specs, time_range="week",
+        ss="strict", capsule=caps[0], all_capsules=caps,
+        web_override=True, user_rules={"ex.test": "raise"}, personalized=True,
+    )
+    # No mismatched aria-label on filter <summary> triggers, and space separates label/value
+    fdd_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', web_html)
+    assert len(fdd_summaries) == 3
+    for attrs, inner in fdd_summaries:
+        assert "aria-label=" not in attrs
+        assert '</span> <span class="fdd-val">' in inner
+
+    # Active capsule and time links expose aria-current="true" and aria-hidden checkmarks
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;capsule=docs' in web_html
+    assert '<span>Docs</span><span aria-hidden="true">✓</span></a>' in web_html
+    assert 'class="" href="/search?q=python&amp;engines=brave%2Cserper&amp;time=week' in web_html
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;capsule=docs&amp;engines=brave%2Cserper&amp;time=week' in web_html
+    assert '<span>Past week</span><span aria-hidden="true">✓</span></a>' in web_html
+
+    # Pagination active page has aria-current="page"
+    assert '<span class="cur" aria-current="page">2</span>' in web_html
+
+    # Personalized toggle is a GET form with button[aria-pressed] preserving query parameters
+    assert '<a class="pers-toggle' not in web_html
+    pers_m = re.search(r'<form class="pers-form" method="get" action="/search">(.*?)</form>', web_html)
+    assert pers_m is not None
+    pers_form = pers_m.group(1)
+    assert '<button type="submit" class="pers-toggle on" aria-pressed="true"' in pers_form
+    for name, val in [
+        ("q", "python"),
+        ("capsule", "docs"),
+        ("engines", "brave,serper"),
+        ("time", "week"),
+        ("ss", "strict"),
+        ("per", "10"),
+        ("web", "1"),
+        ("personalized", "0"),
+    ]:
+        assert f'<input type="hidden" name="{name}" value="{val}">' in pers_form
+
+    # Personalized Off form omits personalized=0 so submitting re-enables personalization
+    unpers_html = render.results_page(
+        q="python", hits=hits, page=1, per=10, total_unique=10, elapsed=0.1,
+        results=[EngineResult("brave", True, ms=100)],
+        engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        mode="images", img_size="wide", personalized=False,
+    )
+    img_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', unpers_html)
+    assert len(img_summaries) == 3  # Time, Size, Engines
+    for attrs, inner in img_summaries:
+        assert "aria-label=" not in attrs
+        assert '</span> <span class="fdd-val">' in inner
+    assert '<span>Wide</span><span aria-hidden="true">✓</span></a>' in unpers_html
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;tab=images&amp;size=wide' in unpers_html
+
+    unpers_m = re.search(r'<form class="pers-form" method="get" action="/search">(.*?)</form>', unpers_html)
+    assert unpers_m is not None
+    unpers_form = unpers_m.group(1)
+    assert '<button type="submit" class="pers-toggle is-off" aria-pressed="false"' in unpers_form
+    assert 'name="tab" value="images"' in unpers_form
+    assert 'name="size" value="wide"' in unpers_form
+    assert 'name="personalized"' not in unpers_form
+
+    # Inline script blocks parse cleanly without SyntaxError and return focus on Escape
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", web_html, re.S)
+    assert len(scripts) >= 2
+    main_script = scripts[-1]
+    assert r"paras.join('\n\n')" in main_script
+    assert "d.contains(active)" in main_script
+    if shutil.which("node"):
+        for idx, script in enumerate(scripts):
+            with tempfile.NamedTemporaryFile("w", suffix=f"_{idx}.js", delete=True) as f:
+                f.write(script)
+                f.flush()
+                proc = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
+                assert proc.returncode == 0, f"script[{idx}] failed node --check: {proc.stderr}"
+
