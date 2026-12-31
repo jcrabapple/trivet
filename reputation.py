@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 import httpx
 
 import db
+import hosts
 
 # Optional: point these at any AdGuard Home instance to use its filter lists as a
 # reputation source. Unset means reputation falls back to the local lists and the
@@ -81,18 +82,13 @@ def _conn():
 SEED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data/domains.json")
 
 
-def _norm_host_str(raw: str) -> str:
-    h = str(raw or "").strip().lower().split("@")[-1].split(":")[0].rstrip(".")
-    return h[4:] if h.startswith("www.") else h
-
-
 def _read_list(path: str) -> dict[str, list[str]]:
     try:
         with open(path) as fh:
             data = json.load(fh)
     except (OSError, ValueError):
         return {}
-    return {k: [_norm_host_str(d) for d in data.get(k, []) if _norm_host_str(d)]
+    return {k: [h for d in data.get(k, []) if (h := hosts.normalize_host(d))]
             for k in ("allow", "spam", "suspicious")}
 
 
@@ -235,11 +231,7 @@ class ReputationService:
         for u in urls:
             if not u:
                 continue
-            try:
-                host = (urlsplit(u).hostname or "").lower().rstrip(".")
-            except ValueError:
-                continue
-            host = host[4:] if host.startswith("www.") else host
+            host = hosts.host_of(u)
             if host:
                 sample.setdefault(host, u)
         unique = list(sample)

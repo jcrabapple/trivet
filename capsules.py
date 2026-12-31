@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 import db
 import domains
+import hosts
 import smallweb
 
 VALID_TIME_RANGES = ("", "any", "day", "week", "month", "year")
@@ -440,24 +441,9 @@ def _host_matches_pattern(host: str, pattern: str) -> bool:
     return host == pattern or host.endswith("." + pattern)
 
 
-def _clean_host(host: str, url: str = "") -> str:
-    h = (host or "").strip().lower()
-    if not h and url:
-        try:
-            h = (urlsplit(url).hostname or "").lower()
-        except ValueError:
-            h = ""
-    else:
-        if "@" in h:
-            h = h.rsplit("@", 1)[-1]
-        h = h.split(":")[0]
-    h = h.rstrip(".")
-    return h[4:] if h.startswith("www.") else h
-
-
 def is_indie_hit(host: str, url: str = "") -> tuple[bool, bool]:
     """Return (matches_indie_web, in_smallweb_dataset)."""
-    h = _clean_host(host, url)
+    h = hosts.clean_host(host, url)
     if not h:
         return False, False
     if h in _INDIE_CORP_PAGES or any(_host_matches_pattern(h, ex) for ex in INDIE_EXCLUDE_HOSTS):
@@ -474,7 +460,7 @@ def is_indie_hit(host: str, url: str = "") -> tuple[bool, bool]:
 
 def is_indie_blog_shape(host: str, url: str = "") -> bool:
     """Heuristics for personal blog subdomains or paths on non-excluded independent hosts."""
-    h = _clean_host(host, url)
+    h = hosts.clean_host(host, url)
     if not h or any(_host_matches_pattern(h, ex) for ex in INDIE_EXCLUDE_HOSTS):
         return False
     if _INDIE_BLOG_SUB_RE.match(h):
@@ -485,7 +471,7 @@ def is_indie_blog_shape(host: str, url: str = "") -> bool:
 
 def matches_hit(capsule: Capsule, host: str, url: str = "") -> bool:
     """Return True when a candidate URL belongs inside the given capsule."""
-    h = _clean_host(host, url)
+    h = hosts.clean_host(host, url)
     if not h:
         return False
 

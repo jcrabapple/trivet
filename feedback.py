@@ -72,6 +72,69 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             notes      TEXT NOT NULL DEFAULT '',
             updated_at REAL NOT NULL
         )""")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS domain_stats (
+            is_test         INTEGER NOT NULL,
+            domain          TEXT NOT NULL,
+            impressions     INTEGER NOT NULL DEFAULT 0,
+            eff_impressions REAL NOT NULL DEFAULT 0.0,
+            clicks          INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (is_test, domain)
+        )""")
+    if (conn.execute("SELECT 1 FROM domain_stats LIMIT 1").fetchone() is None
+            and conn.execute("SELECT 1 FROM impressions LIMIT 1").fetchone() is not None):
+        _backfill_domain_stats(conn)
+
+
+def _backfill_domain_stats(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        INSERT INTO domain_stats (is_test, domain, impressions, eff_impressions, clicks)
+        SELECT i.is_test,
+               i.domain,
+               COUNT(*) AS impressions,
+               SUM(1.0 / (1.0 + 0.85 * MAX(0, i.position - 1))) AS eff_impressions,
+               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+        FROM impressions i
+        LEFT JOIN clicks c
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+        GROUP BY i.is_test, i.domain
+    """)
+
+
+def _apply_domain_stats_deltas(
+    conn: sqlite3.Connection,
+    deltas: dict[tuple[int, str], list[float]],
+) -> None:
+    for (is_test, domain), (d_impr, d_eff, d_clicks) in deltas.items():
+        d_impr_i = int(d_impr)
+        d_eff_f = float(d_eff)
+        d_clicks_i = int(d_clicks)
+        if d_impr_i == 0 and d_eff_f == 0.0 and d_clicks_i == 0:
+            continue
+        if d_impr_i > 0:
+            conn.execute(
+                "INSERT INTO domain_stats (is_test, domain, impressions, eff_impressions, clicks) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(is_test, domain) DO UPDATE SET "
+                "impressions = impressions + excluded.impressions, "
+                "eff_impressions = MAX(0.0, eff_impressions + excluded.eff_impressions), "
+                "clicks = MAX(0, clicks + excluded.clicks)",
+                (is_test, domain, d_impr_i, max(0.0, d_eff_f), max(0, d_clicks_i)),
+            )
+        else:
+            conn.execute(
+                "UPDATE domain_stats SET "
+                "impressions = impressions + ?, "
+                "eff_impressions = MAX(0.0, eff_impressions + ?), "
+                "clicks = MAX(0, clicks + ?) "
+                "WHERE is_test = ? AND domain = ?",
+                (d_impr_i, d_eff_f, d_clicks_i, is_test, domain),
+            )
+            if d_impr_i < 0:
+                conn.execute(
+                    "DELETE FROM domain_stats WHERE is_test = ? AND domain = ? AND impressions <= 0",
+                    (is_test, domain),
+                )
 
 
 def _conn():
@@ -88,11 +151,50 @@ RETENTION_DAYS = 90
 def _prune(conn) -> None:
     """Impressions and clicks grow by `per` rows per search and were never removed."""
     cutoff = time.time() - RETENTION_DAYS * 86400
-    for table in ("impressions", "clicks"):
-        try:
-            conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
-        except sqlite3.Error:
-            pass
+    try:
+        deltas: dict[tuple[int, str], list[float]] = {}
+        for is_test, domain, impr, eff, clicks in conn.execute(
+            """
+            SELECT i.is_test,
+                   i.domain,
+                   COUNT(*) AS impressions,
+                   SUM(1.0 / (1.0 + 0.85 * MAX(0, i.position - 1))) AS eff_impressions,
+                   SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+            FROM impressions i
+            LEFT JOIN clicks c
+              ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+            WHERE i.ts < ?
+            GROUP BY i.is_test, i.domain
+            """,
+            (cutoff,),
+        ):
+            acc = deltas.setdefault((int(is_test), domain), [0, 0.0, 0])
+            acc[0] -= int(impr or 0)
+            acc[1] -= float(eff or 0.0)
+            acc[2] -= int(clicks or 0)
+
+        for is_test, domain, clicks in conn.execute(
+            """
+            SELECT i.is_test,
+                   i.domain,
+                   COUNT(*) AS clicks
+            FROM clicks c
+            JOIN impressions i
+              ON i.impression_id = c.impression_id AND i.position = c.position AND i.is_test = c.is_test
+            WHERE c.ts < ? AND i.ts >= ?
+            GROUP BY i.is_test, i.domain
+            """,
+            (cutoff, cutoff),
+        ):
+            acc = deltas.setdefault((int(is_test), domain), [0, 0.0, 0])
+            acc[2] -= int(clicks or 0)
+
+        conn.execute("DELETE FROM impressions WHERE ts < ?", (cutoff,))
+        conn.execute("DELETE FROM clicks WHERE ts < ?", (cutoff,))
+        if deltas:
+            _apply_domain_stats_deltas(conn, deltas)
+    except sqlite3.Error:
+        pass
 
 
 def log_impression(impression_id: str, query: str, ranker: str, engines: Iterable[str],
@@ -116,10 +218,38 @@ def log_impression(impression_id: str, query: str, ranker: str, engines: Iterabl
     _LOG_COUNT += 1
     try:
         with _conn() as conn:
+            new_positions = {row[5] for row in rows}
+            existing_clicks = dict(conn.execute(
+                "SELECT position, is_test FROM clicks WHERE impression_id = ?",
+                (impression_id,),
+            ).fetchall())
+            existing_impr = conn.execute(
+                "SELECT position, is_test, domain FROM impressions WHERE impression_id = ?",
+                (impression_id,),
+            ).fetchall()
+
+            deltas: dict[tuple[int, str], list[float]] = {}
+            for pos, old_is_test, old_domain in existing_impr:
+                if pos in new_positions:
+                    acc = deltas.setdefault((int(old_is_test), old_domain), [0, 0.0, 0])
+                    acc[0] -= 1
+                    acc[1] -= examination_probability(pos)
+                    if existing_clicks.get(pos) == old_is_test:
+                        acc[2] -= 1
+
+            for row in rows:
+                pos, new_domain, new_is_test = row[5], row[7], row[10]
+                acc = deltas.setdefault((int(new_is_test), new_domain), [0, 0.0, 0])
+                acc[0] += 1
+                acc[1] += examination_probability(pos)
+                if existing_clicks.get(pos) == new_is_test:
+                    acc[2] += 1
+
             conn.executemany(
                 "INSERT OR REPLACE INTO impressions (impression_id, ts, query, ranker, engines,"
                 " position, url, domain, score, features, is_test)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+            _apply_domain_stats_deltas(conn, deltas)
             if _LOG_COUNT % 25 == 0:
                 _prune(conn)
     except sqlite3.Error:
@@ -128,15 +258,28 @@ def log_impression(impression_id: str, query: str, ranker: str, engines: Iterabl
 
 def log_click(impression_id: str, position: int, url: str, is_test: bool = False) -> bool:
     """Record a click only when a matching impression row exists."""
+    click_is_test = 1 if is_test else 0
     try:
         with _conn() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO clicks (ts, impression_id, position, url, is_test) "
                 "SELECT ?, i.impression_id, i.position, ?, ? FROM impressions i "
                 "WHERE i.impression_id = ? AND i.position = ?",
-                (time.time(), url, 1 if is_test else 0, impression_id, position),
+                (time.time(), url, click_is_test, impression_id, position),
             )
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                row = conn.execute(
+                    "SELECT domain, is_test FROM impressions WHERE impression_id = ? AND position = ?",
+                    (impression_id, position),
+                ).fetchone()
+                if row is not None and row[1] == click_is_test:
+                    conn.execute(
+                        "UPDATE domain_stats SET clicks = clicks + 1 "
+                        "WHERE is_test = ? AND domain = ?",
+                        (click_is_test, row[0]),
+                    )
+                return True
+            return False
     except sqlite3.Error:
         return False
 
@@ -180,30 +323,36 @@ def domain_report(include_test: bool = False) -> list[dict[str, Any]]:
     Weighting impressions by `examination_probability(position)` avoids punishing
     unexamined results shown at positions 6–10 while rewarding clicks on lower ranks.
     """
-    flt = "" if include_test else "WHERE i.is_test = 0"
-    q = f"""
-        SELECT i.domain,
-               COUNT(*) AS impressions,
-               SUM(1.0 / (1.0 + 0.85 * MAX(0, i.position - 1))) AS eff_impressions,
-               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
-        FROM impressions i
-        LEFT JOIN clicks c
-          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
-        {flt}
-        GROUP BY i.domain
-        ORDER BY impressions DESC
-    """
+    if include_test:
+        q = """
+            SELECT domain,
+                   SUM(impressions) AS impressions,
+                   SUM(eff_impressions) AS eff_impressions,
+                   SUM(clicks) AS clicks
+            FROM domain_stats
+            GROUP BY domain
+            HAVING SUM(impressions) > 0
+            ORDER BY impressions DESC
+        """
+    else:
+        q = """
+            SELECT domain, impressions, eff_impressions, clicks
+            FROM domain_stats
+            WHERE is_test = 0 AND impressions > 0
+            ORDER BY impressions DESC
+        """
     out = []
     try:
         with _conn() as conn:
             for domain, impressions, eff_impr, clicks in conn.execute(q):
-                c = clicks or 0
+                c = int(clicks or 0)
+                impr = int(impressions or 0)
                 eff = float(eff_impr or 0.0)
                 smoothed = min(1.0, (c + PRIOR_CTR * PRIOR_WEIGHT) / (eff + PRIOR_WEIGHT))
-                out.append({"domain": domain, "impressions": impressions,
+                out.append({"domain": domain, "impressions": impr,
                             "eff_impressions": round(eff, 2),
                             "clicks": c,
-                            "ctr": round(c / impressions, 3) if impressions else 0.0,
+                            "ctr": round(c / impr, 3) if impr else 0.0,
                             "smoothed_ctr": round(smoothed, 3)})
     except sqlite3.Error:
         return []
@@ -279,13 +428,12 @@ def zero_click_queries(limit: int = 20, include_test: bool = False) -> list[dict
             for qry, pages, ts, _ in rows]
 
 
-def domain_affinity(min_impressions: int = 3, include_test: bool = False) -> dict[str, float]:
-    """Bounded per-domain click affinity delta from examination-weighted smoothed CTR."""
+def domain_affinity_from_rows(
+    rows: Iterable[dict[str, Any]],
+    min_impressions: int = 3,
+) -> dict[str, float]:
+    """Compute bounded per-domain click affinity deltas from domain_report() rows."""
     out: dict[str, float] = {}
-    try:
-        rows = domain_report(include_test=include_test)
-    except sqlite3.Error:
-        return out
     for r in rows:
         impr = r["impressions"]
         eff = float(r.get("eff_impressions", impr))
@@ -298,6 +446,15 @@ def domain_affinity(min_impressions: int = 3, include_test: bool = False) -> dic
         elif delta < 0 and clicks == 0 and impr >= max(5, min_impressions) and eff >= 3.0:
             out[r["domain"]] = round(max(-0.08, delta), 4)
     return out
+
+
+def domain_affinity(min_impressions: int = 3, include_test: bool = False) -> dict[str, float]:
+    """Bounded per-domain click affinity delta from examination-weighted smoothed CTR."""
+    try:
+        rows = domain_report(include_test=include_test)
+    except sqlite3.Error:
+        return {}
+    return domain_affinity_from_rows(rows, min_impressions=min_impressions)
 
 
 # --------------------------------------------------------------- eval bookmarks
