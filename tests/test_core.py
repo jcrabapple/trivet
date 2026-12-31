@@ -100,6 +100,61 @@ def test_loopback_without_credentials_is_allowed(env):
     app._check_auth_config("127.0.0.1")      # no exception
 
 
+def test_empty_host_without_credentials_refuses(env):
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    app = _fresh("app")
+    with pytest.raises(SystemExit):
+        app._check_auth_config("")
+    with pytest.raises(SystemExit):
+        app._check_auth_config("   ")
+
+
+def test_asgi_lifespan_refuses_half_configured_credentials(env):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    app = _fresh("app")
+    with pytest.raises(RuntimeError, match="half-configured"):
+        with TestClient(app.app):
+            pass
+
+
+def test_asgi_lifespan_refuses_unauthenticated_without_bind_host(env):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.delenv("TRIVET_BIND_HOST", raising=False)
+    app = _fresh("app")
+    with pytest.raises(RuntimeError, match="Refusing to bind"):
+        with TestClient(app.app):
+            pass
+
+
+def test_asgi_lifespan_allows_explicit_loopback_and_authenticated(env, capsys):
+    from fastapi.testclient import TestClient
+
+    # Explicit loopback TRIVET_BIND_HOST without credentials starts with warning.
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    app = _fresh("app")
+    with TestClient(app.app) as client:
+        assert client.get("/healthz").status_code == 200
+    err = capsys.readouterr().err
+    assert err.count("authentication disabled, bound to loopback only") == 1
+
+    # Both credentials set without TRIVET_BIND_HOST starts cleanly.
+    env.setenv("TRIVET_USER", "admin")
+    env.setenv("TRIVET_PASS", "hunter2")
+    env.delenv("TRIVET_BIND_HOST", raising=False)
+    auth_app = _fresh("app")
+    with TestClient(auth_app.app) as client:
+        assert client.get("/healthz").status_code == 200
+
+
 # ------------------------------------------------------------------ url handling
 def test_safe_href_rejects_non_http_schemes(env):
     render = _fresh("render")
@@ -210,6 +265,96 @@ def test_session_secret_is_generated_and_persisted(env, tmp_path):
     assert first and len(first) > 20
     assert (tmp_path / "secret").stat().st_mode & 0o077 == 0
     assert auth.session_secret() == first        # stable across calls, survives restart
+
+
+def test_session_secret_caches_file_reads_by_path(env, tmp_path, monkeypatch):
+    import builtins
+    secret_a = tmp_path / "secret-a"
+    secret_b = tmp_path / "secret-b"
+    secret_a.write_text("file-secret-alpha\n")
+    secret_b.write_text("file-secret-beta\n")
+
+    env.delenv("TRIVET_SESSION_SECRET")
+    env.delenv("TRIVET_SESSION_SECRET_FILE", raising=False)
+    auth = _fresh("auth")
+    monkeypatch.setattr(auth, "SECRET_FILE", str(secret_a))
+
+    opens: list[str] = []
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+
+    # First read hits disk once; subsequent reads for the same path use the cache
+    assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+    for _ in range(10):
+        assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+
+    # Runtime TRIVET_SESSION_SECRET override bypasses the cache immediately
+    env.setenv("TRIVET_SESSION_SECRET", "env-override-secret")
+    assert auth.session_secret() == "env-override-secret"
+    assert opens == [str(secret_a)]
+
+    # Unsetting the env override returns to the cached file secret without re-reading disk
+    env.delenv("TRIVET_SESSION_SECRET")
+    assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+
+    # Monkeypatching auth.SECRET_FILE to a new path misses the cache and loads the new file
+    monkeypatch.setattr(auth, "SECRET_FILE", str(secret_b))
+    assert auth.session_secret() == "file-secret-beta"
+    assert opens == [str(secret_a), str(secret_b)]
+    assert auth.session_secret() == "file-secret-beta"
+    assert opens == [str(secret_a), str(secret_b)]
+
+
+def test_session_secret_caches_generated_and_readonly_fallback(env, tmp_path, monkeypatch):
+    import builtins
+    secret_path = tmp_path / "generated-secret"
+    env.delenv("TRIVET_SESSION_SECRET")
+    env.setenv("TRIVET_SESSION_SECRET_FILE", str(secret_path))
+    auth = _fresh("auth")
+
+    generated = auth.session_secret()
+    assert generated and secret_path.read_text() == generated
+
+    opens: list[str] = []
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    for _ in range(10):
+        assert auth.session_secret() == generated
+    assert opens == []
+
+    # Read-only disk fallback also caches in memory so subsequent calls avoid disk probes
+    auth_ro = _fresh("auth")
+    env.setenv("TRIVET_SESSION_SECRET_FILE", str(tmp_path / "unwritable" / "secret"))
+
+    def failing_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        raise OSError("read-only")
+
+    def failing_os_open(path, *args, **kwargs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    monkeypatch.setattr(os, "open", failing_os_open)
+
+    ro_secret = auth_ro.session_secret()
+    assert ro_secret and len(ro_secret) > 20
+    after_first = len(opens)
+    for _ in range(10):
+        assert auth_ro.session_secret() == ro_secret
+    assert len(opens) == after_first
 
 
 # ------------------------------------------------------------- report an issue
@@ -347,6 +492,149 @@ def test_thumb_proxy_blocks_redirect_to_loopback(env):
     asyncio.run(run())
 
 
+def test_thumb_proxy_aborts_non_raster_stream_early(env):
+    import asyncio
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    class CountingStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+            self.yielded = 0
+            self.closed = False
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                self.yielded += 1
+                yield chunk
+
+        async def aclose(self):
+            self.closed = True
+
+    async def run():
+        orig = tp._ensure_public_target
+
+        async def fake_check(u: str):
+            return
+
+        tp._ensure_public_target = fake_check
+        try:
+            for url, ctype, first in (
+                ("https://public.example/page.html", "text/html", b"<!doctype html><html><body>" + b"x" * 64),
+                ("https://public.example/icon.svg", "image/png", b"<svg xmlns='http://www.w3.org/2000/svg'>" + b" " * 64),
+            ):
+                stream = CountingStream([first, b"b" * 65536, b"c" * 65536, b"d" * 65536])
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda req, s=stream, ct=ctype: httpx.Response(
+                            200, headers={"Content-Type": ct}, stream=s
+                        )
+                    )
+                )
+                try:
+                    with pytest.raises(tp.ProxyError, match="unsupported media type"):
+                        await tp.fetch_thumbnail(url, client=client)
+                finally:
+                    await client.aclose()
+
+                assert stream.yielded == 1
+                assert stream.closed
+                assert url not in tp._LRU
+        finally:
+            tp._ensure_public_target = orig
+
+    asyncio.run(run())
+
+
+def test_thumb_proxy_accepts_split_chunks_and_short_raster_bodies(env):
+    import asyncio
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    class ChunkedStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    async def run():
+        orig = tp._ensure_public_target
+
+        async def fake_check(u: str):
+            return
+
+        tp._ensure_public_target = fake_check
+        try:
+            # Valid WebP split into small 4-byte chunks across the 12-byte magic header and 32-byte sniff threshold.
+            webp_payload = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 40
+            webp_chunks = [webp_payload[i:i + 4] for i in range(0, len(webp_payload), 4)]
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        headers={"Content-Type": "application/octet-stream"},
+                        stream=ChunkedStream(webp_chunks),
+                    )
+                )
+            )
+            try:
+                body, media_type = await tp.fetch_thumbnail("https://public.example/split.webp", client=client)
+                assert body == webp_payload
+                assert media_type == "image/webp"
+            finally:
+                await client.aclose()
+
+            # Valid raster image shorter than 32 bytes must succeed via the post-loop check.
+            short_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        headers={"Content-Type": "image/png"},
+                        stream=ChunkedStream([short_png[:4], short_png[4:]]),
+                    )
+                )
+            )
+            try:
+                body, media_type = await tp.fetch_thumbnail("https://public.example/tiny.png", client=client)
+                assert body == short_png
+                assert media_type == "image/png"
+            finally:
+                await client.aclose()
+
+            # Empty and short non-raster bodies (< 32 bytes) must still be rejected.
+            for url, chunks in (
+                ("https://public.example/empty.bin", []),
+                ("https://public.example/short.html", [b"<html>hi</html>"]),
+            ):
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda req, c=chunks: httpx.Response(
+                            200,
+                            headers={"Content-Type": "image/png"},
+                            stream=ChunkedStream(c),
+                        )
+                    )
+                )
+                try:
+                    with pytest.raises(tp.ProxyError, match="unsupported media type"):
+                        await tp.fetch_thumbnail(url, client=client)
+                finally:
+                    await client.aclose()
+        finally:
+            tp._ensure_public_target = orig
+
+    asyncio.run(run())
+
+
 def test_image_merge_dedupes_on_image_url_and_upgrades_thumbnail(env):
     providers = _fresh("providers")
     merge_mod = _fresh("merge")
@@ -477,6 +765,156 @@ def test_news_ranker_prefers_fresh_stories_and_consensus(env):
     assert urls[0] == "https://lwn.net/Articles/1"
     assert urls[1] == "https://phoronix.com/news/fix"
     assert urls[2] == "https://9to5linux.com/lk72"
+
+
+def test_order_images_rules_reputation_size_and_tiny_icons(env):
+    merge_mod = _fresh("merge")
+    rep_mod = _fresh("reputation")
+    qp_mod = _fresh("query_parser")
+    app_mod = _fresh("app")
+
+    blocked = merge_mod.MergedHit(
+        title="Blocked", url="https://blocked.example/a.jpg",
+        score=0.090, best_rank=1, width=1200, height=800,
+    )
+    pinned_low = merge_mod.MergedHit(
+        title="Pinned", url="https://pinned.example/b.jpg",
+        score=0.005, best_rank=5, width=1200, height=800,
+        published="2020-01-01T00:00:00Z",
+    )
+    normal_high = merge_mod.MergedHit(
+        title="Normal", url="https://normal.example/c.jpg",
+        score=0.050, best_rank=1, width=1200, height=800,
+        published="2020-01-01T00:00:00Z",
+    )
+    tiny_icon = merge_mod.MergedHit(
+        title="Tiny", url="https://tiny.example/icon.png",
+        score=0.050, best_rank=1, width=64, height=64,
+    )
+    unknown_dims = merge_mod.MergedHit(
+        title="UnknownDims", url="https://unknown.example/d.jpg",
+        score=0.050, best_rank=2, width=0, height=0,
+    )
+    raised_list_flagged = merge_mod.MergedHit(
+        title="RaisedList", url="https://listflag.example/e.jpg",
+        score=0.020, best_rank=3, width=1200, height=800,
+    )
+    raised_adguard_flagged = merge_mod.MergedHit(
+        title="RaisedAdguard", url="https://agflag.example/f.jpg",
+        score=0.020, best_rank=4, width=1200, height=800,
+    )
+
+    user_rules = {
+        "blocked.example": "block",
+        "pinned.example": "pin",
+        "listflag.example": "raise",
+        "agflag.example": "raise",
+    }
+    reps = {
+        "listflag.example": rep_mod.Reputation("listflag.example", category="spam", source="list"),
+        "agflag.example": rep_mod.Reputation("agflag.example", category="spam", source="adguard"),
+    }
+    # Image queries must ignore after:/before: date bounds even when hit.published is set.
+    parsed = qp_mod.parse("cats after:2025-01-01")
+
+    ranked = app_mod._order_images(
+        [blocked, pinned_low, normal_high, tiny_icon, unknown_dims,
+         raised_list_flagged, raised_adguard_flagged],
+        reps=reps, user_rules=user_rules, parsed_query=parsed,
+    )
+    by_url = {r.hit.url: r for r in ranked}
+    urls = [r.hit.url for r in ranked]
+
+    assert "https://blocked.example/a.jpg" not in by_url
+    # Pin-first sorting puts pinned_low ahead of higher-scoring normal_high.
+    assert urls[0] == "https://pinned.example/b.jpg"
+    assert by_url["https://pinned.example/b.jpg"].score == pytest.approx(0.025)
+    # Normal (best_rank=1) beats unknown_dims (best_rank=2, no tiny penalty) which beats tiny_icon (-0.004).
+    assert urls[1] == "https://normal.example/c.jpg"
+    assert urls[2] == "https://unknown.example/d.jpg"
+    assert by_url["https://unknown.example/d.jpg"].score == pytest.approx(0.050)
+    assert urls[3] == "https://tiny.example/icon.png"
+    assert by_url["https://tiny.example/icon.png"].score == pytest.approx(0.046)
+    # List-sourced reputation flag is exempt for raised domain; adguard-sourced flag is still penalized.
+    assert by_url["https://listflag.example/e.jpg"].score == pytest.approx(0.032)
+    assert by_url["https://agflag.example/f.jpg"].score == pytest.approx(0.026)
+
+    # img_size filter excludes small and unknown-dimension images.
+    large_only = app_mod._order_images(
+        [normal_high, tiny_icon, unknown_dims], img_size="large",
+    )
+    assert [r.hit.url for r in large_only] == ["https://normal.example/c.jpg"]
+
+
+def test_order_news_rules_reputation_date_bounds_and_recency(env, monkeypatch):
+    merge_mod = _fresh("merge")
+    rep_mod = _fresh("reputation")
+    qp_mod = _fresh("query_parser")
+    app_mod = _fresh("app")
+
+    now_calls = 0
+    fixed_now = 1_760_000_000.0
+
+    def fake_time():
+        nonlocal now_calls
+        now_calls += 1
+        return fixed_now
+
+    monkeypatch.setattr(app_mod.time, "time", fake_time)
+
+    blocked = merge_mod.MergedHit(
+        title="Blocked", url="https://blocked.example/1",
+        score=0.090, best_rank=1, published="1 hour ago",
+    )
+    too_old = merge_mod.MergedHit(
+        title="TooOld", url="https://old.example/2",
+        score=0.080, best_rank=1, published="2020-01-01T00:00:00Z",
+    )
+    pinned_list_flagged = merge_mod.MergedHit(
+        title="Pinned", url="https://pinned.example/3",
+        score=0.005, best_rank=5, published=None,
+    )
+    fresh = merge_mod.MergedHit(
+        title="Fresh", url="https://fresh.example/4",
+        score=0.020, best_rank=2, published="36 hours ago",
+    )
+    flagged_adguard = merge_mod.MergedHit(
+        title="Flagged", url="https://flagged.example/5",
+        score=0.020, best_rank=1, published="36 hours ago",
+    )
+
+    user_rules = {
+        "blocked.example": "block",
+        "pinned.example": "pin",
+    }
+    reps = {
+        "pinned.example": rep_mod.Reputation("pinned.example", category="malware", source="list"),
+        "flagged.example": rep_mod.Reputation("flagged.example", category="malware", source="adguard"),
+    }
+    parsed = qp_mod.parse("kernel after:2024-01-01")
+
+    ranked = app_mod._order_news(
+        [blocked, too_old, pinned_list_flagged, fresh, flagged_adguard],
+        reps=reps, user_rules=user_rules, parsed_query=parsed,
+    )
+    by_url = {r.hit.url: r for r in ranked}
+    urls = [r.hit.url for r in ranked]
+
+    # time.time() is captured once per _order_news call.
+    assert now_calls == 1
+    assert "https://blocked.example/1" not in by_url
+    assert "https://old.example/2" not in by_url
+    # Pin-first beats fresh; list-source malware flag is exempt on pinned domain; unknown age adds 0.0015.
+    assert urls == [
+        "https://pinned.example/3",
+        "https://fresh.example/4",
+        "https://flagged.example/5",
+    ]
+    assert by_url["https://pinned.example/3"].score == pytest.approx(0.005 + 0.020 + 0.0015)
+    # 36h age -> 0.018 / (1 + 36/36) = 0.009 recency bonus.
+    assert by_url["https://fresh.example/4"].score == pytest.approx(0.020 + 0.009)
+    # Adguard malware penalty (-0.010) applies to flagged.example.
+    assert by_url["https://flagged.example/5"].score == pytest.approx(0.020 + 0.009 - 0.010)
 
 
 def test_strip_leading_title_cleans_duplicated_headlines(env):
@@ -1507,7 +1945,7 @@ def test_capsules_indie_web_discussions_docs_academic_and_custom(env, tmp_path, 
     sw_file = tmp_path / "smallweb.txt"
     sw_file.write_text("https://coolperson.blog/feed.xml\nhttps://www.reddit.com/r/x.rss\n")
     monkeypatch.setattr(sw, "PATH", str(sw_file))
-    sw._state["mtime"] = 0.0
+    sw._dataset.invalidate()
 
     caps = _fresh("capsules")
     ranking = _fresh("ranking")
@@ -1761,9 +2199,9 @@ def test_domains_and_capsules_routes_csrf_and_immediate_cache_effect(env, monkey
     app_mod.ENV = {"BRAVE_API_KEY": "k1", "SERPER_API_KEY": "k2"}
     r3 = client.get("/search?q=python+testing&engines=brave&engines=serper&time=week")
     assert r3.status_code == 200
-    assert 'aria-label="Capsule filter: All web"' in r3.text
-    assert 'aria-label="Time filter: Past week"' in r3.text
-    assert 'aria-label="Engines filter: All (2)"' in r3.text
+    assert '<summary><span class="fdd-lbl">Capsule</span> <span class="fdd-val">All web</span>' in r3.text
+    assert '<summary><span class="fdd-lbl">Time</span> <span class="fdd-val">Past week</span>' in r3.text
+    assert '<summary><span class="fdd-lbl">Engines</span> <span class="fdd-val">All (2)</span>' in r3.text
     assert 'class="fdd-form"' in r3.text
 
 
@@ -2043,7 +2481,7 @@ def test_custom_bangs_override_builtin_and_local_bang_search(env, tmp_path, monk
          "u": "https://hn.algolia.com/?q={{{s}}}"},
     ]))
     monkeypatch.setattr(b, "PATH", str(bfile))
-    b._state["mtime"] = 0.0
+    b._dataset.invalidate()
 
     # Custom bang supports %s placeholder and overrides built-in !hn.
     saved = b.save_custom("!hn", "My HN Mirror", "https://hn.local/search?q=%s")
@@ -2144,7 +2582,7 @@ def test_indie_web_capsule_upstream_steering_and_tiered_ranking(env, tmp_path, m
     sw_file = tmp_path / "smallweb.txt"
     sw_file.write_text("https://verified-author.blog/rss.xml\n")
     monkeypatch.setattr(sw, "PATH", str(sw_file))
-    sw._state["mtime"] = 0.0
+    sw._dataset.invalidate()
 
     caps = _fresh("capsules")
     providers = _fresh("providers")
@@ -2604,7 +3042,7 @@ def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypat
     assert "Portrait Photo" not in r_wide.text
     assert "Tiny Icon" not in r_wide.text
     assert '<dialog id="ipreview"' in r_wide.text
-    assert 'aria-label="Image size filter: Wide"' in r_wide.text
+    assert '<summary><span class="fdd-lbl">Size</span> <span class="fdd-val">Wide</span>' in r_wide.text
     assert "size=wide" in r_wide.text
 
     r_port = client.get("/search?q=mountains&tab=images&size=portrait")
@@ -2682,6 +3120,7 @@ def test_security_fixes_dotenv_basic_throttling_keys_csrf_and_thumb_magic(env, t
     # 5. /settings/keys works on unauthenticated loopback using _form_csrf.
     env.delenv("TRIVET_USER")
     env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
     local_app = _fresh("app")
     local_client = _SyncASGIClient(local_app.app)
     kpage = local_client.get("/settings/keys")
@@ -2736,7 +3175,7 @@ def test_pipeline_fixes_capsules_operators_bangs_ublacklist_and_instant(env, tmp
          "u": "/search?q={{{s}}}+site:cppreference.com"},
     ]))
     monkeypatch.setattr(bg, "PATH", str(bfile))
-    bg._state["mtime"] = 0.0
+    bg._dataset.invalidate()
     assert bg.resolve("if !x in bash") is None
     cpp = bg.resolve("!cpp std::vector")
     assert cpp is not None and cpp["url"].startswith("/search?q=")
@@ -2940,7 +3379,7 @@ def test_pr4_pr8_results_layout_pagination_and_empty_recovery(env, monkeypatch):
         engines_on={"brave", "serper"}, all_engines=specs, time_range="week",
         ss="moderate", error="Top notice",
     )
-    assert "<main class=\"wrap\">" in html
+    assert '<main id="main" class="wrap" tabindex="-1">' in html
     header_end = html.index("</header>")
     assert 'role="alert">Top notice</div>' in html[header_end:]
     assert 'rel="next"' not in html
@@ -2994,6 +3433,7 @@ def test_pr5_local_csrf_same_origin_key_sources_and_banners(env, tmp_path, monke
 
     env.delenv("TRIVET_USER")
     env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
     env.setenv("SERPER_API_KEY", "serper-env-12345")
     prov = _fresh("providers")
     env_map, sources = prov.load_env_with_sources()
@@ -3193,6 +3633,211 @@ def test_pr10_pr11_pr12_pr13_lightbox_prefs_and_filters(env):
     assert post_res.cookies["tv_per"] == "30"
 
 
+def test_validate_prefs_shared_across_form_post_and_restore(env, monkeypatch):
+    import base64
+    import json
+    import re
+    import prefs_store
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [
+        app_mod.BY_NAME["brave"],
+        app_mod.BY_NAME["serper"],
+        app_mod.BY_NAME["exa"],
+    ]
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    prefs_page = client.get("/preferences", headers=hdrs)
+    assert prefs_page.status_code == 200
+    csrf = re.search(r'name="csrf" value="([^"]+)"', prefs_page.text).group(1)
+
+    def _unquote_cookie(val: str) -> str:
+        return val.strip('"').replace("\\054", ",")
+
+    def _encode_raw(payload: dict) -> str:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    # 1. Form POST covering all 12 ALLOWED_KEYS with multi-value engines.
+    form_resp = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "engines": ["brave", "exa"],
+            "theme": "dark",
+            "ss": "strict",
+            "per": "20",
+            "newtab": "1",
+            "suggest": "1",
+            "suggest_engine": "serper",
+            "answer": "1",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+            "deep": "always",
+            "affinity": "1",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert form_resp.status_code == 303
+    expected_form = {
+        "engines": "brave,exa",
+        "theme": "dark",
+        "ss": "strict",
+        "per": "20",
+        "newtab": "1",
+        "suggest": "1",
+        "suggest_engine": "serper",
+        "answer": "1",
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": "1",
+    }
+    assert set(expected_form) == prefs_store.ALLOWED_KEYS
+    for k, v in expected_form.items():
+        assert _unquote_cookie(form_resp.cookies[f"tv_{k}"]) == v
+    assert prefs_store.load("admin") == expected_form
+
+    # 2. Form POST edge cases: CSV engines, non-normalized engines (no strip/dedup),
+    #    newtab truthiness vs strict == "1" for other flags, invalid per/theme/ss/deep.
+    csv_resp = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "engines": " brave ,brave,brave,unknown",
+            "theme": "sepia",
+            "ss": "extreme",
+            "per": "abc",
+            "newtab": "yes",
+            "suggest": "yes",
+            "suggest_engine": "bogus",
+            "answer": "0",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+            "deep": "sometimes",
+            "affinity": "yes",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert csv_resp.status_code == 303
+    assert _unquote_cookie(csv_resp.cookies["tv_engines"]) == "brave,brave"
+    assert _unquote_cookie(csv_resp.cookies["tv_theme"]) == ""
+    assert csv_resp.cookies["tv_ss"] == "moderate"
+    assert csv_resp.cookies["tv_per"] == "10"
+    assert csv_resp.cookies["tv_newtab"] == "1"
+    assert csv_resp.cookies["tv_suggest"] == "0"
+    assert csv_resp.cookies["tv_suggest_engine"] == "auto"
+    assert csv_resp.cookies["tv_answer"] == "0"
+    assert csv_resp.cookies["tv_answer_auto"] == "0"
+    assert csv_resp.cookies["tv_deep"] == "auto"
+    assert csv_resp.cookies["tv_affinity"] == "0"
+
+    # 3. Sync-code restore covering all 12 keys, stripping/deduping engines, JSON types.
+    restore_payload = {
+        "engines": " brave , exa , brave , bogus ",
+        "theme": "light",
+        "ss": "off",
+        "per": 30,
+        "newtab": True,
+        "suggest": 1,
+        "suggest_engine": "local",
+        "answer": True,
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": True,
+    }
+    code = _encode_raw(restore_payload)
+    res = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert res.status_code == 303 and "restored=1" in res.headers["location"]
+    expected_restore = {
+        "engines": "brave,exa",
+        "theme": "light",
+        "ss": "off",
+        "per": "30",
+        "newtab": "1",
+        "suggest": "1",
+        "suggest_engine": "local",
+        "answer": "1",
+        "answer_engine": "exa",
+        "answer_auto": "1",
+        "deep": "always",
+        "affinity": "1",
+    }
+    for k, v in expected_restore.items():
+        assert _unquote_cookie(res.cookies[f"tv_{k}"]) == v
+    assert prefs_store.load("admin") == expected_restore
+
+    # 4. Restore edge cases: JSON null per, strict _pref_flag for newtab, list engines dedup.
+    edge_code = _encode_raw({
+        "engines": [" serper ", "serper", "unknown"],
+        "per": None,
+        "newtab": "yes",
+        "answer": False,
+        "answer_auto": True,
+    })
+    edge_res = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": edge_code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert edge_res.status_code == 303
+    assert edge_res.cookies["tv_engines"] == "serper"
+    assert edge_res.cookies["tv_per"] == "10"
+    assert edge_res.cookies["tv_newtab"] == "0"
+    assert edge_res.cookies["tv_answer"] == "0"
+    assert edge_res.cookies["tv_answer_auto"] == "0"
+
+    # 5. Missing provider keys gate answer and suggest (except local suggest) on both paths.
+    app_mod.ENGINES = []
+    monkeypatch.setattr(app_mod, "_suggest_providers", lambda: [])
+    no_prov_form = client.post(
+        "/preferences",
+        data={
+            "csrf": csrf,
+            "suggest": "1",
+            "suggest_engine": "serper",
+            "answer": "1",
+            "answer_engine": "exa",
+            "answer_auto": "1",
+        },
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert no_prov_form.cookies["tv_suggest"] == "0"
+    assert no_prov_form.cookies["tv_suggest_engine"] == "auto"
+    assert no_prov_form.cookies["tv_answer"] == "0"
+    assert no_prov_form.cookies["tv_answer_engine"].strip('"') == ""
+    assert no_prov_form.cookies["tv_answer_auto"] == "0"
+
+    local_code = _encode_raw({
+        "suggest": True,
+        "suggest_engine": "local",
+        "answer": True,
+        "answer_engine": "exa",
+        "answer_auto": True,
+    })
+    no_prov_restore = client.post(
+        "/preferences",
+        data={"csrf": csrf, "action": "restore", "restore": local_code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert no_prov_restore.cookies["tv_suggest"] == "1"
+    assert no_prov_restore.cookies["tv_suggest_engine"] == "local"
+    assert no_prov_restore.cookies["tv_answer"] == "0"
+    assert no_prov_restore.cookies["tv_answer_engine"].strip('"') == ""
+    assert no_prov_restore.cookies["tv_answer_auto"] == "0"
+
+
 def test_pr14_classify_error_cooldown_cache_and_stats_latest(env, monkeypatch):
     import asyncio
     from providers import BY_NAME, EngineResult, Hit
@@ -3298,3 +3943,1648 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_debug_rank_enforces_shared_search_rate_limit(env, monkeypatch):
+    import base64
+    from providers import BY_NAME, EngineResult, Hit
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    calls = 0
+
+    async def fake_run(cli, spec, query, limit, env, timeout, opts, mode="web"):
+        nonlocal calls
+        calls += 1
+        return EngineResult("brave", ok=True, ms=10, hits=[
+            Hit("Example", "https://example.com/a", "test snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Empty queries do not consume search rate-limit quota.
+    for path in ("/debug/rank", "/debug/rank?q=", "/debug/rank?q=+%20"):
+        r_empty = client.get(path, headers=hdrs)
+        assert r_empty.status_code == 200
+        assert "Add ?q=your+query" in r_empty.text
+    assert app_mod._RECENT == {}
+    assert calls == 0
+
+    # Non-empty queries consume the shared search rate-limit bucket up to RATE_LIMIT.
+    for _ in range(app_mod.RATE_LIMIT):
+        r = client.get("/debug/rank?q=test&nocache=1", headers=hdrs)
+        assert r.status_code == 200
+
+    calls_at_limit = calls
+    assert calls_at_limit > 0
+
+    # Exceeding RATE_LIMIT returns 429 with Retry-After: 60 and does not call engines.
+    r_limited = client.get("/debug/rank?q=test&nocache=1", headers=hdrs)
+    assert r_limited.status_code == 429
+    assert r_limited.headers.get("retry-after") == "60"
+    assert "Too many searches" in r_limited.text
+    assert calls == calls_at_limit
+
+    # Bucket is shared with /api/search for the same caller.
+    r_api = client.get("/api/search?q=test", headers=hdrs)
+    assert r_api.status_code == 429
+    assert r_api.headers.get("retry-after") == "60"
+
+    # Empty query remains unthrottled even after the search bucket is exhausted.
+    r_empty_after = client.get("/debug/rank?q=", headers=hdrs)
+    assert r_empty_after.status_code == 200
+    assert "Add ?q=your+query" in r_empty_after.text
+
+
+def test_provider_time_range_safesearch_and_firecrawl_auth_headers(env):
+    import asyncio
+    import json
+    import httpx
+
+    providers = _fresh("providers")
+    seen: list[tuple[str, str, dict[str, str], dict[str, str], dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        seen.append((
+            request.method,
+            str(request.url).split("?", 1)[0],
+            dict(request.url.params),
+            {k.lower(): v for k, v in request.headers.items()},
+            body,
+        ))
+        url = str(request.url)
+        if "api.search.brave.com/res/v1/web/search" in url:
+            return httpx.Response(200, json={"web": {"results": []}})
+        if "api.search.brave.com/res/v1/images/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "api.search.brave.com/res/v1/news/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "api.tavily.com/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "google.serper.dev/search" in url:
+            return httpx.Response(200, json={"organic": []})
+        if "google.serper.dev/images" in url:
+            return httpx.Response(200, json={"images": []})
+        if "google.serper.dev/news" in url:
+            return httpx.Response(200, json={"news": []})
+        if "api.firecrawl.dev/v2/search" in url:
+            return httpx.Response(200, json={"data": {"web": [], "images": [], "news": []}})
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            # Brave web, images (moderate -> strict, off -> off), and news
+            await providers.brave(client, "rust", 10, "b-key",
+                                  providers.QueryOpts(time_range="week", safesearch="moderate"))
+            await providers.brave_images(client, "rust", 150, "b-key",
+                                         providers.QueryOpts(time_range="month", safesearch="moderate"))
+            await providers.brave_images(client, "rust", 10, "b-key",
+                                         providers.QueryOpts(time_range="any", safesearch="off"))
+            await providers.brave_news(client, "rust", 10, "b-key",
+                                       providers.QueryOpts(time_range="day", safesearch="strict"))
+
+            # Tavily web and news day counts
+            await providers.tavily(client, "rust", 10, "t-key",
+                                   providers.QueryOpts(time_range="year"))
+            await providers.tavily_news(client, "rust", 10, "t-key",
+                                        providers.QueryOpts(time_range="any"))
+
+            # Serper web, images, and news (tbs + safe="active" only when strict)
+            await providers.serper(client, "rust", 10, "s-key",
+                                   providers.QueryOpts(time_range="day", safesearch="strict"))
+            await providers.serper_images(client, "rust", 150, "s-key",
+                                          providers.QueryOpts(time_range="week", safesearch="moderate"))
+            await providers.serper_news(client, "rust", 10, "s-key",
+                                        providers.QueryOpts(time_range="any", safesearch="off"))
+
+            # Firecrawl web, images, and news (tbs + conditional Authorization header)
+            await providers.firecrawl(client, "rust", 10, "",
+                                      providers.QueryOpts(time_range="month"))
+            await providers.firecrawl_images(client, "rust", 80, "fc-key",
+                                             providers.QueryOpts(time_range="year"))
+            await providers.firecrawl_news(client, "rust", 80, "",
+                                           providers.QueryOpts(time_range="any"))
+
+    asyncio.run(exercise())
+
+    # Brave assertions
+    _, u0, p0, h0, _ = seen[0]
+    assert u0 == "https://api.search.brave.com/res/v1/web/search"
+    assert p0["freshness"] == "pw" and p0["safesearch"] == "moderate"
+    assert h0["x-subscription-token"] == "b-key"
+
+    _, u1, p1, _, _ = seen[1]
+    assert u1 == "https://api.search.brave.com/res/v1/images/search"
+    assert p1["freshness"] == "pm" and p1["safesearch"] == "strict" and p1["count"] == "100"
+
+    _, _, p2, _, _ = seen[2]
+    assert "freshness" not in p2 and p2["safesearch"] == "off"
+
+    _, u3, p3, _, _ = seen[3]
+    assert u3 == "https://api.search.brave.com/res/v1/news/search"
+    assert p3["freshness"] == "pd" and p3["safesearch"] == "strict"
+
+    # Tavily assertions
+    assert seen[4][4]["days"] == 366
+    assert "days" not in seen[5][4] and seen[5][4]["topic"] == "news"
+
+    # Serper assertions
+    _, u6, _, h6, b6 = seen[6]
+    assert u6 == "https://google.serper.dev/search"
+    assert h6["x-api-key"] == "s-key"
+    assert b6["tbs"] == "qdr:d" and b6["safe"] == "active" and b6["num"] == 10
+
+    _, u7, _, _, b7 = seen[7]
+    assert u7 == "https://google.serper.dev/images"
+    assert b7["tbs"] == "qdr:w" and "safe" not in b7 and b7["num"] == 100
+
+    _, u8, _, _, b8 = seen[8]
+    assert u8 == "https://google.serper.dev/news"
+    assert "tbs" not in b8 and "safe" not in b8 and b8["num"] == 10
+
+    # Firecrawl assertions
+    _, u9, _, h9, b9 = seen[9]
+    assert u9 == "https://api.firecrawl.dev/v2/search"
+    assert "authorization" not in h9
+    assert b9["tbs"] == "qdr:m" and "sources" not in b9 and b9["limit"] == 10
+
+    _, u10, _, h10, b10 = seen[10]
+    assert u10 == "https://api.firecrawl.dev/v2/search"
+    assert h10["authorization"] == "Bearer fc-key"
+    assert b10["tbs"] == "qdr:y" and b10["sources"] == ["images"] and b10["limit"] == 50
+
+    _, u11, _, h11, b11 = seen[11]
+    assert u11 == "https://api.firecrawl.dev/v2/search"
+    assert "authorization" not in h11
+    assert "tbs" not in b11 and b11["sources"] == ["news"] and b11["limit"] == 50
+
+
+def test_news_adapters_normalize_hits_densely_and_clean_fields(env):
+    import asyncio
+    import httpx
+
+    providers = _fresh("providers")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.search.brave.com/res/v1/news/search" in url:
+            return httpx.Response(200, json={"results": [
+                "not-a-dict",
+                {"url": "javascript:alert(1)", "title": "XSS"},
+                {
+                    "url": "https://lwn.net/Articles/100",
+                    "title": "Linux Kernel 7.2 Released Today",
+                    "description": "Linux Kernel 7.2 Released Today - <b>Big</b> changes landed.",
+                    "page_age": "2026-11-10T12:00:00",
+                    "age": "6 hours ago",
+                    "profile": {"name": "<b>LWN.net</b>"},
+                },
+                {
+                    "url": "https://phoronix.com/news/200",
+                    "title": "Mesa Driver Update",
+                    "description": "Performance gains across GPUs.",
+                    "age": "2 hours ago",
+                    "profile": "unexpected-string",
+                },
+            ]})
+        if "google.serper.dev/news" in url:
+            return httpx.Response(200, json={"news": [
+                None,
+                {"link": "data:text/html,bad", "title": "Bad"},
+                {
+                    "link": "https://arstechnica.com/story-1",
+                    "title": "Ars Story Headline Here",
+                    "snippet": "Ars Story Headline Here — Detailed reporting follows.",
+                    "date": "3 hours ago",
+                    "source": "Ars Technica",
+                },
+                {
+                    "url": "https://example.org/fallback-url",
+                    "title": "Fallback URL Story",
+                    "snippet": "Uses **url** when link is absent.",
+                    "date": "1 day ago",
+                    "source": "Example News",
+                },
+            ]})
+        if "api.firecrawl.dev/v2/search" in url:
+            return httpx.Response(200, json={"data": {"news": [
+                42,
+                {"url": "ftp://example.com/nope", "title": "Bad scheme"},
+                {
+                    "url": "https://news.example/one",
+                    "title": "Firecrawl Primary Headline",
+                    "snippet": "Firecrawl Primary Headline: Actual summary text.",
+                    "date": "4 hours ago",
+                },
+                {
+                    "url": "https://news.example/two",
+                    "title": "",
+                    "description": "Falls back to **description** field.",
+                    "date": "2 days ago",
+                },
+            ]}})
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async def exercise():
+        opts = providers.QueryOpts(time_range="week")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            b_hits, b_cost = await providers.brave_news(client, "linux", 10, "b-key", opts)
+            s_hits, s_cost = await providers.serper_news(client, "linux", 10, "s-key", opts)
+            f_hits, f_cost = await providers.firecrawl_news(client, "linux", 10, "", opts)
+            return (b_hits, b_cost), (s_hits, s_cost), (f_hits, f_cost)
+
+    (b_hits, b_cost), (s_hits, s_cost), (f_hits, f_cost) = asyncio.run(exercise())
+
+    # Brave news
+    assert b_cost is None
+    assert [h.rank for h in b_hits] == [1, 2]
+    assert b_hits[0].engine == "brave"
+    assert b_hits[0].url == "https://lwn.net/Articles/100"
+    assert b_hits[0].snippet == "Big changes landed."
+    assert b_hits[0].published == "2026-11-10T12:00:00"  # page_age preferred over age
+    assert b_hits[0].source_name == "LWN.net"
+    assert b_hits[1].published == "2 hours ago"          # falls back to age
+    assert b_hits[1].source_name == ""                   # non-dict profile handled safely
+
+    # Serper news
+    assert s_cost is None
+    assert [h.rank for h in s_hits] == [1, 2]
+    assert s_hits[0].engine == "serper"
+    assert s_hits[0].url == "https://arstechnica.com/story-1"
+    assert s_hits[0].snippet == "Detailed reporting follows."
+    assert s_hits[0].published == "3 hours ago"
+    assert s_hits[0].source_name == "Ars Technica"
+    assert s_hits[1].url == "https://example.org/fallback-url"
+    assert s_hits[1].snippet == "Uses url when link is absent."
+    assert s_hits[1].source_name == "Example News"
+
+    # Firecrawl news
+    assert f_cost is None
+    assert [h.rank for h in f_hits] == [1, 2]
+    assert f_hits[0].engine == "firecrawl"
+    assert f_hits[0].snippet == "Actual summary text."
+    assert f_hits[0].published == "4 hours ago"
+    assert f_hits[0].source_name == ""
+    assert f_hits[1].title == "https://news.example/two"
+    assert f_hits[1].snippet == "Falls back to description field."
+    assert f_hits[1].source_name == ""
+
+
+def test_clicks_prune_uses_ts_index(env):
+    fb = _fresh("feedback")
+    with fb._conn() as conn:
+        rows = conn.execute(
+            "EXPLAIN QUERY PLAN DELETE FROM clicks WHERE ts < ?",
+            (0.0,),
+        ).fetchall()
+    plan = " ".join(str(row[-1]) for row in rows)
+    assert "idx_click_ts" in plan
+    assert "SCAN clicks" not in plan
+
+
+def test_feedback_prune_respects_retention_days(env):
+    import time
+
+    fb = _fresh("feedback")
+    now = time.time()
+    expired_ts = now - (fb.RETENTION_DAYS + 1) * 86400
+    recent_ts = now - (fb.RETENTION_DAYS - 1) * 86400
+
+    with fb._conn() as conn:
+        conn.executemany(
+            "INSERT INTO impressions (impression_id, ts, query, ranker, engines,"
+            " position, url, domain, score, features, is_test)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("imp_old", expired_ts, "old query", "v1", "brave", 1,
+                 "https://old.example/a", "old.example", 0.5, "{}", 0),
+                ("imp_new", recent_ts, "new query", "v1", "brave", 1,
+                 "https://new.example/a", "new.example", 0.5, "{}", 0),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO clicks (ts, impression_id, position, url, is_test)"
+            " VALUES (?,?,?,?,?)",
+            [
+                (expired_ts, "imp_old", 1, "https://old.example/a", 0),
+                (recent_ts, "imp_new", 1, "https://new.example/a", 0),
+            ],
+        )
+        fb._prune(conn)
+        imp_ids = [r[0] for r in conn.execute("SELECT impression_id FROM impressions").fetchall()]
+        click_ids = [r[0] for r in conn.execute("SELECT impression_id FROM clicks").fetchall()]
+
+    assert imp_ids == ["imp_new"]
+    assert click_ids == ["imp_new"]
+
+
+# --------------------------------------------------------------- RemoteDataset
+class _FakeHTTPResponse:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def read(self, n: int = -1) -> bytes:
+        return self._payload if n < 0 else self._payload[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_remote_dataset_atomic_refresh_and_failure_cleanup(env, tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    ds_mod = _fresh("dataset")
+    target = tmp_path / "nested" / "items.txt"
+
+    def parse_lines(path: str) -> list[str]:
+        with open(path) as fh:
+            return [line.strip() for line in fh if line.strip()]
+
+    ds = ds_mod.RemoteDataset("https://example.test/items.txt", str(target), 7, parse_lines, [])
+
+    # Initial refresh creates parent directories and atomically writes the file.
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda url, timeout=30: _FakeHTTPResponse(b"alpha\nbeta\n"),
+    )
+    assert ds.refresh() == 2
+    assert target.read_text() == "alpha\nbeta\n"
+    assert ds.size() == 2
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Network failure preserves the previous cached file and leaves no .tmp files.
+    def fail_open(url, timeout=30):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_open)
+    assert ds.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+    assert ds.load() == ["alpha", "beta"]
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Failure during os.replace cleans up the .tmp file and preserves existing data.
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda url, timeout=30: _FakeHTTPResponse(b"gamma\n"),
+    )
+    monkeypatch.setattr(ds_mod.os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("disk full")))
+    assert ds.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Oversized response is rejected without touching the existing file.
+    capped = ds_mod.RemoteDataset("https://example.test/items.txt", str(target), 7, parse_lines, [], max_bytes=4)
+    assert capped.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+
+
+def test_remote_dataset_mtime_cache_invalidation_and_ensure(env, tmp_path, monkeypatch):
+    import time
+    import urllib.request
+
+    ds_mod = _fresh("dataset")
+    target = tmp_path / "cached.txt"
+    parse_calls = 0
+
+    def parse_lines(path: str) -> list[str]:
+        nonlocal parse_calls
+        parse_calls += 1
+        with open(path) as fh:
+            text = fh.read()
+        if "BAD" in text:
+            raise ValueError("corrupt")
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
+    ds = ds_mod.RemoteDataset("https://example.test/cached.txt", str(target), 7, parse_lines, [])
+
+    # Missing file returns empty without invoking parser.
+    assert ds.load() == []
+    assert ds.size() == 0
+    assert parse_calls == 0
+
+    # First load parses; second load with same mtime hits cache.
+    target.write_text("one\ntwo\n")
+    assert ds.load() == ["one", "two"]
+    assert ds.load() == ["one", "two"]
+    assert parse_calls == 1
+
+    # Updating mtime invalidates cache and reloads.
+    target.write_text("one\ntwo\nthree\n")
+    st = target.stat()
+    os.utime(target, (st.st_atime, st.st_mtime + 10))
+    assert ds.load() == ["one", "two", "three"]
+    assert parse_calls == 2
+
+    # Explicit invalidate() forces a re-parse even at the same mtime.
+    ds.invalidate()
+    assert ds.load() == ["one", "two", "three"]
+    assert parse_calls == 3
+
+    # Parser ValueError returns empty collection.
+    target.write_text("BAD\n")
+    os.utime(target, (st.st_atime, st.st_mtime + 20))
+    assert ds.load() == []
+
+    # ensure() skips refresh when fresh, refreshes when stale or missing.
+    refresh_calls = 0
+
+    def fake_open(url, timeout=30):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return _FakeHTTPResponse(b"fresh\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+    target.write_text("ok\n")
+    now = time.time()
+    os.utime(target, (now, now))
+    ds.ensure()
+    assert refresh_calls == 0
+
+    # Make file older than max_age_days -> ensure() refreshes.
+    old = now - 8 * 86400
+    os.utime(target, (old, old))
+    ds.ensure()
+    assert refresh_calls == 1
+    assert ds.load() == ["fresh"]
+
+    # Missing file -> ensure() refreshes.
+    target.unlink()
+    ds.ensure()
+    assert refresh_calls == 2
+    assert ds.load() == ["fresh"]
+
+    # Explicit max_age_days=0 refreshes a file older than 0 seconds.
+    os.utime(target, (now - 5, now - 5))
+    ds.ensure(max_age_days=0)
+    assert refresh_calls == 3
+
+
+def test_bangs_and_smallweb_delegate_to_remote_dataset(env, tmp_path, monkeypatch):
+    import json
+    import urllib.request
+
+    b = _fresh("bangs")
+    sw = _fresh("smallweb")
+    bfile = tmp_path / "bangs.json"
+    swfile = tmp_path / "smallweb.txt"
+    monkeypatch.setattr(b, "PATH", str(bfile))
+    monkeypatch.setattr(sw, "PATH", str(swfile))
+
+    bang_payload = json.dumps([
+        {"t": "w", "ts": ["wiki"], "s": "Wikipedia", "d": "en.wikipedia.org",
+         "u": "https://en.wikipedia.org/w/index.php?search={{{s}}}"},
+        {"t": "gh", "s": "GitHub", "d": "github.com",
+         "u": "https://github.com/search?q={{{s}}}"},
+    ]).encode()
+    sw_payload = (
+        "# comment line\n"
+        "https://www.indieblog.org/feed.xml\n"
+        "https://feeds.personal.dev/atom.xml\n"
+        "https://feeds.feedburner.com/someblog\n"
+        "https://medium.com/feed/@someone\n"
+    ).encode()
+
+    def fake_open(url, timeout=30):
+        if url == b.URL:
+            return _FakeHTTPResponse(bang_payload)
+        if url == sw.URL:
+            return _FakeHTTPResponse(sw_payload)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+
+    # Missing files return empty / 0 before refresh.
+    assert b.size() == 0
+    assert b.resolve("!w python") is None
+    assert sw.size() == 0
+    assert sw.is_small("indieblog.org") is False
+
+    # ensure() populates missing datasets via RemoteDataset.refresh().
+    b.ensure()
+    sw.ensure()
+    assert b.size() == 3                     # w, wiki, gh
+    assert sw.size() == 3                    # indieblog.org, feeds.personal.dev, personal.dev
+
+    # bangs.resolve handles leading, trailing, alias, bare trigger, and quoted queries.
+    assert b.resolve("!w python")["url"] == "https://en.wikipedia.org/w/index.php?search=python"
+    assert b.resolve("rust !gh")["url"] == "https://github.com/search?q=rust"
+    assert b.resolve("!wiki fedora")["trigger"] == "wiki"
+    assert b.resolve("!gh")["url"] == "https://github.com"
+    assert b.resolve('"!w python"') is None
+    assert b.resolve("!unknown query") is None
+
+    # smallweb.is_small normalizes www/port/case, strips feed subdomains, excludes shared proxies.
+    assert sw.is_small("indieblog.org") is True
+    assert sw.is_small("WWW.INDIEBLOG.ORG:443") is True
+    assert sw.is_small("personal.dev") is True
+    assert sw.is_small("feeds.personal.dev") is True
+    assert sw.is_small("sub.indieblog.org") is False
+    assert sw.is_small("feeds.feedburner.com") is False
+    assert sw.is_small("medium.com") is False
+
+
+def test_recent_prefixes_covering_index_plan_and_semantics(env):
+    import sqlite3
+
+    db_mod = _fresh("db")
+    db_mod.reset_init_cache()
+    db_file = db_mod.db_path()
+
+    # Simulate a pre-existing DB created before idx_queries_query_created existed.
+    conn = sqlite3.connect(db_file)
+    conn.execute("""
+        CREATE TABLE queries (
+            key        TEXT PRIMARY KEY,
+            query      TEXT NOT NULL,
+            payload    TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )""")
+    conn.execute("CREATE INDEX idx_created ON queries(created_at)")
+    conn.commit()
+    conn.close()
+
+    cache_mod = _fresh("cache")
+
+    # Opening via cache._connect() must auto-create the covering index.
+    with cache_mod._connect() as c:
+        indexes = {
+            r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='queries'"
+            ).fetchall()
+        }
+        assert "idx_queries_query_created" in indexes
+
+        plan_rows = [
+            r[3] for r in c.execute(
+                "EXPLAIN QUERY PLAN SELECT query, MAX(created_at) AS ts FROM queries "
+                "WHERE query COLLATE NOCASE > ? AND query COLLATE NOCASE <= ? "
+                "GROUP BY query COLLATE NOCASE ORDER BY ts DESC LIMIT ?",
+                ("pyth", "pyth\U0010ffff", 8),
+            ).fetchall()
+        ]
+        plan_text = " | ".join(plan_rows)
+        assert "SEARCH queries USING COVERING INDEX idx_queries_query_created" in plan_text
+        assert "SCAN queries" not in plan_text
+        assert "USE TEMP B-TREE FOR GROUP BY" not in plan_text
+
+        # Seed mixed-case, duplicate-recency, exact-match, and special-character rows.
+        rows = [
+            ("k_exact_lo", "python", "{}", 500.0),
+            ("k_exact_hi", "PYTHON", "{}", 600.0),
+            ("k_old", "Python Docs", "{}", 100.0),
+            ("k_mid", "python asyncio", "{}", 200.0),
+            ("k_new_dup", "python docs", "{}", 300.0),
+            ("k_other", "pythoo unrelated", "{}", 400.0),
+            ("k_at_ok", "a@example.com", "{}", 100.0),
+            ("k_at_bracket", "a[bracket]", "{}", 200.0),
+            ("k_at_alpha", "aAlpha", "{}", 300.0),
+            ("k_pct_ok", "100% pure", "{}", 100.0),
+            ("k_pct_wild", "1000 miles", "{}", 200.0),
+            ("k_us_ok", "foo_bar", "{}", 100.0),
+            ("k_us_wild", "fooa", "{}", 200.0),
+            ("k_bs_ok", "c:\\users\\me", "{}", 100.0),
+            ("k_bs_no", "c:users", "{}", 200.0),
+        ]
+        c.executemany(
+            "INSERT INTO queries (key, query, payload, created_at) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+
+    # Exact matches (any case) excluded; grouped case-insensitively and ordered by MAX(created_at) DESC.
+    py_res = cache_mod.recent_prefixes("PYTHON", limit=5)
+    assert [q.lower() for q in py_res] == ["python docs", "python asyncio"]
+
+    # Special characters are matched literally without wildcard expansion or NOCASE range leaks.
+    assert cache_mod.recent_prefixes("a@", limit=5) == ["a@example.com"]
+    assert cache_mod.recent_prefixes("100%", limit=5) == ["100% pure"]
+    assert cache_mod.recent_prefixes("foo_", limit=5) == ["foo_bar"]
+    assert cache_mod.recent_prefixes("c:\\", limit=5) == ["c:\\users\\me"]
+    assert cache_mod.recent_prefixes("p", limit=5) == []
+
+
+def test_api_suggest_local_mode_scans_once_and_returns_up_to_eight(env, monkeypatch):
+    import base64
+
+    db_mod = _fresh("db")
+    db_mod.reset_init_cache()
+    cache_mod = _fresh("cache")
+    with cache_mod._connect() as c:
+        c.executemany(
+            "INSERT INTO queries (key, query, payload, created_at) VALUES (?, ?, ?, ?)",
+            [(f"k{i}", f"rust async topic {i}", "{}", 100.0 + i) for i in range(10)],
+        )
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    calls: list[tuple[str, int]] = []
+    real_recent = app_mod.suggest.cache.recent_prefixes
+
+    def spy_recent(prefix: str, limit: int = 5) -> list[str]:
+        calls.append((prefix, limit))
+        return real_recent(prefix, limit=limit)
+
+    monkeypatch.setattr(app_mod.suggest.cache, "recent_prefixes", spy_recent)
+
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client.cookies.set("tv_suggest_engine", "local")
+    resp = client.get("/api/suggest?q=rust+as", headers=hdrs)
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "private, max-age=30"
+    suggestions = resp.json()["suggestions"]
+    assert len(suggestions) == 8
+    assert suggestions[0] == "rust async topic 9"
+    assert calls == [("rust as", 8)]
+
+
+def _legacy_domain_report(conn, fb, include_test: bool = False):
+    flt = "" if include_test else "WHERE i.is_test = 0"
+    q = f"""
+        SELECT i.domain,
+               COUNT(*) AS impressions,
+               SUM(1.0 / (1.0 + 0.85 * MAX(0, i.position - 1))) AS eff_impressions,
+               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+        FROM impressions i
+        LEFT JOIN clicks c
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+        {flt}
+        GROUP BY i.domain
+        ORDER BY impressions DESC
+    """
+    out = []
+    for domain, impressions, eff_impr, clicks in conn.execute(q):
+        c = int(clicks or 0)
+        impr = int(impressions or 0)
+        eff = float(eff_impr or 0.0)
+        smoothed = min(1.0, (c + fb.PRIOR_CTR * fb.PRIOR_WEIGHT) / (eff + fb.PRIOR_WEIGHT))
+        out.append({"domain": domain, "impressions": impr,
+                    "eff_impressions": round(eff, 2),
+                    "clicks": c,
+                    "ctr": round(c / impr, 3) if impr else 0.0,
+                    "smoothed_ctr": round(smoothed, 3)})
+    return out
+
+
+def _assert_domain_parity(fb):
+    with fb._conn() as conn:
+        for include_test in (False, True):
+            got = fb.domain_report(include_test=include_test)
+            exp = _legacy_domain_report(conn, fb, include_test=include_test)
+            assert [r["impressions"] for r in got] == [r["impressions"] for r in exp]
+            assert {r["domain"]: r for r in got} == {r["domain"]: r for r in exp}
+            assert fb.domain_affinity(include_test=include_test) == fb.domain_affinity_from_rows(exp)
+
+
+def test_domain_stats_backfill_on_upgrade(env):
+    import sqlite3
+    import time
+
+    db_mod = _fresh("db")
+    db_path = db_mod.db_path()
+    # Create a legacy database with impressions + clicks but no domain_stats table.
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE impressions (
+            impression_id TEXT NOT NULL, ts REAL NOT NULL, query TEXT NOT NULL,
+            ranker TEXT NOT NULL, engines TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, domain TEXT NOT NULL, score REAL NOT NULL,
+            features TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (impression_id, position)
+        )""")
+    conn.execute("""
+        CREATE TABLE clicks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+            impression_id TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (impression_id, position)
+        )""")
+    now = time.time()
+    for i in range(6):
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", now, "q", "v1", "brave", 1, "https://alpha.example/a", "alpha.example", 0.5, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", now, "q", "v1", "brave", 2, "https://beta.example/b", "beta.example", 0.4, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+            (now, f"leg{i}", 2, "https://beta.example/b", 0),
+        )
+    # Include test-mode rows and a mismatched is_test click.
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("legtest", now, "q", "v1", "brave", 1, "https://beta.example/t", "beta.example", 0.5, "{}", 1),
+    )
+    conn.execute(
+        "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+        (now, "legtest", 1, "https://beta.example/t", 1),
+    )
+    conn.execute(
+        "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+        (now, "leg0", 1, "https://alpha.example/a", 1),  # mismatched is_test
+    )
+    conn.commit()
+    conn.close()
+
+    db_mod.reset_init_cache()
+    fb = _fresh("feedback")
+    _assert_domain_parity(fb)
+    aff = fb.domain_affinity()
+    assert aff["beta.example"] > 0
+    assert aff["alpha.example"] < 0
+
+
+def test_domain_stats_incremental_replace_click_and_prune_parity(env):
+    import time
+
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    def mk_ranked(domain: str, path: str = "/p"):
+        h = mg.MergedHit(title=domain, url=f"https://{domain}{path}",
+                         snippet="docs", engines=["brave"], best_rank=1, score=0.5)
+        return rk.Ranked(hit=h, score=0.5, features=rk.Features())
+
+    # 1. Normal inserts + clicks + duplicate click + mismatched is_test click.
+    for i in range(6):
+        iid = f"inc{i}"
+        fb.log_impression(iid, "q", "v1", ["brave"], [mk_ranked("cold.example"), mk_ranked("hot.example")])
+        assert fb.log_click(iid, 2, "https://hot.example/p") is True
+        # Duplicate click must be ignored and not double-counted.
+        assert fb.log_click(iid, 2, "https://hot.example/p") is False
+    # Mismatched is_test click: inserted in clicks table, but must not affect domain_stats.
+    assert fb.log_click("inc0", 1, "https://cold.example/p", is_test=True) is True
+    # Test-mode impressions & click.
+    fb.log_impression("test1", "q", "v1", ["brave"], [mk_ranked("hot.example"), mk_ranked("testonly.example")], is_test=True)
+    assert fb.log_click("test1", 1, "https://hot.example/p", is_test=True) is True
+    _assert_domain_parity(fb)
+
+    # 2. INSERT OR REPLACE collisions:
+    #    - Replace an unclicked impression with a new domain (old domain drops to 0 impressions).
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("ephemeral.example"), mk_ranked("keep.example")])
+    assert fb.log_click("rep1", 2, "https://keep.example/p") is True
+    _assert_domain_parity(fb)
+    # Replace position 1 (ephemeral -> moved1) and position 2 (keep [clicked] -> moved2).
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("moved1.example"), mk_ranked("moved2.example")])
+    _assert_domain_parity(fb)
+    # Ephemeral and keep should no longer appear in domain_report.
+    domains_now = {r["domain"] for r in fb.domain_report(include_test=True)}
+    assert "ephemeral.example" not in domains_now
+    assert "keep.example" not in domains_now
+    # Replace position 2 changing is_test from 0 to 1 while click has is_test=0.
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("moved1.example"), mk_ranked("moved2.example")], is_test=True)
+    _assert_domain_parity(fb)
+
+    # 3. _prune() reconciliation:
+    #    - Expired impression with expired click (full domain expiration).
+    #    - Expired impression with non-expired click.
+    #    - Non-expired impression with expired click.
+    fb.log_impression("old_all", "q", "v1", ["brave"], [mk_ranked("expired.example"), mk_ranked("hot.example")])
+    assert fb.log_click("old_all", 1, "https://expired.example/p") is True
+    assert fb.log_click("old_all", 2, "https://hot.example/p") is True
+    fb.log_impression("fresh_imp_old_click", "q", "v1", ["brave"], [mk_ranked("hot.example")])
+    assert fb.log_click("fresh_imp_old_click", 1, "https://hot.example/p") is True
+    _assert_domain_parity(fb)
+
+    old_ts = time.time() - (fb.RETENTION_DAYS + 5) * 86400
+    with fb._conn() as conn:
+        conn.execute("UPDATE impressions SET ts = ? WHERE impression_id = 'old_all'", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'old_all' AND position = 1", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'fresh_imp_old_click'", (old_ts,))
+        fb._prune(conn)
+
+    _assert_domain_parity(fb)
+    domains_after_prune = {r["domain"] for r in fb.domain_report(include_test=True)}
+    assert "expired.example" not in domains_after_prune
+
+
+def test_stats_feedback_queries_domain_report_once(env, monkeypatch):
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    h_fav = mg.MergedHit(title="Fav", url="https://fav.example/a",
+                         snippet="python", engines=["brave"], best_rank=1, score=0.5)
+    h_other = mg.MergedHit(title="Other", url="https://other.example/b",
+                           snippet="python", engines=["brave"], best_rank=1, score=0.5)
+    r_fav = rk.Ranked(hit=h_fav, score=0.5, features=rk.Features())
+    r_other = rk.Ranked(hit=h_other, score=0.5, features=rk.Features())
+
+    for i in range(6):
+        iid = f"sf{i}"
+        fb.log_impression(iid, "python", "v1", ["brave"], [r_other, r_fav])
+        fb.log_click(iid, 2, h_fav.url)
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk"}
+
+    calls = 0
+    orig_domain_report = app_mod.feedback.domain_report
+
+    def counted_domain_report(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_domain_report(*args, **kwargs)
+
+    monkeypatch.setattr(app_mod.feedback, "domain_report", counted_domain_report)
+
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, login.cookies.get(app_mod.auth.COOKIE_NAME))
+
+    resp = client.get("/stats/feedback")
+    assert resp.status_code == 200
+    assert calls == 1
+    assert "fav.example" in resp.text
+    assert "other.example" in resp.text
+    aff = app_mod.feedback.domain_affinity()
+    assert f"+{aff['fav.example']:.3f}" in resp.text or f"{aff['fav.example']:.3f}" in resp.text
+
+
+def test_render_shared_helpers():
+    import render
+    from providers import BY_NAME
+
+    # _top_header: brand markup, search form state, active nav link, and optional logout
+    hdr = render._top_header("/stats", auth_enabled=False, q="rust", suggest=True)
+    assert hdr.startswith('<header class="top"><div class="wrap inner">')
+    assert hdr.endswith("</div></header>")
+    assert render._BRAND in hdr
+    assert 'value="rust"' in hdr
+    assert 'data-suggest="1"' in hdr
+    assert '<a class="on" aria-current="page" href="/stats">Engine stats</a>' in hdr
+    assert "/logout" not in hdr
+
+    hdr_auth = render._top_header("/preferences", auth_enabled=True, q="", suggest=False)
+    assert '<a class="on" aria-current="page" href="/preferences">Preferences</a>' in hdr_auth
+    assert '<a href="/logout">Log out</a>' in hdr_auth
+    assert 'data-suggest="1"' not in hdr_auth
+
+    # _provenance_labels: stable Spec order and unknown engine filtering
+    specs = list(BY_NAME.values())[:3]
+    engines = {s.name: s for s in specs}
+    labels = render._provenance_labels([specs[2].name, "missing_engine", specs[0].name], engines)
+    assert labels == [specs[0].label, specs[2].label]
+    assert render._provenance_labels(["unknown_only"], engines) == []
+    assert render._provenance_labels([], engines) == []
+
+    # _search_url: parameter ordering, truthy filtering, mode-gating, and overrides
+    url_web = render._search_url(
+        "python", {"exa", "brave"}, "week", "moderate", 10, "web",
+        page=2, capsule="indie", img_size="large", web_override=True, personalized=False,
+    )
+    assert url_web == (
+        "/search?q=python&capsule=indie&page=2&engines=brave%2Cexa"
+        "&time=week&ss=moderate&per=10&web=1&personalized=0"
+    )
+
+    # Falsy page is omitted; images mode includes tab & size and drops capsule
+    url_img = render._search_url(
+        "cats", {"brave"}, "any", "strict", 24, "images",
+        page=None, capsule="indie", img_size="wide",
+    )
+    assert url_img == "/search?q=cats&tab=images&size=wide&engines=brave&time=any&ss=strict&per=24"
+
+    # Overrides can replace values, drop keys with falsy values, and append extra params
+    url_over = render._search_url(
+        "cats", {"brave"}, "day", "moderate", 10, "web",
+        page=0, capsule="indie", time="", engines="exa", nocache=1,
+    )
+    assert url_over == "/search?q=cats&capsule=indie&engines=exa&ss=moderate&per=10&nocache=1"
+
+
+def test_search_filter_aria_pagination_and_inline_script():
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from types import SimpleNamespace
+    import render
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult
+
+    specs = [BY_NAME["brave"], BY_NAME["serper"]]
+    caps = [
+        SimpleNamespace(slug="docs", name="Docs", description="Official docs", time_range=""),
+        SimpleNamespace(slug="news-cap", name="Fresh", description="Recent", time_range="week"),
+    ]
+    hits = [MergedHit(title=f"R{i}", url=f"https://ex.test/{i}", snippet="s",
+                      engines=["brave"], score=1.0, best_rank=i) for i in range(10)]
+
+    # Web tab with capsule, time, pagination, and Personalized active
+    web_html = render.results_page(
+        q="python", hits=hits, page=2, per=10, total_unique=30, elapsed=0.2,
+        results=[EngineResult("brave", True, ms=120)],
+        engines_on={"brave", "serper"}, all_engines=specs, time_range="week",
+        ss="strict", capsule=caps[0], all_capsules=caps,
+        web_override=True, user_rules={"ex.test": "raise"}, personalized=True,
+    )
+    # No mismatched aria-label on filter <summary> triggers, and space separates label/value
+    fdd_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', web_html)
+    assert len(fdd_summaries) == 3
+    for attrs, inner in fdd_summaries:
+        assert "aria-label=" not in attrs
+        assert '</span> <span class="fdd-val">' in inner
+
+    # Active capsule and time links expose aria-current="true" and aria-hidden checkmarks
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;capsule=docs' in web_html
+    assert '<span>Docs</span><span aria-hidden="true">✓</span></a>' in web_html
+    assert 'class="" href="/search?q=python&amp;engines=brave%2Cserper&amp;time=week' in web_html
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;capsule=docs&amp;engines=brave%2Cserper&amp;time=week' in web_html
+    assert '<span>Past week</span><span aria-hidden="true">✓</span></a>' in web_html
+
+    # Pagination active page has aria-current="page"
+    assert '<span class="cur" aria-current="page">2</span>' in web_html
+
+    # Personalized toggle is a GET form with button[aria-pressed] preserving query parameters
+    assert '<a class="pers-toggle' not in web_html
+    pers_m = re.search(r'<form class="pers-form" method="get" action="/search">(.*?)</form>', web_html)
+    assert pers_m is not None
+    pers_form = pers_m.group(1)
+    assert '<button type="submit" class="pers-toggle on" aria-pressed="true"' in pers_form
+    for name, val in [
+        ("q", "python"),
+        ("capsule", "docs"),
+        ("engines", "brave,serper"),
+        ("time", "week"),
+        ("ss", "strict"),
+        ("per", "10"),
+        ("web", "1"),
+        ("personalized", "0"),
+    ]:
+        assert f'<input type="hidden" name="{name}" value="{val}">' in pers_form
+
+    # Personalized Off form omits personalized=0 so submitting re-enables personalization
+    unpers_html = render.results_page(
+        q="python", hits=hits, page=1, per=10, total_unique=10, elapsed=0.1,
+        results=[EngineResult("brave", True, ms=100)],
+        engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        mode="images", img_size="wide", personalized=False,
+    )
+    img_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', unpers_html)
+    assert len(img_summaries) == 3  # Time, Size, Engines
+    for attrs, inner in img_summaries:
+        assert "aria-label=" not in attrs
+        assert '</span> <span class="fdd-val">' in inner
+    assert '<span>Wide</span><span aria-hidden="true">✓</span></a>' in unpers_html
+    assert 'class="on" aria-current="true" href="/search?q=python&amp;tab=images&amp;size=wide' in unpers_html
+
+    unpers_m = re.search(r'<form class="pers-form" method="get" action="/search">(.*?)</form>', unpers_html)
+    assert unpers_m is not None
+    unpers_form = unpers_m.group(1)
+    assert '<button type="submit" class="pers-toggle is-off" aria-pressed="false"' in unpers_form
+    assert 'name="tab" value="images"' in unpers_form
+    assert 'name="size" value="wide"' in unpers_form
+    assert 'name="personalized"' not in unpers_form
+
+    # Static app script is linked with defer, keeps literal newlines, and returns focus on Escape
+    assert f'<script src="{render.APP_JS_URL}" defer></script>' in web_html
+    assert r"paras.join('\n\n')" in render.APP_JS
+    assert "d.contains(active)" in render.APP_JS
+    if shutil.which("node"):
+        for idx, script in enumerate((render.AUTOSUGGEST_JS, render.APP_JS)):
+            with tempfile.NamedTemporaryFile("w", suffix=f"_{idx}.js", delete=True) as f:
+                f.write(script)
+                f.flush()
+                proc = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
+                assert proc.returncode == 0, f"script[{idx}] failed node --check: {proc.stderr}"
+
+
+def test_serp_keyboard_navigation_and_help_overlay(env):
+    from merge import MergedHit
+    from providers import BY_NAME
+
+    render = _fresh("render")
+    hits = [
+        MergedHit(title="First Result", url="https://first.example/a",
+                  snippet="Alpha snippet", engines=["brave"], score=1.0, best_rank=1),
+        MergedHit(title="Second Result", url="https://second.example/b",
+                  snippet="Beta snippet", engines=["exa"], score=0.9, best_rank=2),
+    ]
+    html = render.results_page(
+        q="android browser", hits=hits, page=1, per=10, total_unique=2, elapsed=0.05,
+        results=[], engines_on={"brave", "exa"},
+        all_engines=[BY_NAME["brave"], BY_NAME["exa"]],
+        time_range="any", ss="moderate", mode="web", new_tab=True,
+    )
+
+    # Highlight styles for both web and image result cards (served from static CSS)
+    assert f'<link rel="stylesheet" href="{render.CSS_URL}">' in html
+    assert f'<script src="{render.APP_JS_URL}" defer></script>' in html
+    assert "article.res.kb-active{" in render.CSS
+    assert "figure.ires.kb-active{" in render.CSS
+    assert ".kb-help{" in render.CSS
+    assert ".kb-help[hidden]{display:none}" in render.CSS
+
+    # Shared editable-element guard and modifier key guard (served from static APP_JS)
+    assert "const isEditable = (el) =>" in render.APP_JS
+    assert "tag === 'INPUT'" in render.APP_JS
+    assert "tag === 'TEXTAREA'" in render.APP_JS
+    assert "tag === 'SELECT'" in render.APP_JS
+    assert "el.isContentEditable" in render.APP_JS
+    assert "if (e.ctrlKey || e.metaKey || e.altKey) return;" in render.APP_JS
+
+    # SERP navigation, opening, click beacon, new_tab support, and scrolling
+    assert "article.res, figure.ires" in render.APP_JS
+    assert "e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp'" in render.APP_JS
+    assert "scrollIntoView({block: 'nearest'})" in render.APP_JS
+    assert "e.key === 'Enter' || e.key === 't' || e.key === 'o'" in render.APP_JS
+    assert "sendClick(cur);" in render.APP_JS
+    assert "e.shiftKey || cur.target === '_blank'" in render.APP_JS
+    assert "window.open(cur.href, '_blank', 'noopener')" in render.APP_JS
+    assert "card.querySelector('h2 a') || card.querySelector('.ititle')" in render.APP_JS
+    assert 'target="_blank"' in html
+
+    # Help overlay markup (hidden by default for zero-JS baseline)
+    assert '<aside id="kb-help" class="kb-help" role="dialog" aria-label="Keyboard shortcuts" hidden>' in html
+    assert '<kbd class="kbd">j</kbd>' in html
+    assert '<kbd class="kbd">k</kbd>' in html
+    assert '<kbd class="kbd">Enter</kbd>' in html
+    assert '<kbd class="kbd">Shift</kbd>' in html
+    assert '<kbd class="kbd">t</kbd>' in html
+    assert '<kbd class="kbd">?</kbd>' in html
+    assert '<kbd class="kbd">Esc</kbd>' in html
+    assert "Press Esc to close" in html
+
+
+def test_settings_delete_buttons_use_data_confirm_without_inline_onclick(env, monkeypatch):
+    from html.parser import HTMLParser
+    import hmac
+
+    class _ButtonCollector(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.buttons = []
+            self._cur = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "button":
+                self._cur = {"attrs": dict(attrs), "text": ""}
+
+        def handle_data(self, data):
+            if self._cur is not None:
+                self._cur["text"] += data
+
+        def handle_endtag(self, tag):
+            if tag == "button" and self._cur is not None:
+                self._cur["text"] = self._cur["text"].strip()
+                self.buttons.append(self._cur)
+                self._cur = None
+
+    def _parse_buttons(html_text: str) -> list[dict]:
+        p = _ButtonCollector()
+        p.feed(html_text)
+        return p.buttons
+
+    monkeypatch.setenv("TRIVET_SECRET_KEY", "test-secret-key-for-confirm")
+    _fresh("secrets_store")
+    _fresh("capsules")
+    _fresh("bangs")
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    assert login.status_code == 303
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    assert sess_cookie
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    # 1. Capsules: single-quote JS breakout payload and quotes/backslashes/angle brackets.
+    marker_name = "Canary');//canary"
+    special_name = 'Edge "quote" \\ <script> & \'end\''
+    for name, slug in ((marker_name, "canary-cap"), (special_name, "special-cap")):
+        res = client.post(
+            "/settings/capsules",
+            data={
+                "csrf": csrf,
+                "action": "save",
+                "name": name,
+                "slug": slug,
+                "keywords": "example",
+            },
+            follow_redirects=False,
+        )
+        assert res.status_code == 303 and "saved=" in res.headers["location"]
+
+    caps_resp = client.get("/settings/capsules")
+    assert caps_resp.status_code == 200
+    assert f'<script src="{app_mod.render.APP_JS_URL}" defer></script>' in caps_resp.text
+    assert "button[data-confirm]" in client.get(app_mod.render.APP_JS_URL).text
+    cap_buttons = _parse_buttons(caps_resp.text)
+    delete_buttons = [b for b in cap_buttons if b["text"] == "Delete"]
+    assert len(delete_buttons) == 2
+    for btn in cap_buttons:
+        assert "onclick" not in btn["attrs"]
+    confirm_msgs = {b["attrs"].get("data-confirm") for b in delete_buttons}
+    assert f"Delete capsule {marker_name}?" in confirm_msgs
+    assert f"Delete capsule {special_name}?" in confirm_msgs
+
+    # 2. Bangs: custom bang delete button uses data-confirm with no onclick.
+    bang_res = client.post(
+        "/settings/bangs",
+        data={
+            "csrf": csrf,
+            "action": "save",
+            "trigger": "mytest",
+            "name": "My Test",
+            "template": "https://example.com/?q={{{s}}}",
+        },
+        follow_redirects=False,
+    )
+    assert bang_res.status_code == 303 and "saved=" in bang_res.headers["location"]
+    bangs_resp = client.get("/settings/bangs")
+    assert bangs_resp.status_code == 200
+    bang_buttons = _parse_buttons(bangs_resp.text)
+    for btn in bang_buttons:
+        assert "onclick" not in btn["attrs"]
+    bang_del = [b for b in bang_buttons if b["text"] == "Delete"]
+    assert len(bang_del) == 1
+    assert bang_del[0]["attrs"].get("data-confirm") == "Delete custom bang !mytest?"
+
+    # 3. Keys: stored key Remove button uses data-confirm with no onclick.
+    key_res = client.post(
+        "/settings/keys",
+        data={
+            "csrf": csrf,
+            "action": "save",
+            "key": "BRAVE_API_KEY",
+            "value": "test-brave-secret-1234",
+        },
+        follow_redirects=False,
+    )
+    assert key_res.status_code == 303
+    keys_resp = client.get("/settings/keys")
+    assert keys_resp.status_code == 200
+    key_buttons = _parse_buttons(keys_resp.text)
+    for btn in key_buttons:
+        assert "onclick" not in btn["attrs"]
+    remove_btns = [b for b in key_buttons if b["text"] == "Remove"]
+    assert len(remove_btns) >= 1
+    assert remove_btns[0]["attrs"].get("data-confirm") == (
+        "Remove this key? The engine stops working until a new one is saved."
+    )
+
+
+def test_unified_focus_visible_tokens_and_no_outline_suppression(env, monkeypatch):
+    import base64
+    import pathlib
+    import re
+    from providers import BY_NAME, EngineResult, Hit
+
+    render_src = (pathlib.Path(__file__).resolve().parent.parent / "render.py").read_text()
+    assert not re.search(r"outline\s*:\s*(none|0)\b", render_src, re.IGNORECASE)
+
+    render_mod = _fresh("render")
+    assert "--focus-ring:var(--accent)" in render_mod.CSS
+    assert "--focus-width:2px" in render_mod.CSS
+    assert "--focus-offset:2px" in render_mod.CSS
+    assert "outline:var(--focus-width) solid var(--focus-ring);outline-offset:var(--focus-offset)" in render_mod.CSS
+    assert "@media (forced-colors: active)" in render_mod.CSS
+    assert "outline:2px solid Highlight;outline-offset:2px" in render_mod.CSS
+    assert ".filters a:focus-visible{outline-offset:1px}" in render_mod.CSS
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    async def fake_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=20, hits=[
+            Hit("Example", "https://example.com/a", "example snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    css_resp = client.get(render_mod.CSS_URL)
+    assert css_resp.status_code == 200
+    assert "--focus-ring:var(--accent)" in css_resp.text
+    assert not re.search(r"outline\s*:\s*(none|0)\b", css_resp.text, re.IGNORECASE)
+    for path in ("/", "/search?q=example&engines=brave", "/login", "/preferences", "/settings/keys", "/about"):
+        resp = client.get(path, headers=hdrs)
+        assert resp.status_code == 200, path
+        assert not re.search(r"outline\s*:\s*(none|0)\b", resp.text, re.IGNORECASE), path
+        assert f'<link rel="stylesheet" href="{render_mod.CSS_URL}">' in resp.text, path
+
+
+def test_page_shell_landmarks_skip_links_and_headings(env):
+    import re
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult
+
+    rd = _fresh("render")
+    ranking = _fresh("ranking")
+    specs = [BY_NAME["brave"], BY_NAME["serper"]]
+    hit = MergedHit(title="Rust docs", url="https://doc.rust-lang.org/",
+                    snippet="The Rust Programming Language",
+                    engines=["brave"], score=1.0, best_rank=1)
+
+    pages = {
+        "home": rd.home(specs, {"brave"}),
+        "results_page": rd.results_page(
+            q="rust", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.1,
+            results=[EngineResult("brave", True, ms=120)],
+            engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        ),
+        "rate_limited": rd.rate_limited(),
+        "login": rd.login(),
+        "stats_page": rd.stats_page([], 24),
+        "feedback_page": rd.feedback_page(
+            {"pages": 0, "impressions": 0, "clicks": 0}, [], [], [], {}, [],
+        ),
+        "rank_debug": rd.rank_debug("rust", [], [], ranking.load_config(), False),
+        "preferences": rd.preferences(specs, {"brave"}, "", "moderate", 10),
+        "keys_page": rd.keys_page(specs, {}, True, "tok"),
+        "domains_page": rd.domains_page([], "tok"),
+        "capsules_page": rd.capsules_page([], None, "tok"),
+        "bangs_page": rd.bangs_page([], 100, None, "tok"),
+        "about": rd.about(specs),
+    }
+
+    skip_link = '<a class="skip-link" href="#main">Skip to main content</a>'
+    header_pages = {
+        "results_page", "stats_page", "feedback_page", "rank_debug",
+        "preferences", "keys_page", "domains_page", "capsules_page",
+        "bangs_page", "about",
+    }
+    footer_pages = {"home", "results_page"}
+
+    assert ".skip-link" in rd.CSS and ".sr-only" in rd.CSS
+    assert "main:focus-visible{" in rd.CSS
+
+    for name, html in pages.items():
+        body_start = html.index("<body")
+        body_html = html[body_start:]
+
+        # Skip link is first focusable element inside <body> before <header> and <main>.
+        assert skip_link in body_html, f"{name} missing skip link"
+        skip_pos = body_html.index(skip_link)
+        main_matches = re.findall(r'<main\b[^>]*>', body_html)
+        assert len(main_matches) == 1, f"{name} expected 1 <main>, got {len(main_matches)}"
+        main_tag = main_matches[0]
+        assert 'id="main"' in main_tag and 'class="wrap"' in main_tag and 'tabindex="-1"' in main_tag, (
+            f"{name} malformed <main>: {main_tag}"
+        )
+        main_pos = body_html.index(main_tag)
+        main_end = body_html.index("</main>")
+        assert skip_pos < main_pos, f"{name} skip link must precede <main>"
+
+        if name == "rank_debug":
+            assert 'max-width:1220px' in main_tag
+
+        # Header + primary nav outside <main>.
+        if name in header_pages:
+            assert '<header class="top' in body_html, f"{name} missing <header>"
+            assert '<nav class="nav" aria-label="Primary">' in body_html, f"{name} missing primary nav"
+            header_pos = body_html.index('<header class="top')
+            header_end = body_html.index("</header>")
+            assert skip_pos < header_pos < header_end < main_pos, f"{name} header/main order wrong"
+
+        # Footer as top-level sibling after </main> wrapped in .wrap.
+        if name in footer_pages:
+            footer_pos = body_html.index("<footer")
+            assert footer_pos > main_end, f"{name} <footer> must be outside </main>"
+            assert '<div class="wrap"><footer' in body_html[main_end:], f"{name} footer must be wrapped in .wrap"
+        else:
+            assert "<footer" not in body_html
+
+        # Exactly one <h1> per page inside <main>, and no heading skipped before first <h2>.
+        h1_matches = re.findall(r"<h1\b[^>]*>.*?</h1>", body_html, flags=re.S)
+        assert len(h1_matches) == 1, f"{name} expected 1 <h1>, got {len(h1_matches)}"
+        h1_pos = body_html.index("<h1")
+        assert main_pos < h1_pos < main_end, f"{name} <h1> must be inside <main>"
+        if "<h2" in body_html:
+            assert h1_pos < body_html.index("<h2"), f"{name} <h1> must precede <h2>"
+
+    assert '<h1 class="sr-only">Trivet search</h1>' in pages["home"]
+    assert '<h1 class="sr-only">Search results for rust</h1>' in pages["results_page"]
+    assert '<h1 class="tag">Too many searches. Wait a minute and try again.</h1>' in pages["rate_limited"]
+    assert '<h1 class="tag">Sign in to search.</h1>' in pages["login"]
+
+    empty_q_html = rd.results_page(
+        q="", hits=[], page=1, per=10, total_unique=0, elapsed=0.05,
+        results=[], engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+    )
+    assert '<h1 class="sr-only">Search results</h1>' in empty_q_html
+
+
+def test_loopback_keys_csrf_save_test_delete_and_error_states(env, monkeypatch):
+    import re
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    prov = _fresh("providers")
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+
+    # 1. GET /settings/keys issues HttpOnly SameSite=Lax tv_csrf cookie on loopback.
+    kpage = client.get("/settings/keys")
+    assert kpage.status_code == 200
+    assert "tv_csrf" in client.cookies
+    set_cookie_hdr = kpage.headers.get("set-cookie", "").lower()
+    assert "httponly" in set_cookie_hdr and "samesite=lax" in set_cookie_hdr
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+    assert csrf
+
+    def _row_form(html: str, key_name: str) -> str:
+        m = re.search(
+            r'<form class="krow"[^>]*>(?:(?!</form>).)*?value="' + re.escape(key_name) + r'".*?</form>',
+            html,
+            re.S,
+        )
+        assert m, f"missing row form for {key_name}"
+        return m.group(0)
+
+    # Before saving any key, non-optional unset engines (Valyu) have no Test button,
+    # while optional Firecrawl does have a Test button.
+    valyu_form = _row_form(kpage.text, "VALYU_API_KEY")
+    assert 'value="test"' not in valyu_form
+    fc_form = _row_form(kpage.text, "FIRECRAWL_API_KEY")
+    assert 'value="test"' in fc_form
+
+    # 2. Save a key on unauthenticated loopback and verify stored badge + Test/Remove buttons.
+    saved = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "action": "save", "value": "exa-secret-7958"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303 and "saved=EXA_API_KEY" in saved.headers["location"]
+    after_save = client.get(saved.headers["location"])
+    assert 'class="ok-msg"' in after_save.text
+    exa_form = _row_form(after_save.text, "EXA_API_KEY")
+    assert "Saved ···7958" in exa_form
+    assert '<span class="ktag">stored</span>' in exa_form
+    assert 'value="test"' in exa_form
+    assert 'value="delete"' in exa_form
+
+    # 3. Live Test action: OK, HTTP 401, HTTP 429, and timeout without mutating stored key.
+    async def probe_ok(cli, spec, query, limit, env_d, timeout, opts, mode="web", bypass_breaker=False):
+        return app_mod.EngineResult(spec.name, ok=True, ms=240,
+                                    hits=[prov.Hit("T", "https://t.example", "s", spec.name, 1)])
+
+    monkeypatch.setattr(app_mod, "run_engine", probe_ok)
+    ok_res = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "test"},
+                         follow_redirects=False)
+    assert ok_res.status_code == 303 and "tested=" in ok_res.headers["location"]
+    ok_page = client.get(ok_res.headers["location"])
+    assert 'class="ok-msg"' in ok_page.text and "240ms" in ok_page.text
+
+    for err_code, expected_text in (
+        ("HTTP 401", "Exa test failed: HTTP 401 — check API key."),
+        ("HTTP 429", "Exa test failed: HTTP 429 — rate limited"),
+        ("timeout", "Exa test failed: timed out"),
+    ):
+        async def probe_fail(cli, spec, query, limit, env_d, timeout, opts, mode="web",
+                             bypass_breaker=False, _err=err_code):
+            return app_mod.EngineResult(spec.name, ok=False, ms=120, error=_err)
+
+        monkeypatch.setattr(app_mod, "run_engine", probe_fail)
+        fail_res = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "test"},
+                               follow_redirects=False)
+        assert fail_res.status_code == 303 and "error=" in fail_res.headers["location"]
+        fail_page = client.get(fail_res.headers["location"])
+        assert 'class="err-msg"' in fail_page.text
+        assert expected_text in fail_page.text
+        # Stored key must remain untouched after failed live tests.
+        assert app_mod.secrets_store.load().get("EXA_API_KEY") == "exa-secret-7958"
+
+    # 4. Delete stored key uses ?removed= and .rm-msg banner.
+    deleted = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "delete"},
+                          follow_redirects=False)
+    assert deleted.status_code == 303 and "removed=EXA_API_KEY" in deleted.headers["location"]
+    del_page = client.get(deleted.headers["location"])
+    assert 'class="rm-msg"' in del_page.text
+    assert "Removed EXA_API_KEY from saved keys." in del_page.text
+    assert "EXA_API_KEY" not in app_mod.secrets_store.load()
+
+    # 5. Env-overrides-stored edge case: env badge is active, removing stored copy leaves env active.
+    client.post("/settings/keys",
+                data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-stored-1111"},
+                follow_redirects=False)
+    env.setenv("BRAVE_API_KEY", "brv-env-9876")
+    app_mod._reload_engines()
+    meta = prov.key_metadata()
+    assert meta["BRAVE_API_KEY"]["source"] == "env"
+    assert meta["BRAVE_API_KEY"]["last4"] == "9876"
+    assert meta["BRAVE_API_KEY"]["stored"] is True
+    assert "brv-env-9876" not in str(meta)
+
+    ov_page = client.get("/settings/keys")
+    brave_form = _row_form(ov_page.text, "BRAVE_API_KEY")
+    assert '<span class="ktag">env</span>' in brave_form
+    assert "overrides stored key" in brave_form
+    assert "environment key will remain active" in brave_form
+
+    rm_ov = client.post("/settings/keys", data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "delete"},
+                        follow_redirects=False)
+    rm_ov_page = client.get(rm_ov.headers["location"])
+    assert 'class="rm-msg"' in rm_ov_page.text
+    assert "The environment variable key remains active." in rm_ov_page.text
+    brave_after = _row_form(rm_ov_page.text, "BRAVE_API_KEY")
+    assert '<span class="ktag">env</span>' in brave_after
+    assert 'value="delete"' not in brave_after
+    assert 'value="test"' in brave_after
+
+
+def test_authenticated_csrf_and_non_loopback_rejection(env):
+    import re
+
+    # 1. Authenticated session CSRF check: bad token rejected with .err-msg, valid token succeeds.
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess)
+
+    kpage = client.get("/settings/keys")
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+
+    bad = client.post(
+        "/settings/keys",
+        data={"csrf": "wrong-token", "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert bad.status_code == 303 and "Bad%20or%20expired" in bad.headers["location"]
+    bad_page = client.get(bad.headers["location"])
+    assert 'class="err-msg"' in bad_page.text
+
+    good = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert good.status_code == 303 and "saved=BRAVE_API_KEY" in good.headers["location"]
+
+    # 2. Non-loopback unauthenticated POST is rejected with .err-msg.
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "0.0.0.0")
+    pub_app = _fresh("app")
+    pub_client = _SyncASGIClient(pub_app.app)
+    rej = pub_client.post(
+        "/settings/keys",
+        data={"csrf": "anything", "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert rej.status_code == 303 and "require%20authentication" in rej.headers["location"]
+    rej_page = pub_client.get(rej.headers["location"])
+    assert 'class="err-msg"' in rej_page.text
+    assert "Key changes require authentication." in rej_page.text
+
+
+def test_zero_key_onboarding_helper_home_and_preferences(env):
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    prov = _fresh("providers")
+
+    # Firecrawl is key_optional, so available({}) is non-empty, but has_configured_keys({}) is False.
+    assert [s.name for s in prov.available({})] == ["firecrawl"]
+    assert prov.has_configured_keys({}) is False
+    assert prov.has_configured_keys({"FIRECRAWL_API_KEY": "fc-12345678"}) is False
+    assert prov.has_configured_keys({"BRAVE_API_KEY": "brv-12345678"}) is True
+
+    app_mod = _fresh("app")
+    app_mod.ENV = {}
+    app_mod.ENGINES = prov.available({})
+    client = _SyncASGIClient(app_mod.app)
+
+    home_r = client.get("/")
+    assert home_r.status_code == 200
+    assert 'href="/settings/keys"' in home_r.text
+    assert "setup-banner" in home_r.text
+
+    prefs_r = client.get("/preferences")
+    assert prefs_r.status_code == 200
+    assert "Start here: ." not in prefs_r.text
+    assert "No recommended fast engines have API keys yet." in prefs_r.text
+    assert 'href="/settings/keys"' in prefs_r.text
+
+
+def test_static_hashed_assets_caching_csp_and_layout(env, monkeypatch):
+    import base64
+    from providers import BY_NAME, EngineResult, Hit
+
+    rd = _fresh("render")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    async def fake_run(cli, spec, query, limit, env_map, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=15, hits=[
+            Hit("Result One", "https://example.org/one", "python snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+
+    # 1. Unauthenticated access to hashed static assets works when TRIVET_USER/TRIVET_PASS are set.
+    expected_assets = [
+        (rd.CSS_URL, "text/css; charset=utf-8", rd.CSS, f'"{rd.CSS_HASH}"'),
+        (rd.AUTOSUGGEST_JS_URL, "text/javascript; charset=utf-8", rd.AUTOSUGGEST_JS, f'"{rd.AUTOSUGGEST_JS_HASH}"'),
+        (rd.APP_JS_URL, "text/javascript; charset=utf-8", rd.APP_JS, f'"{rd.APP_JS_HASH}"'),
+    ]
+    for url, ctype, content, etag in expected_assets:
+        resp = client.get(url)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == ctype
+        assert resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert resp.headers["etag"] == etag
+        assert resp.text == content
+
+        # Conditional GET with exact, weak, and multi-tag If-None-Match returns 304 + empty body.
+        for inm in (etag, f"W/{etag}", f'"other", {etag}'):
+            r304 = client.get(url, headers={"If-None-Match": inm})
+            assert r304.status_code == 304
+            assert r304.content == b""
+            assert r304.headers["etag"] == etag
+            assert r304.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        # Mismatched If-None-Match returns 200.
+        r200 = client.get(url, headers={"If-None-Match": '"stale"'})
+        assert r200.status_code == 200
+
+    # 2. Unknown names, mismatched hashes, and traversal paths under /static/ return 404.
+    for bad_path in ("/static/app.css", "/static/app.000000000000.css", "/static/app.py", "/static/..%2Fapp.py"):
+        assert client.get(bad_path).status_code == 404
+
+    # 3. Unauthenticated /login loads CSS link, includes login extra_css, omits both JS files, and has updated CSP.
+    r_login = client.get("/login")
+    assert r_login.status_code == 200
+    csp = r_login.headers["content-security-policy"]
+    assert "style-src 'self' 'unsafe-inline'" in csp
+    assert "script-src 'self' 'unsafe-inline'" in csp
+    assert "base-uri 'none'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert r_login.headers["x-content-type-options"] == "nosniff"
+    assert r_login.headers["referrer-policy"] == "no-referrer"
+    assert r_login.headers["x-frame-options"] == "DENY"
+    assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in r_login.text
+    assert ".login .sb{" in r_login.text
+    assert rd.AUTOSUGGEST_JS_URL not in r_login.text
+    assert rd.APP_JS_URL not in r_login.text
+    assert rd.CSS not in r_login.text
+    assert rd.APP_JS not in r_login.text
+
+    # 4. Authenticated HTML pages link hashed CSS, do not inline CSS/JS, and respect suggest flag.
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    for path in ("/", "/search?q=python&engines=brave", "/preferences", "/stats"):
+        resp = client.get(path, headers=hdrs)
+        assert resp.status_code == 200
+        assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in resp.text
+        assert rd.CSS not in resp.text
+        assert rd.AUTOSUGGEST_JS not in resp.text
+        assert rd.APP_JS not in resp.text
+        assert f'<script src="{rd.APP_JS_URL}" defer></script>' in resp.text
+
+    # Regression guard: / stays compact (does not inline 56 KB of static assets) and omits autosuggest when disabled.
+    r_home = client.get("/", headers={**hdrs, "Cookie": "tv_suggest=0"})
+    assert r_home.status_code == 200
+    assert len(r_home.content) < 10_000
+    assert rd.AUTOSUGGEST_JS_URL not in r_home.text
+    assert f'<script src="{rd.APP_JS_URL}" defer></script>' in r_home.text
+
+    # Suggest enabled includes autosuggest script; rate_limited omits both scripts.
+    home_suggest = rd.home([BY_NAME["brave"]], [BY_NAME["brave"]], suggest=True)
+    assert f'<script src="{rd.AUTOSUGGEST_JS_URL}" defer></script>' in home_suggest
+    assert f'<script src="{rd.APP_JS_URL}" defer></script>' in home_suggest
+    rl_html = rd.rate_limited()
+    assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in rl_html
+    assert rd.AUTOSUGGEST_JS_URL not in rl_html
+    assert rd.APP_JS_URL not in rl_html
+    assert "<style>" not in rl_html
+
+    # 5. All nine secondary page renderers emit page-specific extra_css via <style>...</style>.
+    secondary_pages = [
+        (rd.login(), ".login .sb{"),
+        (rd.stats_page([], 24), ".qbar{"),
+        (rd.feedback_page({}, [], [], [], {}, []), ".expbtn{"),
+        (rd.rank_debug("q", [], [], _fresh("ranking").load_config(), False), ".evalbox{"),
+        (rd.preferences([BY_NAME["brave"]], {"brave"}, "", "moderate", 10), ".prefs select{"),
+        (rd.keys_page([BY_NAME["brave"]], {}, True, "tok"), ".krow{"),
+        (rd.domains_page([], "tok"), ".dadd{"),
+        (rd.capsules_page([], None, "tok"), ".cgrid{"),
+        (rd.bangs_page([], 0, None, "tok"), ".cfield{"),
+    ]
+    for html_out, marker in secondary_pages:
+        assert f'<link rel="stylesheet" href="{rd.CSS_URL}">' in html_out
+        assert "<style>" in html_out and "</style>" in html_out
+        assert marker in html_out
+        assert rd.CSS not in html_out
