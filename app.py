@@ -1525,12 +1525,13 @@ async def stats_feedback_page(
     saved: Annotated[str | None, Query()] = None,
     error: Annotated[str | None, Query()] = None,
 ) -> HTMLResponse:
+    domain_rows = feedback.domain_report()
     return HTMLResponse(render.feedback_page(
         totals=feedback.totals(),
         positions=feedback.position_report(),
-        domain_rows=feedback.domain_report(),
+        domain_rows=domain_rows,
         zero_clicks=feedback.zero_click_queries(20),
-        affinity=feedback.domain_affinity(),
+        affinity=feedback.domain_affinity_from_rows(domain_rows),
         eval_saved=feedback.list_eval_queries(),
         affinity_on=_affinity_enabled(request),
         csrf=_form_csrf(request),

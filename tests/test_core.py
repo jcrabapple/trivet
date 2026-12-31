@@ -3298,3 +3298,213 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def _legacy_domain_report(conn, fb, include_test: bool = False):
+    flt = "" if include_test else "WHERE i.is_test = 0"
+    q = f"""
+        SELECT i.domain,
+               COUNT(*) AS impressions,
+               SUM(1.0 / (1.0 + 0.85 * MAX(0, i.position - 1))) AS eff_impressions,
+               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+        FROM impressions i
+        LEFT JOIN clicks c
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+        {flt}
+        GROUP BY i.domain
+        ORDER BY impressions DESC
+    """
+    out = []
+    for domain, impressions, eff_impr, clicks in conn.execute(q):
+        c = int(clicks or 0)
+        impr = int(impressions or 0)
+        eff = float(eff_impr or 0.0)
+        smoothed = min(1.0, (c + fb.PRIOR_CTR * fb.PRIOR_WEIGHT) / (eff + fb.PRIOR_WEIGHT))
+        out.append({"domain": domain, "impressions": impr,
+                    "eff_impressions": round(eff, 2),
+                    "clicks": c,
+                    "ctr": round(c / impr, 3) if impr else 0.0,
+                    "smoothed_ctr": round(smoothed, 3)})
+    return out
+
+
+def _assert_domain_parity(fb):
+    with fb._conn() as conn:
+        for include_test in (False, True):
+            got = fb.domain_report(include_test=include_test)
+            exp = _legacy_domain_report(conn, fb, include_test=include_test)
+            assert [r["impressions"] for r in got] == [r["impressions"] for r in exp]
+            assert {r["domain"]: r for r in got} == {r["domain"]: r for r in exp}
+            assert fb.domain_affinity(include_test=include_test) == fb.domain_affinity_from_rows(exp)
+
+
+def test_domain_stats_backfill_on_upgrade(env):
+    import sqlite3
+    import time
+
+    db_mod = _fresh("db")
+    db_path = db_mod.db_path()
+    # Create a legacy database with impressions + clicks but no domain_stats table.
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE impressions (
+            impression_id TEXT NOT NULL, ts REAL NOT NULL, query TEXT NOT NULL,
+            ranker TEXT NOT NULL, engines TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, domain TEXT NOT NULL, score REAL NOT NULL,
+            features TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (impression_id, position)
+        )""")
+    conn.execute("""
+        CREATE TABLE clicks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+            impression_id TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (impression_id, position)
+        )""")
+    now = time.time()
+    for i in range(6):
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", now, "q", "v1", "brave", 1, "https://alpha.example/a", "alpha.example", 0.5, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", now, "q", "v1", "brave", 2, "https://beta.example/b", "beta.example", 0.4, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+            (now, f"leg{i}", 2, "https://beta.example/b", 0),
+        )
+    # Include test-mode rows and a mismatched is_test click.
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("legtest", now, "q", "v1", "brave", 1, "https://beta.example/t", "beta.example", 0.5, "{}", 1),
+    )
+    conn.execute(
+        "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+        (now, "legtest", 1, "https://beta.example/t", 1),
+    )
+    conn.execute(
+        "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+        (now, "leg0", 1, "https://alpha.example/a", 1),  # mismatched is_test
+    )
+    conn.commit()
+    conn.close()
+
+    db_mod.reset_init_cache()
+    fb = _fresh("feedback")
+    _assert_domain_parity(fb)
+    aff = fb.domain_affinity()
+    assert aff["beta.example"] > 0
+    assert aff["alpha.example"] < 0
+
+
+def test_domain_stats_incremental_replace_click_and_prune_parity(env):
+    import time
+
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    def mk_ranked(domain: str, path: str = "/p"):
+        h = mg.MergedHit(title=domain, url=f"https://{domain}{path}",
+                         snippet="docs", engines=["brave"], best_rank=1, score=0.5)
+        return rk.Ranked(hit=h, score=0.5, features=rk.Features())
+
+    # 1. Normal inserts + clicks + duplicate click + mismatched is_test click.
+    for i in range(6):
+        iid = f"inc{i}"
+        fb.log_impression(iid, "q", "v1", ["brave"], [mk_ranked("cold.example"), mk_ranked("hot.example")])
+        assert fb.log_click(iid, 2, "https://hot.example/p") is True
+        # Duplicate click must be ignored and not double-counted.
+        assert fb.log_click(iid, 2, "https://hot.example/p") is False
+    # Mismatched is_test click: inserted in clicks table, but must not affect domain_stats.
+    assert fb.log_click("inc0", 1, "https://cold.example/p", is_test=True) is True
+    # Test-mode impressions & click.
+    fb.log_impression("test1", "q", "v1", ["brave"], [mk_ranked("hot.example"), mk_ranked("testonly.example")], is_test=True)
+    assert fb.log_click("test1", 1, "https://hot.example/p", is_test=True) is True
+    _assert_domain_parity(fb)
+
+    # 2. INSERT OR REPLACE collisions:
+    #    - Replace an unclicked impression with a new domain (old domain drops to 0 impressions).
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("ephemeral.example"), mk_ranked("keep.example")])
+    assert fb.log_click("rep1", 2, "https://keep.example/p") is True
+    _assert_domain_parity(fb)
+    # Replace position 1 (ephemeral -> moved1) and position 2 (keep [clicked] -> moved2).
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("moved1.example"), mk_ranked("moved2.example")])
+    _assert_domain_parity(fb)
+    # Ephemeral and keep should no longer appear in domain_report.
+    domains_now = {r["domain"] for r in fb.domain_report(include_test=True)}
+    assert "ephemeral.example" not in domains_now
+    assert "keep.example" not in domains_now
+    # Replace position 2 changing is_test from 0 to 1 while click has is_test=0.
+    fb.log_impression("rep1", "q", "v1", ["brave"], [mk_ranked("moved1.example"), mk_ranked("moved2.example")], is_test=True)
+    _assert_domain_parity(fb)
+
+    # 3. _prune() reconciliation:
+    #    - Expired impression with expired click (full domain expiration).
+    #    - Expired impression with non-expired click.
+    #    - Non-expired impression with expired click.
+    fb.log_impression("old_all", "q", "v1", ["brave"], [mk_ranked("expired.example"), mk_ranked("hot.example")])
+    assert fb.log_click("old_all", 1, "https://expired.example/p") is True
+    assert fb.log_click("old_all", 2, "https://hot.example/p") is True
+    fb.log_impression("fresh_imp_old_click", "q", "v1", ["brave"], [mk_ranked("hot.example")])
+    assert fb.log_click("fresh_imp_old_click", 1, "https://hot.example/p") is True
+    _assert_domain_parity(fb)
+
+    old_ts = time.time() - (fb.RETENTION_DAYS + 5) * 86400
+    with fb._conn() as conn:
+        conn.execute("UPDATE impressions SET ts = ? WHERE impression_id = 'old_all'", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'old_all' AND position = 1", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'fresh_imp_old_click'", (old_ts,))
+        fb._prune(conn)
+
+    _assert_domain_parity(fb)
+    domains_after_prune = {r["domain"] for r in fb.domain_report(include_test=True)}
+    assert "expired.example" not in domains_after_prune
+
+
+def test_stats_feedback_queries_domain_report_once(env, monkeypatch):
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    h_fav = mg.MergedHit(title="Fav", url="https://fav.example/a",
+                         snippet="python", engines=["brave"], best_rank=1, score=0.5)
+    h_other = mg.MergedHit(title="Other", url="https://other.example/b",
+                           snippet="python", engines=["brave"], best_rank=1, score=0.5)
+    r_fav = rk.Ranked(hit=h_fav, score=0.5, features=rk.Features())
+    r_other = rk.Ranked(hit=h_other, score=0.5, features=rk.Features())
+
+    for i in range(6):
+        iid = f"sf{i}"
+        fb.log_impression(iid, "python", "v1", ["brave"], [r_other, r_fav])
+        fb.log_click(iid, 2, h_fav.url)
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "bk"}
+
+    calls = 0
+    orig_domain_report = app_mod.feedback.domain_report
+
+    def counted_domain_report(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_domain_report(*args, **kwargs)
+
+    monkeypatch.setattr(app_mod.feedback, "domain_report", counted_domain_report)
+
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, login.cookies.get(app_mod.auth.COOKIE_NAME))
+
+    resp = client.get("/stats/feedback")
+    assert resp.status_code == 200
+    assert calls == 1
+    assert "fav.example" in resp.text
+    assert "other.example" in resp.text
+    aff = app_mod.feedback.domain_affinity()
+    assert f"+{aff['fav.example']:.3f}" in resp.text or f"{aff['fav.example']:.3f}" in resp.text
+
