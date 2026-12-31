@@ -52,6 +52,17 @@ a{color:var(--link);text-decoration:none}
 a:hover{text-decoration:underline}
 a:visited{color:var(--visited)}
 .wrap{max-width:860px;margin:0 auto;padding:0 18px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+  clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.skip-link{position:fixed;top:-100px;left:12px;z-index:1000;
+  padding:8px 14px;border-radius:8px;background:var(--accent);color:var(--accent-fg);
+  font-size:13.5px;font-weight:600;text-decoration:none;
+  box-shadow:0 4px 14px rgba(0,0,0,.2)}
+.skip-link:visited{color:var(--accent-fg)}
+.skip-link:focus,.skip-link:focus-visible{top:10px;outline:2px solid var(--fg);outline-offset:2px;
+  text-decoration:none}
+main:focus{outline:none}
+main:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 form.search{display:flex;align-items:center}
 form.search .sb{position:relative;display:flex;align-items:center;flex:1;min-width:0}
 form.search input[type=search]{flex:1;background:var(--field);
@@ -115,7 +126,7 @@ header.top .nav a.on{color:var(--accent);font-weight:600}
 .tabs a.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
 .home{padding:16vh 0 0;text-align:center}
 .home .brand{font-size:38px;display:block;margin-bottom:6px}
-.home .tag{color:var(--muted);font-size:14px;margin-bottom:26px}
+.home .tag{color:var(--muted);font-size:14px;font-weight:400;margin:0 0 26px}
 .home form.search{max-width:560px;margin:0 auto}
 .home .engines{margin-top:26px;display:flex;gap:7px;flex-wrap:wrap;
   align-items:center;justify-content:center}
@@ -761,7 +772,8 @@ AUTOSUGGEST_JS = r"""
 """
 
 
-def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> str:
+def layout(title: str, body: str, theme: str = "", impression_id: str = "",
+           extra_css: str = "") -> str:
     theme_attr = f' data-theme="{escape(theme)}"' if theme in ("light", "dark") else ""
     return f"""<!doctype html>
 <html lang="en"{theme_attr}><head>
@@ -770,7 +782,7 @@ def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> s
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="search" type="application/opensearchdescription+xml" title="trivet"
       href="/opensearch.xml">
-<style>{CSS}</style></head>
+<style>{CSS}{extra_css}</style></head>
 <body data-imp="{escape(impression_id)}">{body}
 <script>{AUTOSUGGEST_JS}</script>
 <script>
@@ -1148,6 +1160,22 @@ document.addEventListener('click',e=>{{
 </script></body></html>"""
 
 
+def _page(title: str, main_html: str, *, header: str = "", footer: str = "",
+          theme: str = "", impression_id: str = "", extra_css: str = "",
+          main_attrs: str = "") -> str:
+    """Shared document shell with skip link, optional top-level header/footer, and <main>."""
+    skip = '<a class="skip-link" href="#main">Skip to main content</a>'
+    attrs = f" {main_attrs.strip()}" if main_attrs.strip() else ""
+    parts = [skip]
+    if header:
+        parts.append(header)
+    parts.append(f'<main id="main" class="wrap" tabindex="-1"{attrs}>\n{main_html}\n</main>')
+    if footer:
+        parts.append(f'<div class="wrap">{footer}</div>')
+    return layout(title, "\n".join(parts), theme=theme,
+                  impression_id=impression_id, extra_css=extra_css)
+
+
 # One hue per engine so the same name is always the same colour, in every theme.
 ENGINE_HUES = {
     "keenable": 212, "exa": 268, "brave": 24, "tavily": 158,
@@ -1249,19 +1277,20 @@ def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
         '<a href="/settings/keys">Add API keys →</a></aside>'
         if enabled and not has_keys else ""
     )
-    body = f"""<div class="wrap"><div class="home">
+    main_html = f"""<div class="home">
+  <h1 class="sr-only">Trivet search</h1>
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   <div class="tag">A search engine over agentic indexes.</div>
   {_search_form("", suggest=suggest)}
   <div class="engines">{engines_block}</div>
   {setup_banner}
-  <footer style="justify-content:center;border:0;margin-top:26px">
-    <a href="/settings/keys">API keys</a><a href="/preferences">Preferences</a>
-    <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
-    <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a><a href="/about">About</a>
-  </footer>
-</div></div>"""
-    return layout("trivet", body, theme)
+</div>"""
+    footer = """<footer style="justify-content:center;border:0;margin-top:26px">
+  <a href="/settings/keys">API keys</a><a href="/preferences">Preferences</a>
+  <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
+  <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a><a href="/about">About</a>
+</footer>"""
+    return _page("trivet", main_html, footer=footer, theme=theme)
 
 
 IMAGE_SIZE_LABELS = (
@@ -2330,14 +2359,15 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     )
     top_err = f'<div class="errbox" role="alert">{escape(error)}</div>' if error else ""
 
-    body = f"""<header class="top has-tabs"><div class="wrap inner">
+    header = f"""<header class="top has-tabs"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, mode, suggest=suggest, capsule=cap_slug,
                 time_range=time_range, ss=ss, engines_on=engines_on,
                 per=per, img_size=img_size, personalized=personalized)}
   {_nav("/search", auth_enabled, prefs_href=prefs_href)}
-</div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized)}</div></header>
-<main class="wrap">
+</div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized)}</div></header>"""
+    h1_text = f"Search results for {q}" if q else "Search results"
+    main_html = f"""  <h1 class="sr-only">{escape(h1_text)}</h1>
   {top_err}
   {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized))}
   {ops_html}
@@ -2347,16 +2377,16 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   <div id="qa-slot" aria-live="polite">{qa_slot_inner}</div>
   {body_hits}
   {img_dialog}
-  {pages_html}
-  <footer><span>trivet</span><span>{len(all_engines)} engines available</span>
-    <span>RRF fusion</span><a href="/settings/keys">API keys</a>
-    <a href="{escape(prefs_href)}">Preferences</a>
-    <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
-    <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a></footer>
-</main>"""
+  {pages_html}"""
+    footer = f"""<footer><span>trivet</span><span>{len(all_engines)} engines available</span>
+  <span>RRF fusion</span><a href="/settings/keys">API keys</a>
+  <a href="{escape(prefs_href)}">Preferences</a>
+  <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
+  <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a></footer>"""
     title_prefix = f"{q} · {capsule.name}" if (q and capsule and mode == "web") else q
-    return layout(f"{title_prefix} · trivet" if title_prefix else "trivet", body, theme,
-                  impression_id)
+    return _page(f"{title_prefix} · trivet" if title_prefix else "trivet", main_html,
+                 header=header, footer=footer, theme=theme,
+                 impression_id=impression_id)
 
 
 def _safe_href(url: str) -> str:
@@ -2371,15 +2401,15 @@ def _safe_href(url: str) -> str:
 
 
 def rate_limited(theme: str = "") -> str:
-    body = f"""<div class="wrap"><div class="home" style="padding-top:18vh">
+    main_html = """<div class="home" style="padding-top:18vh">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  <div class="tag">Too many searches. Wait a minute and try again.</div>
+  <h1 class="tag">Too many searches. Wait a minute and try again.</h1>
   <p style="color:var(--muted);font-size:13px;max-width:420px;margin:14px auto 0">
   Every query spends real money against a paid API, so the instance limits how
   many one client can issue per minute.</p>
   <p><a href="/">Back to search</a></p>
-</div></div>"""
-    return layout("Slow down · trivet", body, theme)
+</div>"""
+    return _page("Slow down · trivet", main_html, theme=theme)
 
 
 def _human_age(seconds: float) -> str:
@@ -2416,9 +2446,9 @@ def login(next_path: str = "/", error: str = "", theme: str = "",
     err = (f'<p class="err">{escape(error)}</p>' if error else "")
     days = max(1, int(session_days))
     day_label = "1 day" if days == 1 else f"{days} days"
-    body = f"""<div class="wrap"><div class="home" style="padding-top:14vh">
+    main_html = f"""<div class="home" style="padding-top:14vh">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  <div class="tag">Sign in to search.</div>
+  <h1 class="tag">Sign in to search.</h1>
   <form class="search login" method="post" action="/login" style="max-width:420px;margin:0 auto">
     <input type="hidden" name="next" value="{escape(next_path)}">
     <div class="sb">
@@ -2429,7 +2459,7 @@ def login(next_path: str = "/", error: str = "", theme: str = "",
   </form>
   {err}
   <p class="hint">Stays signed in on this browser for {day_label}.</p>
-</div></div>"""
+</div>"""
     extra = """
 .login .sb{flex:1}
 .login input{background:var(--field);border:1px solid color-mix(in srgb,var(--fg) 15%,transparent);
@@ -2443,7 +2473,7 @@ def login(next_path: str = "/", error: str = "", theme: str = "",
 .home .err{color:var(--danger);font-size:13px;margin-top:14px}
 .home .hint{color:var(--muted);font-size:12px;margin-top:22px}
 """
-    return layout("Sign in · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("Sign in · trivet", main_html, theme=theme, extra_css=extra)
 
 
 # --- "report a problem" ------------------------------------------------------
@@ -2642,12 +2672,12 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
 
     other = 168 if hours <= 24 else 24
     other_label = "7 days" if hours <= 24 else "24 hours"
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
   {_nav("/stats", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs" style="max-width:860px">
+</div></header>"""
+    main_html = f"""<div class="prefs" style="max-width:860px">
   <div class="stabs"><span class="cur">Engine speed &amp; spend</span><a href="/stats/feedback">Feedback &amp; eval</a></div>
   <h1>Engine speed · {window}</h1>
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
@@ -2660,7 +2690,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
     <a href="/stats?hours={other}">Show {other_label}</a> ·
     <a href="/settings/keys">API keys &amp; health →</a></p>
   {monthly_html}
-</div></div>"""
+</div>"""
     extra = """
 /* nine columns will not fit a phone; scroll the table rather than squeeze it */
 .tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch;
@@ -2708,7 +2738,8 @@ html[data-theme="dark"] .tablewrap{
 .report a{color:var(--muted)}
 .report a:hover{color:var(--fg)}
 """
-    return layout("Engine speed · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("Engine speed · trivet", main_html, header=header, theme=theme,
+                 extra_css=extra)
 
 
 def feedback_page(totals: dict[str, int], positions: list[dict],
@@ -2775,12 +2806,12 @@ def feedback_page(totals: dict[str, int], positions: list[dict],
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
     aff_state = "enabled" if affinity_on else "off (opt-in)"
 
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
   {_nav("/stats/feedback", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs" style="max-width:860px">
+</div></header>"""
+    main_html = f"""<div class="prefs" style="max-width:860px">
   <div class="stabs"><a href="/stats">Engine speed &amp; spend</a><span class="cur">Feedback &amp; eval</span></div>
   <h1>Click feedback &amp; eval loop</h1>
   {msg_html}{err_html}
@@ -2814,7 +2845,7 @@ def feedback_page(totals: dict[str, int], positions: list[dict],
     <a class="expbtn" href="/debug/eval/export">Export queries.json</a></h2>
   <div class="tablewrap"><table class="stats"><thead><tr><th>Query</th><th>expected URL substrings</th><th></th></tr></thead>
     <tbody>{eval_body}</tbody></table></div>
-</div></div>"""
+</div>"""
     extra = """
 .tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .stabs{display:flex;gap:14px;font-size:13px;border-bottom:1px solid var(--line);margin-bottom:16px;padding-bottom:8px}
@@ -2843,7 +2874,8 @@ def feedback_page(totals: dict[str, int], positions: list[dict],
 .ok-msg{margin:10px 0 0;padding:9px 11px;border-left:2px solid var(--accent);border-radius:0 8px 8px 0;
   background:color-mix(in srgb, var(--accent) 8%, transparent);font-size:12.5px}
 """
-    return layout("Feedback & eval · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("Feedback & eval · trivet", main_html, header=header,
+                 theme=theme, extra_css=extra)
 
 
 def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
@@ -2902,13 +2934,12 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
       <button type="submit">Save to eval</button>
     </div>
   </form>"""
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, suggest=suggest)}
   {_nav("/debug/rank", auth_enabled)}
-</div></header>
-<div class="wrap" style="max-width:1220px">
-  <h1 style="font-size:19px;margin:22px 0 6px">Ranking: <b>{escape(q)}</b></h1>
+</div></header>"""
+    main_html = f"""  <h1 style="font-size:19px;margin:22px 0 6px">Ranking: <b>{escape(q)}</b></h1>
   <p style="color:var(--muted);font-size:13px;margin:0 0 14px">
     {len(ranked)} candidates{' · cached candidates' if cached else ''}{cap_txt} ·
     weights: {" · ".join(f"{k}={v}" for k, v in weights.items())}
@@ -2917,8 +2948,7 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
   <div class="tablewrap"><table class="rank"><thead><tr><th>#</th><th>rrf pos</th><th>score</th>{head}<th>result</th></tr></thead>
   <tbody>{''.join(rows)}</tbody></table></div>
   <p style="color:var(--muted);font-size:12px">rrf pos = position under plain RRF fusion.
-  ▲ moved up under v1, ▼ moved down. pen = sum of penalties subtracted. aff = personal click affinity delta.</p>
-</div>"""
+  ▲ moved up under v1, ▼ moved down. pen = sum of penalties subtracted. aff = personal click affinity delta.</p>"""
     extra = """
 .tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .rank{border-collapse:collapse;width:100%;font-size:12.5px}
@@ -2940,7 +2970,9 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
   background:color-mix(in srgb, var(--accent) 8%, transparent);font-size:12.5px}
 @media (max-width:720px){.evalrow{grid-template-columns:1fr}}
 """
-    return layout(f"Ranking · {q} · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page(f"Ranking · {q} · trivet", main_html, header=header,
+                 theme=theme, extra_css=extra,
+                 main_attrs='style="max-width:1220px"')
 
 
 def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
@@ -3084,12 +3116,12 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   </fieldset>""" if prefs_hash else ""
 
     next_input = f'<input type="hidden" name="next" value="{escape(next_path)}">' if next_path else ""
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form(q, suggest=suggest and (suggest_any or suggest_engine == "local"))}
   {_nav("/preferences", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs">
+</div></header>"""
+    main_html = f"""<div class="prefs">
   {_settings_tabs("preferences")}
   <h1>Preferences</h1>
   {"".join(notices)}
@@ -3145,7 +3177,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     </div>
   </fieldset>
   {sync_box}
-</div></div>"""
+</div>"""
     extra = """
 .saved-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
   margin:0 0 14px;padding:10px 12px;border-radius:8px;font-size:13px;
@@ -3206,7 +3238,8 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   .help .tip{left:0;right:0;width:auto;max-width:none}
 }
 """
-    return layout("Preferences · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("Preferences · trivet", main_html, header=header,
+                 theme=theme, extra_css=extra)
 
 
 def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
@@ -3289,12 +3322,12 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
             msg = f'<p class="ok-msg" role="status">{escape(message)}</p>'
     else:
         msg = ""
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
   {_nav("/settings/keys", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs" style="max-width:760px">
+</div></header>"""
+    main_html = f"""<div class="prefs" style="max-width:760px">
   {_settings_tabs("keys")}
   <h1>API keys</h1>
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
@@ -3305,7 +3338,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
   <p style="color:var(--muted);font-size:12px;margin-top:16px">
   An engine appears in Preferences as soon as its key is saved. Keys set here win over
   a <code>.env</code> file; an exported environment variable wins over both.</p>
-</div></div>"""
+</div>"""
     extra = """
 .keys{display:flex;flex-direction:column;gap:10px;margin-top:12px}
 .krow{display:grid;grid-template-columns:1.1fr .95fr 1.35fr auto;gap:10px;align-items:center;
@@ -3348,7 +3381,8 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
   .kacts{justify-content:flex-start}
 }
 """
-    return layout("API keys · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("API keys · trivet", main_html, header=header,
+                 theme=theme, extra_css=extra)
 
 
 def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "",
@@ -3400,12 +3434,12 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
     msg_html = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
 
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
   {_nav("/settings/domains", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs" style="max-width:760px">
+</div></header>"""
+    main_html = f"""<div class="prefs" style="max-width:760px">
   {_settings_tabs("domains")}
   <h1>Personal domains</h1>
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
@@ -3446,7 +3480,7 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
     <a href="/settings/capsules">Capsules →</a>
     <a href="/settings/keys">API keys →</a>
   </p>
-</div></div>"""
+</div>"""
 
     extra = """
 .dadd{display:grid;grid-template-columns:1.4fr .8fr 1fr auto;gap:8px;margin:14px 0 18px;align-items:center}
@@ -3489,7 +3523,8 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
   .dadd button,.impform button{width:100%;padding:12px}
 }
 """
-    return layout("Personal domains · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("Personal domains · trivet", main_html, header=header,
+                 theme=theme, extra_css=extra)
 
 
 def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
@@ -3576,12 +3611,12 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
     msg_html = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
 
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
   {_nav("/settings/capsules", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs" style="max-width:760px">
+</div></header>"""
+    main_html = f"""<div class="prefs" style="max-width:760px">
   {_settings_tabs("capsules")}
   <h1>Capsules</h1>
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
@@ -3627,7 +3662,7 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
     <a href="/settings/domains">Personal domains →</a>
     <a href="/settings/keys">API keys →</a>
   </p>
-</div></div>"""
+</div>"""
 
     extra = """
 .sect{font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
@@ -3672,7 +3707,8 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
   .cfield input,.cfield select{font-size:16px}
 }
 """
-    return layout("Capsules · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("Capsules · trivet", main_html, header=header,
+                 theme=theme, extra_css=extra)
 
 
 def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | None,
@@ -3711,12 +3747,12 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
     msg_html = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
 
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
   {_nav("/settings/bangs", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs" style="max-width:760px">
+</div></header>"""
+    main_html = f"""<div class="prefs" style="max-width:760px">
   {_settings_tabs("bangs")}
   <h1>Custom bangs</h1>
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
@@ -3749,7 +3785,7 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
     <a href="/settings/capsules">Capsules →</a>
     <a href="/settings/domains">Personal domains →</a>
   </p>
-</div></div>"""
+</div>"""
 
     extra = """
 .sect{font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
@@ -3790,7 +3826,8 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
   .cfield input{font-size:16px}
 }
 """
-    return layout("Custom bangs · trivet", body, theme).replace("</style>", extra + "</style>")
+    return _page("Custom bangs · trivet", main_html, header=header,
+                 theme=theme, extra_css=extra)
 
 
 def about(engines: list[Spec], theme: str = "", suggest: bool = False,
@@ -3811,12 +3848,12 @@ def about(engines: list[Spec], theme: str = "", suggest: bool = False,
         f"<tr><td><b>{escape(s.label)}</b></td><td>{escape(s.blurb)}</td>"
         f"<td>{escape(caps(s))}</td></tr>"
         for s in engines)
-    body = f"""<header class="top"><div class="wrap inner">
+    header = f"""<header class="top"><div class="wrap inner">
   <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
   {_search_form("", suggest=suggest)}
   {_nav("/about", auth_enabled)}
-</div></header>
-<div class="wrap"><div class="prefs">
+</div></header>"""
+    main_html = f"""<div class="prefs">
   <h1>About <span class="sub" style="font-size:12px">{escape(VERSION)}</span></h1>
   <p>A search engine for humans. Each query fans out to independent search
   APIs, and the results are fused with Reciprocal Rank Fusion: an ordering built
@@ -3826,8 +3863,8 @@ def about(engines: list[Spec], theme: str = "", suggest: bool = False,
   <p style="color:var(--muted);font-size:12.5px;margin-top:18px">
   Duplicate URLs are collapsed before ranking. Syndicated copies of the same
   article are noted under the result, not merged away.</p>
-</div></div>"""
-    return layout("About · trivet", body, theme)
+</div>"""
+    return _page("About · trivet", main_html, header=header, theme=theme)
 
 
 def opensearch_xml(base: str, suggest_url: str = "") -> str:

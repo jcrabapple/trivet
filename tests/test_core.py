@@ -2940,7 +2940,7 @@ def test_pr4_pr8_results_layout_pagination_and_empty_recovery(env, monkeypatch):
         engines_on={"brave", "serper"}, all_engines=specs, time_range="week",
         ss="moderate", error="Top notice",
     )
-    assert "<main class=\"wrap\">" in html
+    assert '<main id="main" class="wrap" tabindex="-1">' in html
     header_end = html.index("</header>")
     assert 'role="alert">Top notice</div>' in html[header_end:]
     assert 'rel="next"' not in html
@@ -3298,3 +3298,105 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_page_shell_landmarks_skip_links_and_headings(env):
+    import re
+    from merge import MergedHit
+    from providers import BY_NAME, EngineResult
+
+    rd = _fresh("render")
+    ranking = _fresh("ranking")
+    specs = [BY_NAME["brave"], BY_NAME["serper"]]
+    hit = MergedHit(title="Rust docs", url="https://doc.rust-lang.org/",
+                    snippet="The Rust Programming Language",
+                    engines=["brave"], score=1.0, best_rank=1)
+
+    pages = {
+        "home": rd.home(specs, {"brave"}),
+        "results_page": rd.results_page(
+            q="rust", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.1,
+            results=[EngineResult("brave", True, ms=120)],
+            engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+        ),
+        "rate_limited": rd.rate_limited(),
+        "login": rd.login(),
+        "stats_page": rd.stats_page([], 24),
+        "feedback_page": rd.feedback_page(
+            {"pages": 0, "impressions": 0, "clicks": 0}, [], [], [], {}, [],
+        ),
+        "rank_debug": rd.rank_debug("rust", [], [], ranking.load_config(), False),
+        "preferences": rd.preferences(specs, {"brave"}, "", "moderate", 10),
+        "keys_page": rd.keys_page(specs, {}, True, "tok"),
+        "domains_page": rd.domains_page([], "tok"),
+        "capsules_page": rd.capsules_page([], None, "tok"),
+        "bangs_page": rd.bangs_page([], 100, None, "tok"),
+        "about": rd.about(specs),
+    }
+
+    skip_link = '<a class="skip-link" href="#main">Skip to main content</a>'
+    header_pages = {
+        "results_page", "stats_page", "feedback_page", "rank_debug",
+        "preferences", "keys_page", "domains_page", "capsules_page",
+        "bangs_page", "about",
+    }
+    footer_pages = {"home", "results_page"}
+
+    assert ".skip-link" in rd.CSS and ".sr-only" in rd.CSS
+    assert "main:focus{outline:none}" in rd.CSS
+
+    for name, html in pages.items():
+        body_start = html.index("<body")
+        body_html = html[body_start:]
+
+        # Skip link is first focusable element inside <body> before <header> and <main>.
+        assert skip_link in body_html, f"{name} missing skip link"
+        skip_pos = body_html.index(skip_link)
+        main_matches = re.findall(r'<main\b[^>]*>', body_html)
+        assert len(main_matches) == 1, f"{name} expected 1 <main>, got {len(main_matches)}"
+        main_tag = main_matches[0]
+        assert 'id="main"' in main_tag and 'class="wrap"' in main_tag and 'tabindex="-1"' in main_tag, (
+            f"{name} malformed <main>: {main_tag}"
+        )
+        main_pos = body_html.index(main_tag)
+        main_end = body_html.index("</main>")
+        assert skip_pos < main_pos, f"{name} skip link must precede <main>"
+
+        if name == "rank_debug":
+            assert 'max-width:1220px' in main_tag
+
+        # Header + primary nav outside <main>.
+        if name in header_pages:
+            assert '<header class="top' in body_html, f"{name} missing <header>"
+            assert '<nav class="nav" aria-label="Primary">' in body_html, f"{name} missing primary nav"
+            header_pos = body_html.index('<header class="top')
+            header_end = body_html.index("</header>")
+            assert skip_pos < header_pos < header_end < main_pos, f"{name} header/main order wrong"
+
+        # Footer as top-level sibling after </main> wrapped in .wrap.
+        if name in footer_pages:
+            footer_pos = body_html.index("<footer")
+            assert footer_pos > main_end, f"{name} <footer> must be outside </main>"
+            assert '<div class="wrap"><footer' in body_html[main_end:], f"{name} footer must be wrapped in .wrap"
+        else:
+            assert "<footer" not in body_html
+
+        # Exactly one <h1> per page inside <main>, and no heading skipped before first <h2>.
+        h1_matches = re.findall(r"<h1\b[^>]*>.*?</h1>", body_html, flags=re.S)
+        assert len(h1_matches) == 1, f"{name} expected 1 <h1>, got {len(h1_matches)}"
+        h1_pos = body_html.index("<h1")
+        assert main_pos < h1_pos < main_end, f"{name} <h1> must be inside <main>"
+        if "<h2" in body_html:
+            assert h1_pos < body_html.index("<h2"), f"{name} <h1> must precede <h2>"
+
+    assert '<h1 class="sr-only">Trivet search</h1>' in pages["home"]
+    assert '<h1 class="sr-only">Search results for rust</h1>' in pages["results_page"]
+    assert '<h1 class="tag">Too many searches. Wait a minute and try again.</h1>' in pages["rate_limited"]
+    assert '<h1 class="tag">Sign in to search.</h1>' in pages["login"]
+
+    empty_q_html = rd.results_page(
+        q="", hits=[], page=1, per=10, total_unique=0, elapsed=0.05,
+        results=[], engines_on={"brave"}, all_engines=specs, time_range="any", ss="moderate",
+    )
+    assert '<h1 class="sr-only">Search results</h1>' in empty_q_html
+
