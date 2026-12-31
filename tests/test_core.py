@@ -3298,3 +3298,196 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_loopback_keys_csrf_save_test_delete_and_error_states(env, monkeypatch):
+    import re
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    prov = _fresh("providers")
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+
+    # 1. GET /settings/keys issues HttpOnly SameSite=Lax tv_csrf cookie on loopback.
+    kpage = client.get("/settings/keys")
+    assert kpage.status_code == 200
+    assert "tv_csrf" in client.cookies
+    set_cookie_hdr = kpage.headers.get("set-cookie", "").lower()
+    assert "httponly" in set_cookie_hdr and "samesite=lax" in set_cookie_hdr
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+    assert csrf
+
+    def _row_form(html: str, key_name: str) -> str:
+        m = re.search(
+            r'<form class="krow"[^>]*>(?:(?!</form>).)*?value="' + re.escape(key_name) + r'".*?</form>',
+            html,
+            re.S,
+        )
+        assert m, f"missing row form for {key_name}"
+        return m.group(0)
+
+    # Before saving any key, non-optional unset engines (Valyu) have no Test button,
+    # while optional Firecrawl does have a Test button.
+    valyu_form = _row_form(kpage.text, "VALYU_API_KEY")
+    assert 'value="test"' not in valyu_form
+    fc_form = _row_form(kpage.text, "FIRECRAWL_API_KEY")
+    assert 'value="test"' in fc_form
+
+    # 2. Save a key on unauthenticated loopback and verify stored badge + Test/Remove buttons.
+    saved = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "EXA_API_KEY", "action": "save", "value": "exa-secret-7958"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303 and "saved=EXA_API_KEY" in saved.headers["location"]
+    after_save = client.get(saved.headers["location"])
+    assert 'class="ok-msg"' in after_save.text
+    exa_form = _row_form(after_save.text, "EXA_API_KEY")
+    assert "Saved ···7958" in exa_form
+    assert '<span class="ktag">stored</span>' in exa_form
+    assert 'value="test"' in exa_form
+    assert 'value="delete"' in exa_form
+
+    # 3. Live Test action: OK, HTTP 401, HTTP 429, and timeout without mutating stored key.
+    async def probe_ok(cli, spec, query, limit, env_d, timeout, opts, mode="web", bypass_breaker=False):
+        return app_mod.EngineResult(spec.name, ok=True, ms=240,
+                                    hits=[prov.Hit("T", "https://t.example", "s", spec.name, 1)])
+
+    monkeypatch.setattr(app_mod, "run_engine", probe_ok)
+    ok_res = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "test"},
+                         follow_redirects=False)
+    assert ok_res.status_code == 303 and "tested=" in ok_res.headers["location"]
+    ok_page = client.get(ok_res.headers["location"])
+    assert 'class="ok-msg"' in ok_page.text and "240ms" in ok_page.text
+
+    for err_code, expected_text in (
+        ("HTTP 401", "Exa test failed: HTTP 401 — check API key."),
+        ("HTTP 429", "Exa test failed: HTTP 429 — rate limited"),
+        ("timeout", "Exa test failed: timed out"),
+    ):
+        async def probe_fail(cli, spec, query, limit, env_d, timeout, opts, mode="web",
+                             bypass_breaker=False, _err=err_code):
+            return app_mod.EngineResult(spec.name, ok=False, ms=120, error=_err)
+
+        monkeypatch.setattr(app_mod, "run_engine", probe_fail)
+        fail_res = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "test"},
+                               follow_redirects=False)
+        assert fail_res.status_code == 303 and "error=" in fail_res.headers["location"]
+        fail_page = client.get(fail_res.headers["location"])
+        assert 'class="err-msg"' in fail_page.text
+        assert expected_text in fail_page.text
+        # Stored key must remain untouched after failed live tests.
+        assert app_mod.secrets_store.load().get("EXA_API_KEY") == "exa-secret-7958"
+
+    # 4. Delete stored key uses ?removed= and .rm-msg banner.
+    deleted = client.post("/settings/keys", data={"csrf": csrf, "key": "EXA_API_KEY", "action": "delete"},
+                          follow_redirects=False)
+    assert deleted.status_code == 303 and "removed=EXA_API_KEY" in deleted.headers["location"]
+    del_page = client.get(deleted.headers["location"])
+    assert 'class="rm-msg"' in del_page.text
+    assert "Removed EXA_API_KEY from saved keys." in del_page.text
+    assert "EXA_API_KEY" not in app_mod.secrets_store.load()
+
+    # 5. Env-overrides-stored edge case: env badge is active, removing stored copy leaves env active.
+    client.post("/settings/keys",
+                data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-stored-1111"},
+                follow_redirects=False)
+    env.setenv("BRAVE_API_KEY", "brv-env-9876")
+    app_mod._reload_engines()
+    meta = prov.key_metadata()
+    assert meta["BRAVE_API_KEY"]["source"] == "env"
+    assert meta["BRAVE_API_KEY"]["last4"] == "9876"
+    assert meta["BRAVE_API_KEY"]["stored"] is True
+    assert "brv-env-9876" not in str(meta)
+
+    ov_page = client.get("/settings/keys")
+    brave_form = _row_form(ov_page.text, "BRAVE_API_KEY")
+    assert '<span class="ktag">env</span>' in brave_form
+    assert "overrides stored key" in brave_form
+    assert "environment key will remain active" in brave_form
+
+    rm_ov = client.post("/settings/keys", data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "delete"},
+                        follow_redirects=False)
+    rm_ov_page = client.get(rm_ov.headers["location"])
+    assert 'class="rm-msg"' in rm_ov_page.text
+    assert "The environment variable key remains active." in rm_ov_page.text
+    brave_after = _row_form(rm_ov_page.text, "BRAVE_API_KEY")
+    assert '<span class="ktag">env</span>' in brave_after
+    assert 'value="delete"' not in brave_after
+    assert 'value="test"' in brave_after
+
+
+def test_authenticated_csrf_and_non_loopback_rejection(env):
+    import re
+
+    # 1. Authenticated session CSRF check: bad token rejected with .err-msg, valid token succeeds.
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess)
+
+    kpage = client.get("/settings/keys")
+    csrf = re.search(r'name="csrf" value="([^"]+)"', kpage.text).group(1)
+
+    bad = client.post(
+        "/settings/keys",
+        data={"csrf": "wrong-token", "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert bad.status_code == 303 and "Bad%20or%20expired" in bad.headers["location"]
+    bad_page = client.get(bad.headers["location"])
+    assert 'class="err-msg"' in bad_page.text
+
+    good = client.post(
+        "/settings/keys",
+        data={"csrf": csrf, "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert good.status_code == 303 and "saved=BRAVE_API_KEY" in good.headers["location"]
+
+    # 2. Non-loopback unauthenticated POST is rejected with .err-msg.
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "0.0.0.0")
+    pub_app = _fresh("app")
+    pub_client = _SyncASGIClient(pub_app.app)
+    rej = pub_client.post(
+        "/settings/keys",
+        data={"csrf": "anything", "key": "BRAVE_API_KEY", "action": "save", "value": "brv-12345678"},
+        follow_redirects=False,
+    )
+    assert rej.status_code == 303 and "require%20authentication" in rej.headers["location"]
+    rej_page = pub_client.get(rej.headers["location"])
+    assert 'class="err-msg"' in rej_page.text
+    assert "Key changes require authentication." in rej_page.text
+
+
+def test_zero_key_onboarding_helper_home_and_preferences(env):
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    prov = _fresh("providers")
+
+    # Firecrawl is key_optional, so available({}) is non-empty, but has_configured_keys({}) is False.
+    assert [s.name for s in prov.available({})] == ["firecrawl"]
+    assert prov.has_configured_keys({}) is False
+    assert prov.has_configured_keys({"FIRECRAWL_API_KEY": "fc-12345678"}) is False
+    assert prov.has_configured_keys({"BRAVE_API_KEY": "brv-12345678"}) is True
+
+    app_mod = _fresh("app")
+    app_mod.ENV = {}
+    app_mod.ENGINES = prov.available({})
+    client = _SyncASGIClient(app_mod.app)
+
+    home_r = client.get("/")
+    assert home_r.status_code == 200
+    assert 'href="/settings/keys"' in home_r.text
+    assert "setup-banner" in home_r.text
+
+    prefs_r = client.get("/preferences")
+    assert prefs_r.status_code == 200
+    assert "Start here: ." not in prefs_r.text
+    assert "No recommended fast engines have API keys yet." in prefs_r.text
+    assert 'href="/settings/keys"' in prefs_r.text
+

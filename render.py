@@ -3219,6 +3219,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
     health = health or {}
     breakers = breakers or {}
     source_labels = {"env": "Environment", ".env": ".env file", "infisical": "Infisical"}
+    source_badges = {"env": "env", ".env": ".env", "infisical": "infisical"}
     if is_error and message_kind == "saved":
         message_kind = "error"
 
@@ -3226,19 +3227,30 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
         key_name = spec.env[0] if spec.env else ""
         info = status.get(key_name)
         stored = bool(info and info.get("stored", True))
+        src = info.get("source", "saved") if info else ""
+        overridden = bool(info and stored and src != "saved")
+        active = bool((info and info.get("readable", True)) or spec.key_optional)
         if info:
-            src = info.get("source", "saved")
             if src != "saved":
-                tag = source_labels.get(src, src)
-                state = (f'<span class="kstate ok">Active ···{escape(info["last4"])}</span>'
-                         f'<span class="ktag">{escape(tag)}</span>')
+                badge = source_badges.get(src, src)
+                src_label = source_labels.get(src, src)
+                sub = (f"from {src_label} · overrides stored key"
+                       if overridden else f"from {src_label}")
+                state = (f'<div class="kstate-line">'
+                         f'<span class="kstate ok">Active ···{escape(info["last4"])}</span>'
+                         f'<span class="ktag">{escape(badge)}</span></div>'
+                         f'<span class="ksub">{escape(sub)}</span>')
             elif info.get("readable", True):
-                age_txt = (f'{_human_age(time.time() - info["updated_at"])} ago · database'
-                           if info.get("updated_at") else "database")
-                state = (f'<span class="kstate ok">Saved ···{escape(info["last4"])}</span>'
+                age_txt = (f'{_human_age(time.time() - info["updated_at"])} ago'
+                           if info.get("updated_at") else "encrypted in database")
+                state = (f'<div class="kstate-line">'
+                         f'<span class="kstate ok">Saved ···{escape(info["last4"])}</span>'
+                         f'<span class="ktag">stored</span></div>'
                          f'<span class="ksub">{escape(age_txt)}</span>')
             else:
-                state = (f'<span class="kstate off">unreadable ···{escape(info["last4"])}</span>'
+                state = (f'<div class="kstate-line">'
+                         f'<span class="kstate off">unreadable ···{escape(info["last4"])}</span>'
+                         f'<span class="ktag">stored</span></div>'
                          f'<span class="kcool">re-save key (secret rotated)</span>')
         else:
             state = '<span class="kstate off">not set</span>'
@@ -3250,11 +3262,19 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
         elif hl:
             state += f'<span class="ksub">{hl["success"]}% ok · {hl["p50"]}ms p50</span>'
         disabled = "" if can_store else " disabled"
+        remove_prompt = (
+            "Remove the stored copy? The environment key will remain active."
+            if overridden else
+            "Remove this key? The engine stops working until a new one is saved."
+        )
         remove = (f'<button class="kdel" name="action" value="delete" formnovalidate'
-                  f' onclick="return confirm(\'Remove this key? The engine stops working '
-                  f'until a new one is saved.\')"{disabled}>Remove</button>'
+                  f' onclick="return confirm(\'{remove_prompt}\')"{disabled}>Remove</button>'
                   if stored else "")
-        test_btn = '<button class="ktest" name="action" value="test" formnovalidate title="Run a live 1-result probe and clear any cooldown">Test</button>'
+        test_btn = (
+            '<button class="ktest" name="action" value="test" formnovalidate '
+            'title="Run a live 1-result probe and clear any cooldown">Test</button>'
+            if active else ""
+        )
         return f"""<form class="krow" method="post" action="/settings/keys" autocomplete="off">
       <input type="hidden" name="csrf" value="{escape(csrf)}">
       <input type="hidden" name="key" value="{escape(key_name)}">
@@ -3294,7 +3314,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
   {_search_form("", suggest=suggest)}
   {_nav("/settings/keys", auth_enabled)}
 </div></header>
-<div class="wrap"><div class="prefs" style="max-width:760px">
+<div class="wrap"><div class="prefs" style="max-width:780px">
   {_settings_tabs("keys")}
   <h1>API keys</h1>
   <p style="color:var(--muted);font-size:13px;margin-top:-6px">
@@ -3308,16 +3328,17 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
 </div></div>"""
     extra = """
 .keys{display:flex;flex-direction:column;gap:10px;margin-top:12px}
-.krow{display:grid;grid-template-columns:1.1fr .95fr 1.35fr auto;gap:10px;align-items:center;
-  border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0}
+.krow{display:grid;grid-template-columns:1.1fr 1.05fr 1.25fr auto;gap:10px;align-items:center;
+  border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:0}
 .kname{display:flex;flex-direction:column;gap:2px}
 .ksub{color:var(--muted);font-size:11px;font-family:ui-monospace,SFMono-Regular,monospace}
 .kstate-cell{display:flex;flex-direction:column;gap:2px}
+.kstate-line{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .kstate{font-size:12.5px;font-variant-numeric:tabular-nums}
 .kstate.ok{color:var(--fg);font-weight:500}
 .kstate.off{color:var(--muted)}
-.ktag{align-self:flex-start;font-size:10.5px;padding:1px 6px;border-radius:99px;
-  border:1px solid var(--line);background:var(--chip);color:var(--muted)}
+.ktag{display:inline-flex;align-items:center;font-size:10.5px;padding:1px 6px;border-radius:5px;
+  border:1px solid var(--line);background:var(--chip);color:var(--muted);font-weight:500}
 .kcool{color:var(--danger);font-size:11px;font-family:ui-monospace,SFMono-Regular,monospace}
 .kinput{width:100%;min-width:0;border:1px solid var(--line);border-radius:7px;
   background:var(--field);color:var(--fg);padding:7px 9px;font:inherit;font-size:13px;
@@ -3337,12 +3358,15 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
 .warn .cmd{margin:8px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:7px;
   background:var(--field);color:var(--fg);font:12px/1.4 ui-monospace,SFMono-Regular,monospace;
   overflow-x:auto;user-select:all}
-.ok-msg{margin:10px 0 0;padding:9px 11px;border-left:3px solid var(--ok);border-radius:0 8px 8px 0;
-  background:color-mix(in srgb,var(--ok) 10%,transparent);font-size:12.5px;color:var(--fg)}
-.rm-msg{margin:10px 0 0;padding:9px 11px;border-left:3px solid var(--muted);border-radius:0 8px 8px 0;
-  background:var(--chip);font-size:12.5px;color:var(--fg)}
-.err-msg{margin:10px 0 0;padding:9px 11px;border-left:3px solid var(--danger);border-radius:0 8px 8px 0;
-  background:color-mix(in srgb,var(--danger) 10%,transparent);font-size:12.5px;color:var(--fg)}
+.ok-msg{margin:10px 0 0;padding:9px 12px;border:1px solid color-mix(in srgb,var(--ok) 28%,transparent);
+  border-left:3px solid var(--ok);border-radius:6px;
+  background:color-mix(in srgb,var(--ok) 8%,transparent);font-size:13px;color:var(--fg)}
+.rm-msg{margin:10px 0 0;padding:9px 12px;border:1px solid var(--line);
+  border-left:3px solid var(--muted);border-radius:6px;
+  background:var(--chip);font-size:13px;color:var(--fg)}
+.err-msg{margin:10px 0 0;padding:9px 12px;border:1px solid color-mix(in srgb,var(--danger) 30%,transparent);
+  border-left:3px solid var(--danger);border-radius:6px;
+  background:color-mix(in srgb,var(--danger) 8%,transparent);font-size:13px;color:var(--danger)}
 @media (max-width:640px){
   .krow{grid-template-columns:1fr;gap:8px}
   .kacts{justify-content:flex-start}

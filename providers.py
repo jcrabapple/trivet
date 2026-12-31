@@ -187,6 +187,39 @@ def load_env() -> dict[str, str]:
     return load_env_with_sources()[0]
 
 
+def key_metadata() -> dict[str, dict[str, Any]]:
+    """Return safe per-key metadata (source, last4, stored, readable) without exposing full keys."""
+    try:
+        import secrets_store
+        db_status = secrets_store.status()
+    except Exception:  # noqa: BLE001 - no cryptography or no DB is not fatal
+        db_status = {}
+    env, sources = load_env_with_sources()
+    combined: dict[str, dict[str, Any]] = {}
+    all_keys = {name for spec in SPECS for name in spec.env} | set(db_status)
+    for name in all_keys:
+        db_info = db_status.get(name)
+        val = env.get(name, "")
+        src = sources.get(name, "")
+        if val and src:
+            entry: dict[str, Any] = {
+                "last4": val[-4:],
+                "source": src,
+                "stored": db_info is not None,
+                "readable": db_info.get("readable", True) if db_info is not None else True,
+            }
+            if db_info is not None:
+                entry["updated_at"] = db_info["updated_at"]
+            combined[name] = entry
+        elif db_info is not None:
+            entry = dict(db_info)
+            entry["source"] = "saved"
+            entry["stored"] = True
+            entry["readable"] = db_info.get("readable", False)
+            combined[name] = entry
+    return combined
+
+
 @dataclass
 class QueryOpts:
     time_range: str = "any"       # any|day|week|month|year
@@ -958,6 +991,11 @@ def key_for(spec: Spec, env: dict[str, str]) -> str:
 
 def available(env: dict[str, str]) -> list[Spec]:
     return [s for s in SPECS if key_for(s, env) or s.key_optional]
+
+
+def has_configured_keys(env: dict[str, str]) -> bool:
+    """Return True when at least one non-optional engine has an API key configured."""
+    return any(key_for(s, env) for s in SPECS if not s.key_optional)
 
 
 _THROTTLE: dict[str, dict[str, Any]] = {}
