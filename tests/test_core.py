@@ -212,6 +212,96 @@ def test_session_secret_is_generated_and_persisted(env, tmp_path):
     assert auth.session_secret() == first        # stable across calls, survives restart
 
 
+def test_session_secret_caches_file_reads_by_path(env, tmp_path, monkeypatch):
+    import builtins
+    secret_a = tmp_path / "secret-a"
+    secret_b = tmp_path / "secret-b"
+    secret_a.write_text("file-secret-alpha\n")
+    secret_b.write_text("file-secret-beta\n")
+
+    env.delenv("TRIVET_SESSION_SECRET")
+    env.delenv("TRIVET_SESSION_SECRET_FILE", raising=False)
+    auth = _fresh("auth")
+    monkeypatch.setattr(auth, "SECRET_FILE", str(secret_a))
+
+    opens: list[str] = []
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+
+    # First read hits disk once; subsequent reads for the same path use the cache
+    assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+    for _ in range(10):
+        assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+
+    # Runtime TRIVET_SESSION_SECRET override bypasses the cache immediately
+    env.setenv("TRIVET_SESSION_SECRET", "env-override-secret")
+    assert auth.session_secret() == "env-override-secret"
+    assert opens == [str(secret_a)]
+
+    # Unsetting the env override returns to the cached file secret without re-reading disk
+    env.delenv("TRIVET_SESSION_SECRET")
+    assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+
+    # Monkeypatching auth.SECRET_FILE to a new path misses the cache and loads the new file
+    monkeypatch.setattr(auth, "SECRET_FILE", str(secret_b))
+    assert auth.session_secret() == "file-secret-beta"
+    assert opens == [str(secret_a), str(secret_b)]
+    assert auth.session_secret() == "file-secret-beta"
+    assert opens == [str(secret_a), str(secret_b)]
+
+
+def test_session_secret_caches_generated_and_readonly_fallback(env, tmp_path, monkeypatch):
+    import builtins
+    secret_path = tmp_path / "generated-secret"
+    env.delenv("TRIVET_SESSION_SECRET")
+    env.setenv("TRIVET_SESSION_SECRET_FILE", str(secret_path))
+    auth = _fresh("auth")
+
+    generated = auth.session_secret()
+    assert generated and secret_path.read_text() == generated
+
+    opens: list[str] = []
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    for _ in range(10):
+        assert auth.session_secret() == generated
+    assert opens == []
+
+    # Read-only disk fallback also caches in memory so subsequent calls avoid disk probes
+    auth_ro = _fresh("auth")
+    env.setenv("TRIVET_SESSION_SECRET_FILE", str(tmp_path / "unwritable" / "secret"))
+
+    def failing_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        raise OSError("read-only")
+
+    def failing_os_open(path, *args, **kwargs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    monkeypatch.setattr(os, "open", failing_os_open)
+
+    ro_secret = auth_ro.session_secret()
+    assert ro_secret and len(ro_secret) > 20
+    after_first = len(opens)
+    for _ in range(10):
+        assert auth_ro.session_secret() == ro_secret
+    assert len(opens) == after_first
+
+
 # ------------------------------------------------------------- report an issue
 def _hit(i, title_len=80, url_len=60):
     from merge import MergedHit
