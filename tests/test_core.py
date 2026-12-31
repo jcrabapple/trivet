@@ -3298,3 +3298,51 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_clicks_prune_uses_ts_index(env):
+    fb = _fresh("feedback")
+    with fb._conn() as conn:
+        rows = conn.execute(
+            "EXPLAIN QUERY PLAN DELETE FROM clicks WHERE ts < ?",
+            (0.0,),
+        ).fetchall()
+    plan = " ".join(str(row[-1]) for row in rows)
+    assert "idx_click_ts" in plan
+    assert "SCAN clicks" not in plan
+
+
+def test_feedback_prune_respects_retention_days(env):
+    import time
+
+    fb = _fresh("feedback")
+    now = time.time()
+    expired_ts = now - (fb.RETENTION_DAYS + 1) * 86400
+    recent_ts = now - (fb.RETENTION_DAYS - 1) * 86400
+
+    with fb._conn() as conn:
+        conn.executemany(
+            "INSERT INTO impressions (impression_id, ts, query, ranker, engines,"
+            " position, url, domain, score, features, is_test)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("imp_old", expired_ts, "old query", "v1", "brave", 1,
+                 "https://old.example/a", "old.example", 0.5, "{}", 0),
+                ("imp_new", recent_ts, "new query", "v1", "brave", 1,
+                 "https://new.example/a", "new.example", 0.5, "{}", 0),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO clicks (ts, impression_id, position, url, is_test)"
+            " VALUES (?,?,?,?,?)",
+            [
+                (expired_ts, "imp_old", 1, "https://old.example/a", 0),
+                (recent_ts, "imp_new", 1, "https://new.example/a", 0),
+            ],
+        )
+        fb._prune(conn)
+        imp_ids = [r[0] for r in conn.execute("SELECT impression_id FROM impressions").fetchall()]
+        click_ids = [r[0] for r in conn.execute("SELECT impression_id FROM clicks").fetchall()]
+
+    assert imp_ids == ["imp_new"]
+    assert click_ids == ["imp_new"]
