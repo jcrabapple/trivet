@@ -1507,7 +1507,7 @@ def test_capsules_indie_web_discussions_docs_academic_and_custom(env, tmp_path, 
     sw_file = tmp_path / "smallweb.txt"
     sw_file.write_text("https://coolperson.blog/feed.xml\nhttps://www.reddit.com/r/x.rss\n")
     monkeypatch.setattr(sw, "PATH", str(sw_file))
-    sw._state["mtime"] = 0.0
+    sw._dataset.invalidate()
 
     caps = _fresh("capsules")
     ranking = _fresh("ranking")
@@ -2043,7 +2043,7 @@ def test_custom_bangs_override_builtin_and_local_bang_search(env, tmp_path, monk
          "u": "https://hn.algolia.com/?q={{{s}}}"},
     ]))
     monkeypatch.setattr(b, "PATH", str(bfile))
-    b._state["mtime"] = 0.0
+    b._dataset.invalidate()
 
     # Custom bang supports %s placeholder and overrides built-in !hn.
     saved = b.save_custom("!hn", "My HN Mirror", "https://hn.local/search?q=%s")
@@ -2144,7 +2144,7 @@ def test_indie_web_capsule_upstream_steering_and_tiered_ranking(env, tmp_path, m
     sw_file = tmp_path / "smallweb.txt"
     sw_file.write_text("https://verified-author.blog/rss.xml\n")
     monkeypatch.setattr(sw, "PATH", str(sw_file))
-    sw._state["mtime"] = 0.0
+    sw._dataset.invalidate()
 
     caps = _fresh("capsules")
     providers = _fresh("providers")
@@ -2736,7 +2736,7 @@ def test_pipeline_fixes_capsules_operators_bangs_ublacklist_and_instant(env, tmp
          "u": "/search?q={{{s}}}+site:cppreference.com"},
     ]))
     monkeypatch.setattr(bg, "PATH", str(bfile))
-    bg._state["mtime"] = 0.0
+    bg._dataset.invalidate()
     assert bg.resolve("if !x in bash") is None
     cpp = bg.resolve("!cpp std::vector")
     assert cpp is not None and cpp["url"].startswith("/search?q=")
@@ -3298,3 +3298,213 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+# --------------------------------------------------------------- RemoteDataset
+class _FakeHTTPResponse:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def read(self, n: int = -1) -> bytes:
+        return self._payload if n < 0 else self._payload[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_remote_dataset_atomic_refresh_and_failure_cleanup(env, tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    ds_mod = _fresh("dataset")
+    target = tmp_path / "nested" / "items.txt"
+
+    def parse_lines(path: str) -> list[str]:
+        with open(path) as fh:
+            return [line.strip() for line in fh if line.strip()]
+
+    ds = ds_mod.RemoteDataset("https://example.test/items.txt", str(target), 7, parse_lines, [])
+
+    # Initial refresh creates parent directories and atomically writes the file.
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda url, timeout=30: _FakeHTTPResponse(b"alpha\nbeta\n"),
+    )
+    assert ds.refresh() == 2
+    assert target.read_text() == "alpha\nbeta\n"
+    assert ds.size() == 2
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Network failure preserves the previous cached file and leaves no .tmp files.
+    def fail_open(url, timeout=30):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_open)
+    assert ds.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+    assert ds.load() == ["alpha", "beta"]
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Failure during os.replace cleans up the .tmp file and preserves existing data.
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda url, timeout=30: _FakeHTTPResponse(b"gamma\n"),
+    )
+    monkeypatch.setattr(ds_mod.os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("disk full")))
+    assert ds.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+    assert [p.name for p in target.parent.iterdir()] == ["items.txt"]
+
+    # Oversized response is rejected without touching the existing file.
+    capped = ds_mod.RemoteDataset("https://example.test/items.txt", str(target), 7, parse_lines, [], max_bytes=4)
+    assert capped.refresh() == 0
+    assert target.read_text() == "alpha\nbeta\n"
+
+
+def test_remote_dataset_mtime_cache_invalidation_and_ensure(env, tmp_path, monkeypatch):
+    import time
+    import urllib.request
+
+    ds_mod = _fresh("dataset")
+    target = tmp_path / "cached.txt"
+    parse_calls = 0
+
+    def parse_lines(path: str) -> list[str]:
+        nonlocal parse_calls
+        parse_calls += 1
+        with open(path) as fh:
+            text = fh.read()
+        if "BAD" in text:
+            raise ValueError("corrupt")
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
+    ds = ds_mod.RemoteDataset("https://example.test/cached.txt", str(target), 7, parse_lines, [])
+
+    # Missing file returns empty without invoking parser.
+    assert ds.load() == []
+    assert ds.size() == 0
+    assert parse_calls == 0
+
+    # First load parses; second load with same mtime hits cache.
+    target.write_text("one\ntwo\n")
+    assert ds.load() == ["one", "two"]
+    assert ds.load() == ["one", "two"]
+    assert parse_calls == 1
+
+    # Updating mtime invalidates cache and reloads.
+    target.write_text("one\ntwo\nthree\n")
+    st = target.stat()
+    os.utime(target, (st.st_atime, st.st_mtime + 10))
+    assert ds.load() == ["one", "two", "three"]
+    assert parse_calls == 2
+
+    # Explicit invalidate() forces a re-parse even at the same mtime.
+    ds.invalidate()
+    assert ds.load() == ["one", "two", "three"]
+    assert parse_calls == 3
+
+    # Parser ValueError returns empty collection.
+    target.write_text("BAD\n")
+    os.utime(target, (st.st_atime, st.st_mtime + 20))
+    assert ds.load() == []
+
+    # ensure() skips refresh when fresh, refreshes when stale or missing.
+    refresh_calls = 0
+
+    def fake_open(url, timeout=30):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return _FakeHTTPResponse(b"fresh\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+    target.write_text("ok\n")
+    now = time.time()
+    os.utime(target, (now, now))
+    ds.ensure()
+    assert refresh_calls == 0
+
+    # Make file older than max_age_days -> ensure() refreshes.
+    old = now - 8 * 86400
+    os.utime(target, (old, old))
+    ds.ensure()
+    assert refresh_calls == 1
+    assert ds.load() == ["fresh"]
+
+    # Missing file -> ensure() refreshes.
+    target.unlink()
+    ds.ensure()
+    assert refresh_calls == 2
+    assert ds.load() == ["fresh"]
+
+    # Explicit max_age_days=0 refreshes a file older than 0 seconds.
+    os.utime(target, (now - 5, now - 5))
+    ds.ensure(max_age_days=0)
+    assert refresh_calls == 3
+
+
+def test_bangs_and_smallweb_delegate_to_remote_dataset(env, tmp_path, monkeypatch):
+    import json
+    import urllib.request
+
+    b = _fresh("bangs")
+    sw = _fresh("smallweb")
+    bfile = tmp_path / "bangs.json"
+    swfile = tmp_path / "smallweb.txt"
+    monkeypatch.setattr(b, "PATH", str(bfile))
+    monkeypatch.setattr(sw, "PATH", str(swfile))
+
+    bang_payload = json.dumps([
+        {"t": "w", "ts": ["wiki"], "s": "Wikipedia", "d": "en.wikipedia.org",
+         "u": "https://en.wikipedia.org/w/index.php?search={{{s}}}"},
+        {"t": "gh", "s": "GitHub", "d": "github.com",
+         "u": "https://github.com/search?q={{{s}}}"},
+    ]).encode()
+    sw_payload = (
+        "# comment line\n"
+        "https://www.indieblog.org/feed.xml\n"
+        "https://feeds.personal.dev/atom.xml\n"
+        "https://feeds.feedburner.com/someblog\n"
+        "https://medium.com/feed/@someone\n"
+    ).encode()
+
+    def fake_open(url, timeout=30):
+        if url == b.URL:
+            return _FakeHTTPResponse(bang_payload)
+        if url == sw.URL:
+            return _FakeHTTPResponse(sw_payload)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+
+    # Missing files return empty / 0 before refresh.
+    assert b.size() == 0
+    assert b.resolve("!w python") is None
+    assert sw.size() == 0
+    assert sw.is_small("indieblog.org") is False
+
+    # ensure() populates missing datasets via RemoteDataset.refresh().
+    b.ensure()
+    sw.ensure()
+    assert b.size() == 3                     # w, wiki, gh
+    assert sw.size() == 3                    # indieblog.org, feeds.personal.dev, personal.dev
+
+    # bangs.resolve handles leading, trailing, alias, bare trigger, and quoted queries.
+    assert b.resolve("!w python")["url"] == "https://en.wikipedia.org/w/index.php?search=python"
+    assert b.resolve("rust !gh")["url"] == "https://github.com/search?q=rust"
+    assert b.resolve("!wiki fedora")["trigger"] == "wiki"
+    assert b.resolve("!gh")["url"] == "https://github.com"
+    assert b.resolve('"!w python"') is None
+    assert b.resolve("!unknown query") is None
+
+    # smallweb.is_small normalizes www/port/case, strips feed subdomains, excludes shared proxies.
+    assert sw.is_small("indieblog.org") is True
+    assert sw.is_small("WWW.INDIEBLOG.ORG:443") is True
+    assert sw.is_small("personal.dev") is True
+    assert sw.is_small("feeds.personal.dev") is True
+    assert sw.is_small("sub.indieblog.org") is False
+    assert sw.is_small("feeds.feedburner.com") is False
+    assert sw.is_small("medium.com") is False
+

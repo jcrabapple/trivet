@@ -11,18 +11,16 @@ import json
 import os
 import re
 import sqlite3
-import tempfile
 import time
-import urllib.request
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
 
 import db
+from dataset import RemoteDataset
 
 URL = "https://raw.githubusercontent.com/kagisearch/bangs/main/data/bangs.json"
 PATH = os.path.expanduser("~/.cache/trivet/bangs.json")
 MAX_AGE_DAYS = 30          # triggers change slowly
-MAX_DATASET_BYTES = 16 * 1024 * 1024
 
 _TRIGGER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,30}$")
 _POPULAR_TRIGGERS = (
@@ -31,7 +29,36 @@ _POPULAR_TRIGGERS = (
 )
 _POPULAR_RANK = {t: i for i, t in enumerate(_POPULAR_TRIGGERS)}
 
-_state: dict[str, object] = {"mtime": 0.0, "map": {}, "primary": []}
+
+class _BangTable(dict[str, dict]):
+    primary: list[tuple[str, str, str]] = []
+
+
+def _parse(path: str) -> _BangTable:
+    with open(path) as fh:
+        entries = json.load(fh)
+    table = _BangTable()
+    table.primary = []
+    for entry in entries:
+        main_t = (entry.get("t") or "").strip().lower()
+        name = str(entry.get("s") or main_t)
+        dom = str(entry.get("d") or "")
+        if main_t and main_t not in table:
+            table.primary.append((main_t, name, dom))
+        for trig in [main_t] + list(entry.get("ts") or []):
+            trig = str(trig).strip().lower()
+            if trig and trig not in table:
+                table[trig] = entry
+    return table
+
+
+_dataset: RemoteDataset[_BangTable] = RemoteDataset(
+    lambda: URL, lambda: PATH, MAX_AGE_DAYS, _parse, _BangTable()
+)
+refresh = _dataset.refresh
+_load = _dataset.load
+ensure = _dataset.ensure
+size = _dataset.size
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
@@ -46,70 +73,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 def _conn():
     return db.open_db("custom_bangs", _init_schema)
-
-
-def refresh(timeout: int = 30) -> int:
-    parent = os.path.dirname(os.path.abspath(PATH))
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = ""
-    try:
-        with urllib.request.urlopen(URL, timeout=timeout) as resp:
-            data = resp.read(MAX_DATASET_BYTES + 1)
-        if len(data) > MAX_DATASET_BYTES:
-            return 0
-        with tempfile.NamedTemporaryFile(dir=parent, delete=False, prefix=".bangs.", suffix=".tmp") as fh:
-            fh.write(data)
-            tmp_path = fh.name
-        os.replace(tmp_path, PATH)
-    except Exception:  # noqa: BLE001
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        return 0
-    _state["mtime"] = 0.0
-    return len(_load())
-
-
-def _load() -> dict[str, dict]:
-    try:
-        mtime = os.path.getmtime(PATH)
-    except OSError:
-        return {}
-    if _state["mtime"] == mtime and _state["map"]:
-        return _state["map"]  # type: ignore[return-value]
-    table: dict[str, dict] = {}
-    primary: list[tuple[str, str, str]] = []
-    try:
-        with open(PATH) as fh:
-            entries = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    for entry in entries:
-        main_t = (entry.get("t") or "").strip().lower()
-        name = str(entry.get("s") or main_t)
-        dom = str(entry.get("d") or "")
-        if main_t and main_t not in table:
-            primary.append((main_t, name, dom))
-        triggers = [main_t] + list(entry.get("ts") or [])
-        for trig in triggers:
-            trig = str(trig).strip().lower()
-            if trig and trig not in table:
-                table[trig] = entry
-    _state["mtime"] = mtime
-    _state["map"] = table
-    _state["primary"] = primary
-    return table
-
-
-def ensure(max_age_days: int = MAX_AGE_DAYS) -> None:
-    try:
-        age_days = (time.time() - os.path.getmtime(PATH)) / 86400
-    except OSError:
-        age_days = 1e9
-    if age_days > max_age_days:
-        refresh()
 
 
 # --------------------------------------------------------------- custom bangs
@@ -303,7 +266,7 @@ def search(raw_prefix: str, limit: int = 8) -> list[dict[str, Any]]:
     table = _load()
     if not table:
         return results
-    primary: list[tuple[str, str, str]] = _state.get("primary") or []  # type: ignore[assignment]
+    primary = table.primary
 
     if not needle:
         # Bare `!`: show popular staples.
@@ -357,7 +320,3 @@ def search(raw_prefix: str, limit: int = 8) -> list[dict[str, Any]]:
                 return results
 
     return results
-
-
-def size() -> int:
-    return len(_load())
