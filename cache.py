@@ -36,6 +36,10 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             created_at REAL NOT NULL
         )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_created ON queries(created_at)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_queries_query_created "
+        "ON queries(query COLLATE NOCASE, created_at DESC)"
+    )
 
 
 def _connect():
@@ -105,14 +109,14 @@ def recent_prefixes(prefix: str, limit: int = 5) -> list[str]:
     norm = normalize_query(prefix)
     if len(norm) < 2:
         return []
-    escaped = norm.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    upper = norm + "\U0010ffff"
     try:
         with _connect() as conn:
             rows = conn.execute(
                 "SELECT query, MAX(created_at) AS ts FROM queries "
-                "WHERE query LIKE ? ESCAPE '\\' AND query != ? "
-                "GROUP BY query ORDER BY ts DESC LIMIT ?",
-                (escaped + "%", norm, max(1, min(10, limit))),
+                "WHERE query COLLATE NOCASE > ? AND query COLLATE NOCASE <= ? "
+                "GROUP BY query COLLATE NOCASE ORDER BY ts DESC LIMIT ?",
+                (norm, upper, max(1, min(10, limit))),
             ).fetchall()
     except sqlite3.Error:
         return []
