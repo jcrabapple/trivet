@@ -3298,3 +3298,239 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_provider_time_range_safesearch_and_firecrawl_auth_headers(env):
+    import asyncio
+    import json
+    import httpx
+
+    providers = _fresh("providers")
+    seen: list[tuple[str, str, dict[str, str], dict[str, str], dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        seen.append((
+            request.method,
+            str(request.url).split("?", 1)[0],
+            dict(request.url.params),
+            {k.lower(): v for k, v in request.headers.items()},
+            body,
+        ))
+        url = str(request.url)
+        if "api.search.brave.com/res/v1/web/search" in url:
+            return httpx.Response(200, json={"web": {"results": []}})
+        if "api.search.brave.com/res/v1/images/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "api.search.brave.com/res/v1/news/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "api.tavily.com/search" in url:
+            return httpx.Response(200, json={"results": []})
+        if "google.serper.dev/search" in url:
+            return httpx.Response(200, json={"organic": []})
+        if "google.serper.dev/images" in url:
+            return httpx.Response(200, json={"images": []})
+        if "google.serper.dev/news" in url:
+            return httpx.Response(200, json={"news": []})
+        if "api.firecrawl.dev/v2/search" in url:
+            return httpx.Response(200, json={"data": {"web": [], "images": [], "news": []}})
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            # Brave web, images (moderate -> strict, off -> off), and news
+            await providers.brave(client, "rust", 10, "b-key",
+                                  providers.QueryOpts(time_range="week", safesearch="moderate"))
+            await providers.brave_images(client, "rust", 150, "b-key",
+                                         providers.QueryOpts(time_range="month", safesearch="moderate"))
+            await providers.brave_images(client, "rust", 10, "b-key",
+                                         providers.QueryOpts(time_range="any", safesearch="off"))
+            await providers.brave_news(client, "rust", 10, "b-key",
+                                       providers.QueryOpts(time_range="day", safesearch="strict"))
+
+            # Tavily web and news day counts
+            await providers.tavily(client, "rust", 10, "t-key",
+                                   providers.QueryOpts(time_range="year"))
+            await providers.tavily_news(client, "rust", 10, "t-key",
+                                        providers.QueryOpts(time_range="any"))
+
+            # Serper web, images, and news (tbs + safe="active" only when strict)
+            await providers.serper(client, "rust", 10, "s-key",
+                                   providers.QueryOpts(time_range="day", safesearch="strict"))
+            await providers.serper_images(client, "rust", 150, "s-key",
+                                          providers.QueryOpts(time_range="week", safesearch="moderate"))
+            await providers.serper_news(client, "rust", 10, "s-key",
+                                        providers.QueryOpts(time_range="any", safesearch="off"))
+
+            # Firecrawl web, images, and news (tbs + conditional Authorization header)
+            await providers.firecrawl(client, "rust", 10, "",
+                                      providers.QueryOpts(time_range="month"))
+            await providers.firecrawl_images(client, "rust", 80, "fc-key",
+                                             providers.QueryOpts(time_range="year"))
+            await providers.firecrawl_news(client, "rust", 80, "",
+                                           providers.QueryOpts(time_range="any"))
+
+    asyncio.run(exercise())
+
+    # Brave assertions
+    _, u0, p0, h0, _ = seen[0]
+    assert u0 == "https://api.search.brave.com/res/v1/web/search"
+    assert p0["freshness"] == "pw" and p0["safesearch"] == "moderate"
+    assert h0["x-subscription-token"] == "b-key"
+
+    _, u1, p1, _, _ = seen[1]
+    assert u1 == "https://api.search.brave.com/res/v1/images/search"
+    assert p1["freshness"] == "pm" and p1["safesearch"] == "strict" and p1["count"] == "100"
+
+    _, _, p2, _, _ = seen[2]
+    assert "freshness" not in p2 and p2["safesearch"] == "off"
+
+    _, u3, p3, _, _ = seen[3]
+    assert u3 == "https://api.search.brave.com/res/v1/news/search"
+    assert p3["freshness"] == "pd" and p3["safesearch"] == "strict"
+
+    # Tavily assertions
+    assert seen[4][4]["days"] == 366
+    assert "days" not in seen[5][4] and seen[5][4]["topic"] == "news"
+
+    # Serper assertions
+    _, u6, _, h6, b6 = seen[6]
+    assert u6 == "https://google.serper.dev/search"
+    assert h6["x-api-key"] == "s-key"
+    assert b6["tbs"] == "qdr:d" and b6["safe"] == "active" and b6["num"] == 10
+
+    _, u7, _, _, b7 = seen[7]
+    assert u7 == "https://google.serper.dev/images"
+    assert b7["tbs"] == "qdr:w" and "safe" not in b7 and b7["num"] == 100
+
+    _, u8, _, _, b8 = seen[8]
+    assert u8 == "https://google.serper.dev/news"
+    assert "tbs" not in b8 and "safe" not in b8 and b8["num"] == 10
+
+    # Firecrawl assertions
+    _, u9, _, h9, b9 = seen[9]
+    assert u9 == "https://api.firecrawl.dev/v2/search"
+    assert "authorization" not in h9
+    assert b9["tbs"] == "qdr:m" and "sources" not in b9 and b9["limit"] == 10
+
+    _, u10, _, h10, b10 = seen[10]
+    assert u10 == "https://api.firecrawl.dev/v2/search"
+    assert h10["authorization"] == "Bearer fc-key"
+    assert b10["tbs"] == "qdr:y" and b10["sources"] == ["images"] and b10["limit"] == 50
+
+    _, u11, _, h11, b11 = seen[11]
+    assert u11 == "https://api.firecrawl.dev/v2/search"
+    assert "authorization" not in h11
+    assert "tbs" not in b11 and b11["sources"] == ["news"] and b11["limit"] == 50
+
+
+def test_news_adapters_normalize_hits_densely_and_clean_fields(env):
+    import asyncio
+    import httpx
+
+    providers = _fresh("providers")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.search.brave.com/res/v1/news/search" in url:
+            return httpx.Response(200, json={"results": [
+                "not-a-dict",
+                {"url": "javascript:alert(1)", "title": "XSS"},
+                {
+                    "url": "https://lwn.net/Articles/100",
+                    "title": "Linux Kernel 7.2 Released Today",
+                    "description": "Linux Kernel 7.2 Released Today - <b>Big</b> changes landed.",
+                    "page_age": "2026-11-10T12:00:00",
+                    "age": "6 hours ago",
+                    "profile": {"name": "<b>LWN.net</b>"},
+                },
+                {
+                    "url": "https://phoronix.com/news/200",
+                    "title": "Mesa Driver Update",
+                    "description": "Performance gains across GPUs.",
+                    "age": "2 hours ago",
+                    "profile": "unexpected-string",
+                },
+            ]})
+        if "google.serper.dev/news" in url:
+            return httpx.Response(200, json={"news": [
+                None,
+                {"link": "data:text/html,bad", "title": "Bad"},
+                {
+                    "link": "https://arstechnica.com/story-1",
+                    "title": "Ars Story Headline Here",
+                    "snippet": "Ars Story Headline Here — Detailed reporting follows.",
+                    "date": "3 hours ago",
+                    "source": "Ars Technica",
+                },
+                {
+                    "url": "https://example.org/fallback-url",
+                    "title": "Fallback URL Story",
+                    "snippet": "Uses **url** when link is absent.",
+                    "date": "1 day ago",
+                    "source": "Example News",
+                },
+            ]})
+        if "api.firecrawl.dev/v2/search" in url:
+            return httpx.Response(200, json={"data": {"news": [
+                42,
+                {"url": "ftp://example.com/nope", "title": "Bad scheme"},
+                {
+                    "url": "https://news.example/one",
+                    "title": "Firecrawl Primary Headline",
+                    "snippet": "Firecrawl Primary Headline: Actual summary text.",
+                    "date": "4 hours ago",
+                },
+                {
+                    "url": "https://news.example/two",
+                    "title": "",
+                    "description": "Falls back to **description** field.",
+                    "date": "2 days ago",
+                },
+            ]}})
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async def exercise():
+        opts = providers.QueryOpts(time_range="week")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            b_hits, b_cost = await providers.brave_news(client, "linux", 10, "b-key", opts)
+            s_hits, s_cost = await providers.serper_news(client, "linux", 10, "s-key", opts)
+            f_hits, f_cost = await providers.firecrawl_news(client, "linux", 10, "", opts)
+            return (b_hits, b_cost), (s_hits, s_cost), (f_hits, f_cost)
+
+    (b_hits, b_cost), (s_hits, s_cost), (f_hits, f_cost) = asyncio.run(exercise())
+
+    # Brave news
+    assert b_cost is None
+    assert [h.rank for h in b_hits] == [1, 2]
+    assert b_hits[0].engine == "brave"
+    assert b_hits[0].url == "https://lwn.net/Articles/100"
+    assert b_hits[0].snippet == "Big changes landed."
+    assert b_hits[0].published == "2026-11-10T12:00:00"  # page_age preferred over age
+    assert b_hits[0].source_name == "LWN.net"
+    assert b_hits[1].published == "2 hours ago"          # falls back to age
+    assert b_hits[1].source_name == ""                   # non-dict profile handled safely
+
+    # Serper news
+    assert s_cost is None
+    assert [h.rank for h in s_hits] == [1, 2]
+    assert s_hits[0].engine == "serper"
+    assert s_hits[0].url == "https://arstechnica.com/story-1"
+    assert s_hits[0].snippet == "Detailed reporting follows."
+    assert s_hits[0].published == "3 hours ago"
+    assert s_hits[0].source_name == "Ars Technica"
+    assert s_hits[1].url == "https://example.org/fallback-url"
+    assert s_hits[1].snippet == "Uses url when link is absent."
+    assert s_hits[1].source_name == "Example News"
+
+    # Firecrawl news
+    assert f_cost is None
+    assert [h.rank for h in f_hits] == [1, 2]
+    assert f_hits[0].engine == "firecrawl"
+    assert f_hits[0].snippet == "Actual summary text."
+    assert f_hits[0].published == "4 hours ago"
+    assert f_hits[0].source_name == ""
+    assert f_hits[1].title == "https://news.example/two"
+    assert f_hits[1].snippet == "Falls back to description field."
+    assert f_hits[1].source_name == ""
+
