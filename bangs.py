@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
 
 import db
+import hosts
 
 URL = "https://raw.githubusercontent.com/kagisearch/bangs/main/data/bangs.json"
 PATH = os.path.expanduser("~/.cache/trivet/bangs.json")
@@ -130,9 +131,7 @@ def list_custom() -> list[dict[str, Any]]:
         return []
     out: list[dict[str, Any]] = []
     for trig, name, tmpl, ts in rows:
-        dom = urlsplit(tmpl).netloc.lower()
-        if dom.startswith("www."):
-            dom = dom[4:]
+        dom = hosts.host_of(tmpl)
         out.append({
             "trigger": trig, "name": name, "template": tmpl,
             "domain": dom, "updated_at": ts,
@@ -179,9 +178,7 @@ def save_custom(raw_trigger: str, name: str, template: str) -> dict[str, Any]:
             "VALUES (?, ?, ?, ?)",
             (trig, clean_name, tmpl, now),
         )
-    dom = (probe.hostname or "").lower()
-    if dom.startswith("www."):
-        dom = dom[4:]
+    dom = hosts.normalize_host(probe.hostname or "", strip_port=False)
     return {"trigger": trig, "name": clean_name, "template": tmpl, "domain": dom, "updated_at": now}
 
 

@@ -17,7 +17,8 @@ import re
 import tempfile
 import time
 import urllib.request
-from urllib.parse import urlsplit
+
+import hosts
 
 URL = "https://raw.githubusercontent.com/kagisearch/smallweb/main/smallweb.txt"
 PATH = os.path.expanduser("~/.cache/trivet/smallweb.txt")
@@ -75,12 +76,7 @@ def _load() -> frozenset[str]:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                try:
-                    host = (urlsplit(line.split()[0]).hostname or "").lower().rstrip(".")
-                except ValueError:
-                    continue
-                if host.startswith("www."):
-                    host = host[4:]
+                host = hosts.host_of(line.split()[0])
                 if not host or host in _SHARED_FEED_HOSTS:
                     continue
                 domains.add(host)
@@ -110,9 +106,7 @@ def is_small(host: str) -> bool:
     domains = _load()
     if not domains or not host:
         return False
-    h = host.strip().lower().split("@")[-1].split(":")[0].rstrip(".")
-    if h.startswith("www."):
-        h = h[4:]
+    h = hosts.normalize_host(host)
     return h in domains
 
 
