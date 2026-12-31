@@ -30,6 +30,9 @@ INFISICAL_TOKEN = os.path.expanduser(
     os.environ.get("TRIVET_INFISICAL_TOKEN_FILE", "~/.cache/trivet/infisical-token"))
 
 TIME_RANGES = ("any", "day", "week", "month", "year")
+_TIME_RANGE_DAYS: dict[str, int] = {"day": 1, "week": 7, "month": 31, "year": 366}
+_BRAVE_FRESHNESS: dict[str, str] = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
+_GOOGLE_QDR: dict[str, str] = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
 
 
 # ---------------------------------------------------------------- env loading
@@ -274,7 +277,7 @@ def _scoped_query(query: str, opts: QueryOpts, max_sites: int = 8) -> str:
 
 
 def _since_iso(time_range: str) -> str | None:
-    days = {"day": 1, "week": 7, "month": 31, "year": 366}.get(time_range)
+    days = _TIME_RANGE_DAYS.get(time_range)
     if not days:
         return None
     return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -514,6 +517,68 @@ def _image_hit(rank: int, engine: str, *, title: Any, page_url: Any,
     )
 
 
+def _news_hits(
+    items,
+    engine: str,
+    *,
+    url_keys: tuple[str, ...] = ("url",),
+    snippet_keys: tuple[str, ...] = ("snippet",),
+    published_keys: tuple[str, ...] = ("date",),
+    source_fn: Callable[[dict[str, Any]], Any] | None = None,
+) -> list[Hit]:
+    out: list[Hit] = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        url = str(next((it.get(k) for k in url_keys if it.get(k)), "")).strip()
+        if not url.lower().startswith(_ALLOWED_SCHEMES):
+            continue
+        title = _clean(it.get("title") or url, 200)
+        raw_snip = next((it.get(k) for k in snippet_keys if it.get(k)), "")
+        published = next((it.get(k) for k in published_keys if it.get(k)), None)
+        out.append(Hit(
+            title=title,
+            url=url,
+            snippet=_strip_leading_title(_clean(raw_snip), title),
+            engine=engine,
+            rank=len(out) + 1,
+            published=published,
+            source_name=_clean(source_fn(it), 80) if source_fn else "",
+        ))
+    return out
+
+
+async def _serper_post(client, endpoint: str, query: str, num: int,
+                       key: str, opts: QueryOpts) -> dict[str, Any]:
+    body: dict[str, Any] = {"q": _scoped_query(query, opts), "num": num}
+    tbs = _GOOGLE_QDR.get(opts.time_range)
+    if tbs:
+        body["tbs"] = tbs
+    if opts.safesearch == "strict":
+        body["safe"] = "active"
+    r = await client.post(f"https://google.serper.dev/{endpoint}",
+                          headers={"X-API-KEY": key}, json=body)
+    r.raise_for_status()
+    return r.json()
+
+
+async def _firecrawl_post(client, query: str, limit: int, key: str, opts: QueryOpts,
+                          *, sources: list[str] | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"query": _scoped_query(query, opts), "limit": limit}
+    if sources is not None:
+        body["sources"] = sources
+    tbs = _GOOGLE_QDR.get(opts.time_range)
+    if tbs:
+        body["tbs"] = tbs
+    # no key is a valid configuration today, and "Bearer " with an empty value is a
+    # protocol error rather than a 401, so the header has to be conditional
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    r = await client.post("https://api.firecrawl.dev/v2/search",
+                          headers=headers, json=body)
+    r.raise_for_status()
+    return r.json()
+
+
 # ------------------------------------------------------------------- adapters
 async def keenable(client, query, limit, key, opts: QueryOpts):
     q = _scoped_query(query, opts)
@@ -564,7 +629,7 @@ async def valyu(client, query, limit, key, opts: QueryOpts):
 async def brave(client, query, limit, key, opts: QueryOpts):
     q = _scoped_query(query, opts)
     params: dict[str, Any] = {"q": q, "count": min(limit, 20)}
-    freshness = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}.get(opts.time_range)
+    freshness = _BRAVE_FRESHNESS.get(opts.time_range)
     if freshness:
         params["freshness"] = freshness
     if opts.safesearch in ("off", "moderate", "strict"):
@@ -579,7 +644,7 @@ async def brave(client, query, limit, key, opts: QueryOpts):
 
 async def tavily(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {"query": query, "max_results": limit, "search_depth": "basic"}
-    days = {"day": 1, "week": 7, "month": 31, "year": 366}.get(opts.time_range)
+    days = _TIME_RANGE_DAYS.get(opts.time_range)
     if days:
         body["days"] = days
     if opts.include_domains:
@@ -669,32 +734,13 @@ async def perplexity(client, query, limit, key, opts: QueryOpts):
 
 
 async def serper(client, query, limit, key, opts: QueryOpts):
-    q = _scoped_query(query, opts)
-    body: dict[str, Any] = {"q": q, "num": limit}
-    tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
-    if tbs:
-        body["tbs"] = tbs
-    if opts.safesearch == "strict":
-        body["safe"] = "active"
-    r = await client.post("https://google.serper.dev/search",
-                          headers={"X-API-KEY": key}, json=body)
-    r.raise_for_status()
-    return _hits(r.json().get("organic"), "serper"), None
+    payload = await _serper_post(client, "search", query, limit, key, opts)
+    return _hits(payload.get("organic"), "serper"), None
 
 
 async def firecrawl(client, query, limit, key, opts: QueryOpts):
-    q = _scoped_query(query, opts)
-    body: dict[str, Any] = {"query": q, "limit": limit}
-    tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
-    if tbs:
-        body["tbs"] = tbs
-    # no key is a valid configuration today, and "Bearer " with an empty value is a
-    # protocol error rather than a 401, so the header has to be conditional
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    r = await client.post("https://api.firecrawl.dev/v2/search",
-                          headers=headers, json=body)
-    r.raise_for_status()
-    data = r.json().get("data") or []
+    payload = await _firecrawl_post(client, query, limit, key, opts)
+    data = payload.get("data") or []
     if isinstance(data, dict):
         data = data.get("web") or []
     return _hits(data, "firecrawl"), None
@@ -703,7 +749,7 @@ async def firecrawl(client, query, limit, key, opts: QueryOpts):
 # ------------------------------------------------------------ image adapters
 async def brave_images(client, query, limit, key, opts: QueryOpts):
     params: dict[str, Any] = {"q": _scoped_query(query, opts), "count": min(limit, 100)}
-    freshness = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}.get(opts.time_range)
+    freshness = _BRAVE_FRESHNESS.get(opts.time_range)
     if freshness:
         params["freshness"] = freshness
     # Brave's image endpoint rejects safesearch="moderate" with HTTP 422; only
@@ -734,17 +780,9 @@ async def brave_images(client, query, limit, key, opts: QueryOpts):
 
 
 async def serper_images(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"q": _scoped_query(query, opts), "num": min(limit, 100)}
-    tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
-    if tbs:
-        body["tbs"] = tbs
-    if opts.safesearch == "strict":
-        body["safe"] = "active"
-    r = await client.post("https://google.serper.dev/images",
-                          headers={"X-API-KEY": key}, json=body)
-    r.raise_for_status()
+    payload = await _serper_post(client, "images", query, min(limit, 100), key, opts)
     out: list[Hit] = []
-    for it in r.json().get("images") or []:
+    for it in payload.get("images") or []:
         if not isinstance(it, dict):
             continue
         h = _image_hit(
@@ -762,15 +800,8 @@ async def serper_images(client, query, limit, key, opts: QueryOpts):
 
 
 async def firecrawl_images(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"query": _scoped_query(query, opts), "sources": ["images"], "limit": min(limit, 50)}
-    tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
-    if tbs:
-        body["tbs"] = tbs
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    r = await client.post("https://api.firecrawl.dev/v2/search",
-                          headers=headers, json=body)
-    r.raise_for_status()
-    data = r.json().get("data") or {}
+    payload = await _firecrawl_post(client, query, min(limit, 50), key, opts, sources=["images"])
+    data = payload.get("data") or {}
     items = data.get("images") if isinstance(data, dict) else []
     out: list[Hit] = []
     for it in items or []:
@@ -812,7 +843,7 @@ async def exa_news(client, query, limit, key, opts: QueryOpts):
 
 async def brave_news(client, query, limit, key, opts: QueryOpts):
     params: dict[str, Any] = {"q": _scoped_query(query, opts), "count": min(limit, 20)}
-    freshness = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}.get(opts.time_range)
+    freshness = _BRAVE_FRESHNESS.get(opts.time_range)
     if freshness:
         params["freshness"] = freshness
     if opts.safesearch in ("off", "moderate", "strict"):
@@ -821,34 +852,19 @@ async def brave_news(client, query, limit, key, opts: QueryOpts):
                          headers={"X-Subscription-Token": key, "Accept": "application/json"},
                          params=params)
     r.raise_for_status()
-    out: list[Hit] = []
-    for it in r.json().get("results") or []:
-        if not isinstance(it, dict):
-            continue
-        url = str(it.get("url") or "").strip()
-        if not url.lower().startswith(_ALLOWED_SCHEMES):
-            continue
-        prof = it.get("profile") or {}
-        outlet = _clean(prof.get("name"), 80) if isinstance(prof, dict) else ""
-        title = _clean(it.get("title") or url, 200)
-        snippet = _strip_leading_title(_clean(it.get("description")), title)
-        out.append(Hit(
-            title=title,
-            url=url,
-            snippet=snippet,
-            engine="brave",
-            rank=len(out) + 1,
-            published=it.get("page_age") or it.get("age"),
-            source_name=outlet,
-        ))
-    return out, None
+    return _news_hits(
+        r.json().get("results"), "brave",
+        snippet_keys=("description",),
+        published_keys=("page_age", "age"),
+        source_fn=lambda it: it["profile"].get("name") if isinstance(it.get("profile"), dict) else "",
+    ), None
 
 
 async def tavily_news(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {
         "query": query, "topic": "news", "max_results": limit, "search_depth": "basic",
     }
-    days = {"day": 1, "week": 7, "month": 31, "year": 366}.get(opts.time_range)
+    days = _TIME_RANGE_DAYS.get(opts.time_range)
     if days:
         body["days"] = days
     if opts.include_domains:
@@ -862,64 +878,25 @@ async def tavily_news(client, query, limit, key, opts: QueryOpts):
 
 
 async def serper_news(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"q": _scoped_query(query, opts), "num": limit}
-    tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
-    if tbs:
-        body["tbs"] = tbs
-    if opts.safesearch == "strict":
-        body["safe"] = "active"
-    r = await client.post("https://google.serper.dev/news",
-                          headers={"X-API-KEY": key}, json=body)
-    r.raise_for_status()
-    out: list[Hit] = []
-    for it in r.json().get("news") or []:
-        if not isinstance(it, dict):
-            continue
-        url = str(it.get("link") or it.get("url") or "").strip()
-        if not url.lower().startswith(_ALLOWED_SCHEMES):
-            continue
-        title = _clean(it.get("title") or url, 200)
-        out.append(Hit(
-            title=title,
-            url=url,
-            snippet=_strip_leading_title(_clean(it.get("snippet")), title),
-            engine="serper",
-            rank=len(out) + 1,
-            published=it.get("date"),
-            source_name=_clean(it.get("source"), 80),
-        ))
-    return out, None
+    payload = await _serper_post(client, "news", query, limit, key, opts)
+    return _news_hits(
+        payload.get("news"), "serper",
+        url_keys=("link", "url"),
+        snippet_keys=("snippet",),
+        published_keys=("date",),
+        source_fn=lambda it: it.get("source"),
+    ), None
 
 
 async def firecrawl_news(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"query": _scoped_query(query, opts), "sources": ["news"], "limit": min(limit, 50)}
-    tbs = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}.get(opts.time_range)
-    if tbs:
-        body["tbs"] = tbs
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    r = await client.post("https://api.firecrawl.dev/v2/search",
-                          headers=headers, json=body)
-    r.raise_for_status()
-    data = r.json().get("data") or {}
+    payload = await _firecrawl_post(client, query, min(limit, 50), key, opts, sources=["news"])
+    data = payload.get("data") or {}
     items = data.get("news") if isinstance(data, dict) else []
-    out: list[Hit] = []
-    for it in items or []:
-        if not isinstance(it, dict):
-            continue
-        url = str(it.get("url") or "").strip()
-        if not url.lower().startswith(_ALLOWED_SCHEMES):
-            continue
-        title = _clean(it.get("title") or url, 200)
-        raw_snip = it.get("snippet") or it.get("description") or ""
-        out.append(Hit(
-            title=title,
-            url=url,
-            snippet=_strip_leading_title(_clean(raw_snip), title),
-            engine="firecrawl",
-            rank=len(out) + 1,
-            published=it.get("date"),
-        ))
-    return out, None
+    return _news_hits(
+        items, "firecrawl",
+        snippet_keys=("snippet", "description"),
+        published_keys=("date",),
+    ), None
 
 
 @dataclass(frozen=True)
