@@ -347,6 +347,149 @@ def test_thumb_proxy_blocks_redirect_to_loopback(env):
     asyncio.run(run())
 
 
+def test_thumb_proxy_aborts_non_raster_stream_early(env):
+    import asyncio
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    class CountingStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+            self.yielded = 0
+            self.closed = False
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                self.yielded += 1
+                yield chunk
+
+        async def aclose(self):
+            self.closed = True
+
+    async def run():
+        orig = tp._ensure_public_target
+
+        async def fake_check(u: str):
+            return
+
+        tp._ensure_public_target = fake_check
+        try:
+            for url, ctype, first in (
+                ("https://public.example/page.html", "text/html", b"<!doctype html><html><body>" + b"x" * 64),
+                ("https://public.example/icon.svg", "image/png", b"<svg xmlns='http://www.w3.org/2000/svg'>" + b" " * 64),
+            ):
+                stream = CountingStream([first, b"b" * 65536, b"c" * 65536, b"d" * 65536])
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda req, s=stream, ct=ctype: httpx.Response(
+                            200, headers={"Content-Type": ct}, stream=s
+                        )
+                    )
+                )
+                try:
+                    with pytest.raises(tp.ProxyError, match="unsupported media type"):
+                        await tp.fetch_thumbnail(url, client=client)
+                finally:
+                    await client.aclose()
+
+                assert stream.yielded == 1
+                assert stream.closed
+                assert url not in tp._LRU
+        finally:
+            tp._ensure_public_target = orig
+
+    asyncio.run(run())
+
+
+def test_thumb_proxy_accepts_split_chunks_and_short_raster_bodies(env):
+    import asyncio
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    class ChunkedStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    async def run():
+        orig = tp._ensure_public_target
+
+        async def fake_check(u: str):
+            return
+
+        tp._ensure_public_target = fake_check
+        try:
+            # Valid WebP split into small 4-byte chunks across the 12-byte magic header and 32-byte sniff threshold.
+            webp_payload = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 40
+            webp_chunks = [webp_payload[i:i + 4] for i in range(0, len(webp_payload), 4)]
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        headers={"Content-Type": "application/octet-stream"},
+                        stream=ChunkedStream(webp_chunks),
+                    )
+                )
+            )
+            try:
+                body, media_type = await tp.fetch_thumbnail("https://public.example/split.webp", client=client)
+                assert body == webp_payload
+                assert media_type == "image/webp"
+            finally:
+                await client.aclose()
+
+            # Valid raster image shorter than 32 bytes must succeed via the post-loop check.
+            short_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        headers={"Content-Type": "image/png"},
+                        stream=ChunkedStream([short_png[:4], short_png[4:]]),
+                    )
+                )
+            )
+            try:
+                body, media_type = await tp.fetch_thumbnail("https://public.example/tiny.png", client=client)
+                assert body == short_png
+                assert media_type == "image/png"
+            finally:
+                await client.aclose()
+
+            # Empty and short non-raster bodies (< 32 bytes) must still be rejected.
+            for url, chunks in (
+                ("https://public.example/empty.bin", []),
+                ("https://public.example/short.html", [b"<html>hi</html>"]),
+            ):
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda req, c=chunks: httpx.Response(
+                            200,
+                            headers={"Content-Type": "image/png"},
+                            stream=ChunkedStream(c),
+                        )
+                    )
+                )
+                try:
+                    with pytest.raises(tp.ProxyError, match="unsupported media type"):
+                        await tp.fetch_thumbnail(url, client=client)
+                finally:
+                    await client.aclose()
+        finally:
+            tp._ensure_public_target = orig
+
+    asyncio.run(run())
+
+
 def test_image_merge_dedupes_on_image_url_and_upgrades_thumbnail(env):
     providers = _fresh("providers")
     merge_mod = _fresh("merge")
