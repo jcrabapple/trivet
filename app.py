@@ -20,8 +20,9 @@ import secrets
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable
 from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
@@ -71,12 +72,14 @@ PUBLIC_PATHS = {"/healthz", "/favicon.svg", "/opensearch.xml", "/login", "/logou
 
 # Filled in by __main__ so request handling can tell a local development instance
 # apart from one exposed on an interface. Localhost is the only place where
-# running without credentials is defensible.
-BIND_HOST = os.environ.get("TRIVET_BIND_HOST", "127.0.0.1")
+# running without credentials is defensible. Defaults to "" so ASGI launches
+# fail closed unless credentials or an explicit loopback TRIVET_BIND_HOST are set.
+BIND_HOST = os.environ.get("TRIVET_BIND_HOST", "")
+_AUTH_CHECKED = False
 
 
 def _loopback(host: str) -> bool:
-    return host in ("127.0.0.1", "::1", "localhost", "")
+    return host in ("127.0.0.1", "::1", "localhost")
 
 
 def _check_auth_config(host: str) -> None:
@@ -91,15 +94,27 @@ def _check_auth_config(host: str) -> None:
             "credential pair would leave the instance open.")
     if not (AUTH_USER and AUTH_PASS):
         if not _loopback(host):
+            host_label = host.strip() or "<unspecified>"
             raise SystemExit(
-                f"Refusing to bind {host} with no credentials. Every search spends "
+                f"Refusing to bind {host_label} with no credentials. Every search spends "
                 "the operator's API budget. Set TRIVET_USER and TRIVET_PASS.")
         print("WARNING: authentication disabled, bound to loopback only",
               file=sys.stderr, flush=True)
 
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if not _AUTH_CHECKED:
+        try:
+            _check_auth_config(BIND_HOST)
+        except SystemExit as exc:
+            raise RuntimeError(str(exc)) from exc
+    yield
+
+
 from _version import __version__   # noqa: E402  (kept next to the app for brevity)
 
-app = FastAPI(title="trivet", version=__version__, docs_url="/api/docs")
+app = FastAPI(title="trivet", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
 
 
 def _refresh_datasets() -> None:
@@ -157,7 +172,7 @@ async def require_auth(request: Request, call_next):
     beacon should get a clean failure, not an HTML login page.
     """
     path = request.url.path
-    if not (AUTH_USER and AUTH_PASS) or path in PUBLIC_PATHS:
+    if not (AUTH_USER and AUTH_PASS) or path in PUBLIC_PATHS or path.startswith("/static/"):
         return await call_next(request)
     sess_user = auth.verify_token(_session(request))
     if sess_user is not None and hmac.compare_digest(sess_user, AUTH_USER):
@@ -190,14 +205,13 @@ async def require_auth(request: Request, call_next):
 async def security_headers(request: Request, call_next):
     """Registered after require_auth, so it also wraps redirects and 401s.
 
-    The page has one inline <style> and one inline <script> and loads nothing
-    external, so a strict policy costs nothing. `unsafe-inline` is required by the
-    inline beacon; frame-ancestors, base-uri and form-action still bite.
+    The page loads self-hosted content-hashed static CSS/JS plus small page-specific
+    inline styles and confirmation handlers, and loads nothing external.
     """
     response = await call_next(request)
     response.headers.setdefault(
         "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
         "base-uri 'none'; frame-ancestors 'none'")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -304,7 +318,7 @@ def _auth_enabled() -> bool:
 
 
 def _has_keyed_engine() -> bool:
-    return any(key_for(s, ENV) for s in SPECS)
+    return providers.has_configured_keys(ENV)
 
 
 def _is_authenticated_request(request: Request) -> bool:
@@ -405,7 +419,9 @@ def _local_csrf_enabled() -> bool:
 
 
 def _sign_local_csrf(nonce: str) -> str:
-    return hmac.new(_LOCAL_CSRF_SECRET, f"tv-csrf:{nonce}".encode(), "sha256").hexdigest()[:32]
+    sec = auth.session_secret()
+    key = (b"trivet-local-csrf:" + sec.encode()) if sec else _LOCAL_CSRF_SECRET
+    return hmac.new(key, f"tv-csrf:{nonce}".encode(), "sha256").hexdigest()[:32]
 
 
 def _issue_local_csrf() -> str:
@@ -808,49 +824,19 @@ def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
                         domain_affinity=domain_affinity)
 
 
-_IMAGE_REP_PENALTY = {"malware": 0.010, "spam": 0.006, "ads": 0.002, "suspicious": 0.002}
+_MEDIA_REP_PENALTY = {"malware": 0.010, "spam": 0.006, "ads": 0.002, "suspicious": 0.002}
 _MEDIA_USER_DELTA = {"pin": 0.020, "raise": 0.012, "lower": -0.012}
 
 
-def _order_images(merged: list, reps: dict | None = None,
-                  user_rules: dict[str, str] | None = None,
-                  parsed_query: query_parser.ParsedQuery | None = None,
-                  img_size: str = "") -> list:
-    """Rank image hits by RRF consensus, demoting flagged hosts and tiny icons."""
+def _order_media(merged: list, reps: dict | None = None,
+                 user_rules: dict[str, str] | None = None,
+                 parsed_query: query_parser.ParsedQuery | None = None,
+                 use_published: bool = False,
+                 hit_filter: Callable[[Any], bool] | None = None,
+                 score_delta: Callable[[Any], float] | None = None) -> list:
+    """Shared media ranking pipeline: rules, query filter, reputation, pin-first sort."""
     reps = reps or {}
     user_rules = user_rules or {}
-    scored = []
-    for h in merged:
-        matched = domains.match_rule(h.domain, user_rules)
-        act = matched[1] if matched else ""
-        if act == "block":
-            continue
-        if parsed_query is not None and not query_parser.matches_hit(
-                parsed_query, h.domain, h.url, h.title or "", h.snippet or ""):
-            continue
-        if img_size and not _img_size_ok(h, img_size):
-            continue
-        s = h.score
-        if act:
-            s += _MEDIA_USER_DELTA.get(act, 0.0)
-        rep = reps.get(h.domain)
-        if rep is not None and getattr(rep, "flagged", False):
-            if not (act in ("pin", "raise") and getattr(rep, "source", "") == "list"):
-                s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
-        if 0 < max(h.width, h.height) < 120:
-            s -= 0.004
-        scored.append((0 if act == "pin" else 1, s, h))
-    scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
-    return [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
-
-
-def _order_news(merged: list, reps: dict | None = None,
-                user_rules: dict[str, str] | None = None,
-                parsed_query: query_parser.ParsedQuery | None = None) -> list:
-    """Blend RRF consensus with a 36h half-life recency curve for news queries."""
-    reps = reps or {}
-    user_rules = user_rules or {}
-    now = time.time()
     scored = []
     for h in merged:
         matched = domains.match_rule(h.domain, user_rules)
@@ -859,20 +845,54 @@ def _order_news(merged: list, reps: dict | None = None,
             continue
         if parsed_query is not None and not query_parser.matches_hit(
                 parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
-                getattr(h, "published", None)):
+                getattr(h, "published", None) if use_published else None):
+            continue
+        if hit_filter is not None and not hit_filter(h):
             continue
         s = h.score
         if act:
             s += _MEDIA_USER_DELTA.get(act, 0.0)
-        age = parse_age_hours(h.published, now=now)
-        s += 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
         rep = reps.get(h.domain)
         if rep is not None and getattr(rep, "flagged", False):
             if not (act in ("pin", "raise") and getattr(rep, "source", "") == "list"):
-                s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
+                s -= _MEDIA_REP_PENALTY.get(rep.category, 0.002)
+        if score_delta is not None:
+            s += score_delta(h)
         scored.append((0 if act == "pin" else 1, s, h))
     scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
     return [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
+
+
+def _order_images(merged: list, reps: dict | None = None,
+                  user_rules: dict[str, str] | None = None,
+                  parsed_query: query_parser.ParsedQuery | None = None,
+                  img_size: str = "") -> list:
+    """Rank image hits by RRF consensus, demoting flagged hosts and tiny icons."""
+    hit_filter = (lambda h: _img_size_ok(h, img_size)) if img_size else None
+
+    def _tiny_icon_delta(h) -> float:
+        return -0.004 if 0 < max(h.width, h.height) < 120 else 0.0
+
+    return _order_media(
+        merged, reps, user_rules=user_rules, parsed_query=parsed_query,
+        use_published=False, hit_filter=hit_filter, score_delta=_tiny_icon_delta,
+    )
+
+
+def _order_news(merged: list, reps: dict | None = None,
+                user_rules: dict[str, str] | None = None,
+                parsed_query: query_parser.ParsedQuery | None = None) -> list:
+    """Blend RRF consensus with a 36h half-life recency curve for news queries."""
+    now = time.time()
+
+    def _recency_delta(h) -> float:
+        age = parse_age_hours(h.published, now=now)
+        return 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
+
+    return _order_media(
+        merged, reps, user_rules=user_rules, parsed_query=parsed_query,
+        use_published=True, score_delta=_recency_delta,
+    )
 
 
 def _rank_for_mode(mode: str, merged: list, query: str, ranker: str,
@@ -949,48 +969,58 @@ def _pref_flag(value: Any) -> bool:
     return value is True or value == 1 or value == "1"
 
 
-def _validate_restored_prefs(decoded: dict[str, Any], request: Request) -> dict[str, str]:
+def _validate_prefs(
+    raw: dict[str, Any],
+    request: Request,
+    *,
+    normalize_engines: bool = True,
+) -> dict[str, str]:
     valid_engines = {s.name for s in ENGINES}
-    raw_engines = decoded.get("engines", [])
+    raw_engines = raw.get("engines", [])
     if isinstance(raw_engines, str):
         raw_engines = raw_engines.split(",")
     chosen: list[str] = []
     if isinstance(raw_engines, list):
         for item in raw_engines:
-            name = str(item).strip()
-            if name in valid_engines and name not in chosen:
+            name = str(item).strip() if normalize_engines else str(item)
+            if name in valid_engines and (not normalize_engines or name not in chosen):
                 chosen.append(name)
-    theme = str(decoded.get("theme", ""))
-    ss = str(decoded.get("ss", "moderate"))
+    theme = str(raw.get("theme", ""))
+    ss = str(raw.get("ss", "moderate"))
     try:
-        per = int(decoded.get("per", 10))
+        per = int(raw.get("per", 10))
     except (TypeError, ValueError):
         per = 10
+    # A forged form or sync code cannot enable a provider whose key is absent.
     suggest_avail = _suggest_providers()
-    suggest_eng = str(decoded.get("suggest_engine", "auto"))
+    suggest_eng = str(raw.get("suggest_engine", "auto"))
     if suggest_eng not in ("auto", "local") + tuple(suggest_avail):
         suggest_eng = "auto"
-    suggest_on = _pref_flag(decoded.get("suggest")) and (bool(suggest_avail) or suggest_eng == "local")
+    suggest_on = _pref_flag(raw.get("suggest")) and (bool(suggest_avail) or suggest_eng == "local")
     answer_providers = {s.name for s in _answer_specs()}
-    answer_eng = str(decoded.get("answer_engine", ""))
+    answer_eng = str(raw.get("answer_engine", ""))
     if answer_eng not in answer_providers:
         answer_eng = _answer_engine(request)
-    answer_on = _pref_flag(decoded.get("answer")) and answer_eng in answer_providers
-    answer_auto_on = _pref_flag(decoded.get("answer_auto")) and answer_on
+    answer_on = _pref_flag(raw.get("answer")) and answer_eng in answer_providers
+    answer_auto_on = _pref_flag(raw.get("answer_auto")) and answer_on
     return {
         "engines": ",".join(chosen),
         "theme": theme if theme in ("light", "dark") else "",
         "ss": ss if ss in ("off", "moderate", "strict") else "moderate",
         "per": str(per if per in PER_CHOICES else 10),
-        "newtab": "1" if _pref_flag(decoded.get("newtab")) else "0",
+        "newtab": "1" if _pref_flag(raw.get("newtab")) else "0",
         "suggest": "1" if suggest_on else "0",
         "suggest_engine": suggest_eng,
         "answer": "1" if answer_on else "0",
         "answer_engine": answer_eng,
         "answer_auto": "1" if answer_auto_on else "0",
-        "deep": "always" if str(decoded.get("deep", "")) == "always" else "auto",
-        "affinity": "1" if _pref_flag(decoded.get("affinity")) else "0",
+        "deep": "always" if str(raw.get("deep", "")) == "always" else "auto",
+        "affinity": "1" if _pref_flag(raw.get("affinity")) else "0",
     }
+
+
+def _validate_restored_prefs(decoded: dict[str, Any], request: Request) -> dict[str, str]:
+    return _validate_prefs(decoded, request, normalize_engines=True)
 
 
 def _apply_prefs(resp: Response, request: Request, vals: dict[str, str]) -> None:
@@ -1321,78 +1351,48 @@ async def preferences_post(request: Request) -> Response:
     next_path = _safe_prefs_next(str(form.get("next", "")))
     if not next_path and q:
         next_path = f"/search?{urlencode({'q': q})}"
-    theme = str(form.get("theme", ""))
-    ss = str(form.get("ss", "moderate"))
-    try:
-        per = int(str(form.get("per", "10")))
-    except ValueError:
-        per = 10
     raw_engines = [str(x) for x in form.getlist("engines")]
     if len(raw_engines) == 1 and "," in raw_engines[0]:
         raw_engines = raw_engines[0].split(",")
-    valid = {s.name for s in ENGINES}
-    chosen = [e for e in raw_engines if e in valid]
     redirect_params = {"saved": "1"}
     if next_path:
         redirect_params["next"] = next_path
     resp = RedirectResponse(f"/preferences?{urlencode(redirect_params)}", status_code=303)
-    # A forged form cannot enable a provider whose key is absent.
-    suggest_avail = _suggest_providers()
-    suggest_eng = str(form.get("suggest_engine", "auto"))
-    if suggest_eng not in ("auto", "local") + tuple(suggest_avail):
-        suggest_eng = "auto"
-    suggest_on = str(form.get("suggest", "")) == "1" and (bool(suggest_avail) or suggest_eng == "local")
-    answer_providers = {s.name for s in _answer_specs()}
-    answer_engine = str(form.get("answer_engine", ""))
-    if answer_engine not in answer_providers:
-        answer_engine = _answer_engine(request)
-    answer_on = str(form.get("answer", "")) == "1" and answer_engine in answer_providers
-    answer_auto_on = str(form.get("answer_auto", "")) == "1" and answer_on
-    saved_vals = {
-        "engines": ",".join(chosen),
-        "theme": theme if theme in ("light", "dark") else "",
-        "ss": ss if ss in ("off", "moderate", "strict") else "moderate",
-        "per": str(per if per in PER_CHOICES else 10),
-        "newtab": "1" if form.get("newtab") else "0",
-        "suggest": "1" if suggest_on else "0",
-        "suggest_engine": suggest_eng,
-        "answer": "1" if answer_on else "0",
-        "answer_engine": answer_engine,
-        "answer_auto": "1" if answer_auto_on else "0",
-        "deep": "always" if str(form.get("deep", "")) == "always" else "auto",
-        "affinity": "1" if str(form.get("affinity", "")) == "1" else "0",
+    raw_form: dict[str, Any] = {
+        "engines": raw_engines,
+        "theme": form.get("theme", ""),
+        "ss": form.get("ss", "moderate"),
+        "per": form.get("per", "10"),
+        "newtab": bool(form.get("newtab")),
+        "suggest": form.get("suggest", ""),
+        "suggest_engine": form.get("suggest_engine", "auto"),
+        "answer": form.get("answer", ""),
+        "answer_engine": form.get("answer_engine", ""),
+        "answer_auto": form.get("answer_auto", ""),
+        "deep": form.get("deep", ""),
+        "affinity": form.get("affinity", ""),
     }
+    saved_vals = _validate_prefs(raw_form, request, normalize_engines=False)
     _apply_prefs(resp, request, saved_vals)
     return resp
 
 
 def _key_status() -> dict[str, dict[str, Any]]:
     """Combine SQLite metadata with effective active key sources (last 4 chars only)."""
-    db_status = secrets_store.status()
-    env, sources = load_env_with_sources()
-    combined: dict[str, dict[str, Any]] = {}
-    all_keys = {name for spec in SPECS for name in spec.env} | set(db_status)
-    for name in all_keys:
-        db_info = db_status.get(name)
-        val = env.get(name, "")
-        src = sources.get(name, "")
-        if val and src:
-            entry: dict[str, Any] = {
-                "last4": val[-4:],
-                "source": src,
-                "stored": db_info is not None,
-                "readable": db_info.get("readable", True) if db_info is not None else True,
-            }
-            if db_info is not None:
-                entry["updated_at"] = db_info["updated_at"]
-            combined[name] = entry
-        elif db_info is not None:
-            entry = dict(db_info)
-            entry["source"] = "saved"
-            entry["stored"] = True
-            entry["readable"] = db_info.get("readable", False)
-            combined[name] = entry
-    return combined
+    return providers.key_metadata()
+
+
+def _format_key_test_error(label: str, error: str | None) -> str:
+    err = (error or "").strip()
+    if err in ("HTTP 401", "HTTP 403"):
+        return f"{label} test failed: {err} — check API key."
+    if err == "HTTP 429":
+        return f"{label} test failed: HTTP 429 — rate limited, try again shortly."
+    if err == "timeout":
+        return f"{label} test failed: timed out — provider did not respond in time."
+    if err == "no key":
+        return f"{label} test failed: no API key configured."
+    return f"{label} test failed: {err or 'unknown error'}."
 
 
 @app.get("/settings/keys", response_class=HTMLResponse)
@@ -1410,7 +1410,20 @@ async def keys_get(
     elif saved:
         message = f"Saved {saved}. The engine is available now."
     elif removed:
-        message = f"Removed {removed} from saved keys."
+        _, active_sources = load_env_with_sources()
+        active_src = active_sources.get(removed, "")
+        if active_src == "env":
+            message = (
+                f"Removed {removed} from saved keys. "
+                "The environment variable key remains active."
+            )
+        elif active_src:
+            message = (
+                f"Removed {removed} from saved keys. "
+                f"A key from {active_src} remains active."
+            )
+        else:
+            message = f"Removed {removed} from saved keys."
         message_kind = "removed"
     elif error:
         message = error
@@ -1481,7 +1494,7 @@ async def keys_post(request: Request) -> Response:
                 msg = f"{spec.label}: OK ({res.ms}ms, {len(res.hits)} result{'s' if len(res.hits) != 1 else ''})"
                 return RedirectResponse("/settings/keys?tested=" + quote(msg), status_code=303)
             return RedirectResponse(
-                "/settings/keys?error=" + quote(f"{spec.label}: test failed ({res.error or 'unknown error'})"),
+                "/settings/keys?error=" + quote(_format_key_test_error(spec.label, res.error)),
                 status_code=303)
         if action == "delete":
             secrets_store.delete(key)
@@ -1601,6 +1614,38 @@ async def opensearch(request: Request) -> Response:
 @app.get("/favicon.svg")
 async def favicon() -> Response:
     return Response(render.FAVICON, media_type="image/svg+xml")
+
+
+STATIC_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    for raw in if_none_match.split(","):
+        tag = raw.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
+@app.get("/static/{name}")
+async def static_asset(name: str, request: Request) -> Response:
+    asset = render.STATIC_ASSETS.get(name)
+    if asset is None:
+        return Response("Not Found", status_code=404, media_type="text/plain")
+    body, media_type, etag = asset
+    headers = {
+        "Cache-Control": STATIC_CACHE_CONTROL,
+        "ETag": etag,
+    }
+    if _etag_matches(request.headers.get("if-none-match", ""), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type=media_type, headers=headers)
 
 
 @app.post("/domains/action")
@@ -1876,6 +1921,9 @@ async def debug_rank(
     if not q.strip():
         return HTMLResponse("<p style='font-family:system-ui;padding:2rem'>"
                             "Add ?q=your+query</p>")
+    if not _rate_ok(_session(request) or _client_ip(request)):
+        return HTMLResponse(render.rate_limited(_cookie(request, "theme")),
+                            status_code=429, headers={"Retry-After": "60"})
     chosen = _pick_engines(request, engines)
     active_capsule = capsules.get(capsule) if capsule else None
     use_aff = _affinity_enabled(request)
@@ -1996,10 +2044,10 @@ async def api_suggest(
         return JSONResponse({"ok": False, "error": "rate limited"},
                             status_code=429, headers={"Retry-After": "60"})
 
-    local = suggest.local_history(query, limit=4)
     pref = _cookie(request, "suggest_engine", "auto")
     if pref == "local":
         return _payload(suggest.local_history(query, limit=8), "private, max-age=30")
+    local = suggest.local_history(query, limit=4)
 
     primary = _suggest_engine(request)
     # Never silently fall back across vendors: "auto" stays on free DuckDuckGo
@@ -2226,5 +2274,6 @@ if __name__ == "__main__":
     else:
         globals()["BIND_HOST"] = args.host
         _check_auth_config(args.host)     # refuse to start open on a public interface
+        globals()["_AUTH_CHECKED"] = True
         import uvicorn
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

@@ -311,21 +311,25 @@ async def fetch_thumbnail(
                     if cl and cl.isdigit() and int(cl) > MAX_IMAGE_BYTES:
                         raise ProxyError("image exceeds size cap")
 
-                    chunks: list[bytes] = []
-                    total = 0
-                    async for chunk in resp.aiter_bytes():
-                        total += len(chunk)
-                        if total > MAX_IMAGE_BYTES:
-                            raise ProxyError("image exceeds size cap")
-                        chunks.append(chunk)
-                    body = b"".join(chunks)
                     content_type = resp.headers.get("content-type", "")
+                    buf = bytearray()
+                    media_type: str | None = None
+                    async for chunk in resp.aiter_bytes():
+                        if len(buf) + len(chunk) > MAX_IMAGE_BYTES:
+                            raise ProxyError("image exceeds size cap")
+                        buf.extend(chunk)
+                        if media_type is None and len(buf) >= 32:
+                            media_type = detect_raster_type(content_type, bytes(buf[:32]))
+                            if not media_type:
+                                raise ProxyError("unsupported media type")
             except httpx.HTTPError as exc:
                 raise ProxyError(type(exc).__name__) from exc
 
-            media_type = detect_raster_type(content_type, body[:32])
-            if not media_type:
-                raise ProxyError("unsupported media type")
+            if media_type is None:
+                media_type = detect_raster_type(content_type, bytes(buf[:32]))
+                if not media_type:
+                    raise ProxyError("unsupported media type")
+            body = bytes(buf)
             _cache_put(url, body, media_type)
             return body, media_type
 
