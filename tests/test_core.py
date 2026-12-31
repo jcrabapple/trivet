@@ -3298,3 +3298,60 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_debug_rank_enforces_shared_search_rate_limit(env, monkeypatch):
+    import base64
+    from providers import BY_NAME, EngineResult, Hit
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    calls = 0
+
+    async def fake_run(cli, spec, query, limit, env, timeout, opts, mode="web"):
+        nonlocal calls
+        calls += 1
+        return EngineResult("brave", ok=True, ms=10, hits=[
+            Hit("Example", "https://example.com/a", "test snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Empty queries do not consume search rate-limit quota.
+    for path in ("/debug/rank", "/debug/rank?q=", "/debug/rank?q=+%20"):
+        r_empty = client.get(path, headers=hdrs)
+        assert r_empty.status_code == 200
+        assert "Add ?q=your+query" in r_empty.text
+    assert app_mod._RECENT == {}
+    assert calls == 0
+
+    # Non-empty queries consume the shared search rate-limit bucket up to RATE_LIMIT.
+    for _ in range(app_mod.RATE_LIMIT):
+        r = client.get("/debug/rank?q=test&nocache=1", headers=hdrs)
+        assert r.status_code == 200
+
+    calls_at_limit = calls
+    assert calls_at_limit > 0
+
+    # Exceeding RATE_LIMIT returns 429 with Retry-After: 60 and does not call engines.
+    r_limited = client.get("/debug/rank?q=test&nocache=1", headers=hdrs)
+    assert r_limited.status_code == 429
+    assert r_limited.headers.get("retry-after") == "60"
+    assert "Too many searches" in r_limited.text
+    assert calls == calls_at_limit
+
+    # Bucket is shared with /api/search for the same caller.
+    r_api = client.get("/api/search?q=test", headers=hdrs)
+    assert r_api.status_code == 429
+    assert r_api.headers.get("retry-after") == "60"
+
+    # Empty query remains unthrottled even after the search bucket is exhausted.
+    r_empty_after = client.get("/debug/rank?q=", headers=hdrs)
+    assert r_empty_after.status_code == 200
+    assert "Add ?q=your+query" in r_empty_after.text
+

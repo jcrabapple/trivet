@@ -1875,6 +1875,9 @@ async def debug_rank(
     if not q.strip():
         return HTMLResponse("<p style='font-family:system-ui;padding:2rem'>"
                             "Add ?q=your+query</p>")
+    if not _rate_ok(_session(request) or _client_ip(request)):
+        return HTMLResponse(render.rate_limited(_cookie(request, "theme")),
+                            status_code=429, headers={"Retry-After": "60"})
     chosen = _pick_engines(request, engines)
     active_capsule = capsules.get(capsule) if capsule else None
     use_aff = _affinity_enabled(request)
