@@ -20,6 +20,7 @@ import secrets
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Annotated, Any
 from urllib.parse import quote, urlencode, urlsplit
@@ -71,12 +72,14 @@ PUBLIC_PATHS = {"/healthz", "/favicon.svg", "/opensearch.xml", "/login", "/logou
 
 # Filled in by __main__ so request handling can tell a local development instance
 # apart from one exposed on an interface. Localhost is the only place where
-# running without credentials is defensible.
-BIND_HOST = os.environ.get("TRIVET_BIND_HOST", "127.0.0.1")
+# running without credentials is defensible. Defaults to "" so ASGI launches
+# fail closed unless credentials or an explicit loopback TRIVET_BIND_HOST are set.
+BIND_HOST = os.environ.get("TRIVET_BIND_HOST", "")
+_AUTH_CHECKED = False
 
 
 def _loopback(host: str) -> bool:
-    return host in ("127.0.0.1", "::1", "localhost", "")
+    return host in ("127.0.0.1", "::1", "localhost")
 
 
 def _check_auth_config(host: str) -> None:
@@ -91,15 +94,27 @@ def _check_auth_config(host: str) -> None:
             "credential pair would leave the instance open.")
     if not (AUTH_USER and AUTH_PASS):
         if not _loopback(host):
+            host_label = host.strip() or "<unspecified>"
             raise SystemExit(
-                f"Refusing to bind {host} with no credentials. Every search spends "
+                f"Refusing to bind {host_label} with no credentials. Every search spends "
                 "the operator's API budget. Set TRIVET_USER and TRIVET_PASS.")
         print("WARNING: authentication disabled, bound to loopback only",
               file=sys.stderr, flush=True)
 
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if not _AUTH_CHECKED:
+        try:
+            _check_auth_config(BIND_HOST)
+        except SystemExit as exc:
+            raise RuntimeError(str(exc)) from exc
+    yield
+
+
 from _version import __version__   # noqa: E402  (kept next to the app for brevity)
 
-app = FastAPI(title="trivet", version=__version__, docs_url="/api/docs")
+app = FastAPI(title="trivet", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
 
 
 def _refresh_datasets() -> None:
@@ -1875,6 +1890,9 @@ async def debug_rank(
     if not q.strip():
         return HTMLResponse("<p style='font-family:system-ui;padding:2rem'>"
                             "Add ?q=your+query</p>")
+    if not _rate_ok(_session(request) or _client_ip(request)):
+        return HTMLResponse(render.rate_limited(_cookie(request, "theme")),
+                            status_code=429, headers={"Retry-After": "60"})
     chosen = _pick_engines(request, engines)
     active_capsule = capsules.get(capsule) if capsule else None
     use_aff = _affinity_enabled(request)
@@ -2225,5 +2243,6 @@ if __name__ == "__main__":
     else:
         globals()["BIND_HOST"] = args.host
         _check_auth_config(args.host)     # refuse to start open on a public interface
+        globals()["_AUTH_CHECKED"] = True
         import uvicorn
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

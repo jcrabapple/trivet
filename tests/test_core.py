@@ -100,6 +100,61 @@ def test_loopback_without_credentials_is_allowed(env):
     app._check_auth_config("127.0.0.1")      # no exception
 
 
+def test_empty_host_without_credentials_refuses(env):
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    app = _fresh("app")
+    with pytest.raises(SystemExit):
+        app._check_auth_config("")
+    with pytest.raises(SystemExit):
+        app._check_auth_config("   ")
+
+
+def test_asgi_lifespan_refuses_half_configured_credentials(env):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    app = _fresh("app")
+    with pytest.raises(RuntimeError, match="half-configured"):
+        with TestClient(app.app):
+            pass
+
+
+def test_asgi_lifespan_refuses_unauthenticated_without_bind_host(env):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.delenv("TRIVET_BIND_HOST", raising=False)
+    app = _fresh("app")
+    with pytest.raises(RuntimeError, match="Refusing to bind"):
+        with TestClient(app.app):
+            pass
+
+
+def test_asgi_lifespan_allows_explicit_loopback_and_authenticated(env, capsys):
+    from fastapi.testclient import TestClient
+
+    # Explicit loopback TRIVET_BIND_HOST without credentials starts with warning.
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    app = _fresh("app")
+    with TestClient(app.app) as client:
+        assert client.get("/healthz").status_code == 200
+    err = capsys.readouterr().err
+    assert err.count("authentication disabled, bound to loopback only") == 1
+
+    # Both credentials set without TRIVET_BIND_HOST starts cleanly.
+    env.setenv("TRIVET_USER", "admin")
+    env.setenv("TRIVET_PASS", "hunter2")
+    env.delenv("TRIVET_BIND_HOST", raising=False)
+    auth_app = _fresh("app")
+    with TestClient(auth_app.app) as client:
+        assert client.get("/healthz").status_code == 200
+
+
 # ------------------------------------------------------------------ url handling
 def test_safe_href_rejects_non_http_schemes(env):
     render = _fresh("render")
@@ -210,6 +265,96 @@ def test_session_secret_is_generated_and_persisted(env, tmp_path):
     assert first and len(first) > 20
     assert (tmp_path / "secret").stat().st_mode & 0o077 == 0
     assert auth.session_secret() == first        # stable across calls, survives restart
+
+
+def test_session_secret_caches_file_reads_by_path(env, tmp_path, monkeypatch):
+    import builtins
+    secret_a = tmp_path / "secret-a"
+    secret_b = tmp_path / "secret-b"
+    secret_a.write_text("file-secret-alpha\n")
+    secret_b.write_text("file-secret-beta\n")
+
+    env.delenv("TRIVET_SESSION_SECRET")
+    env.delenv("TRIVET_SESSION_SECRET_FILE", raising=False)
+    auth = _fresh("auth")
+    monkeypatch.setattr(auth, "SECRET_FILE", str(secret_a))
+
+    opens: list[str] = []
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+
+    # First read hits disk once; subsequent reads for the same path use the cache
+    assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+    for _ in range(10):
+        assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+
+    # Runtime TRIVET_SESSION_SECRET override bypasses the cache immediately
+    env.setenv("TRIVET_SESSION_SECRET", "env-override-secret")
+    assert auth.session_secret() == "env-override-secret"
+    assert opens == [str(secret_a)]
+
+    # Unsetting the env override returns to the cached file secret without re-reading disk
+    env.delenv("TRIVET_SESSION_SECRET")
+    assert auth.session_secret() == "file-secret-alpha"
+    assert opens == [str(secret_a)]
+
+    # Monkeypatching auth.SECRET_FILE to a new path misses the cache and loads the new file
+    monkeypatch.setattr(auth, "SECRET_FILE", str(secret_b))
+    assert auth.session_secret() == "file-secret-beta"
+    assert opens == [str(secret_a), str(secret_b)]
+    assert auth.session_secret() == "file-secret-beta"
+    assert opens == [str(secret_a), str(secret_b)]
+
+
+def test_session_secret_caches_generated_and_readonly_fallback(env, tmp_path, monkeypatch):
+    import builtins
+    secret_path = tmp_path / "generated-secret"
+    env.delenv("TRIVET_SESSION_SECRET")
+    env.setenv("TRIVET_SESSION_SECRET_FILE", str(secret_path))
+    auth = _fresh("auth")
+
+    generated = auth.session_secret()
+    assert generated and secret_path.read_text() == generated
+
+    opens: list[str] = []
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    for _ in range(10):
+        assert auth.session_secret() == generated
+    assert opens == []
+
+    # Read-only disk fallback also caches in memory so subsequent calls avoid disk probes
+    auth_ro = _fresh("auth")
+    env.setenv("TRIVET_SESSION_SECRET_FILE", str(tmp_path / "unwritable" / "secret"))
+
+    def failing_open(file, *args, **kwargs):
+        opens.append(os.fspath(file))
+        raise OSError("read-only")
+
+    def failing_os_open(path, *args, **kwargs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    monkeypatch.setattr(os, "open", failing_os_open)
+
+    ro_secret = auth_ro.session_secret()
+    assert ro_secret and len(ro_secret) > 20
+    after_first = len(opens)
+    for _ in range(10):
+        assert auth_ro.session_secret() == ro_secret
+    assert len(opens) == after_first
 
 
 # ------------------------------------------------------------- report an issue
@@ -343,6 +488,149 @@ def test_thumb_proxy_blocks_redirect_to_loopback(env):
         finally:
             tp._ensure_public_target = orig
             await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_thumb_proxy_aborts_non_raster_stream_early(env):
+    import asyncio
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    class CountingStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+            self.yielded = 0
+            self.closed = False
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                self.yielded += 1
+                yield chunk
+
+        async def aclose(self):
+            self.closed = True
+
+    async def run():
+        orig = tp._ensure_public_target
+
+        async def fake_check(u: str):
+            return
+
+        tp._ensure_public_target = fake_check
+        try:
+            for url, ctype, first in (
+                ("https://public.example/page.html", "text/html", b"<!doctype html><html><body>" + b"x" * 64),
+                ("https://public.example/icon.svg", "image/png", b"<svg xmlns='http://www.w3.org/2000/svg'>" + b" " * 64),
+            ):
+                stream = CountingStream([first, b"b" * 65536, b"c" * 65536, b"d" * 65536])
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda req, s=stream, ct=ctype: httpx.Response(
+                            200, headers={"Content-Type": ct}, stream=s
+                        )
+                    )
+                )
+                try:
+                    with pytest.raises(tp.ProxyError, match="unsupported media type"):
+                        await tp.fetch_thumbnail(url, client=client)
+                finally:
+                    await client.aclose()
+
+                assert stream.yielded == 1
+                assert stream.closed
+                assert url not in tp._LRU
+        finally:
+            tp._ensure_public_target = orig
+
+    asyncio.run(run())
+
+
+def test_thumb_proxy_accepts_split_chunks_and_short_raster_bodies(env):
+    import asyncio
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    class ChunkedStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    async def run():
+        orig = tp._ensure_public_target
+
+        async def fake_check(u: str):
+            return
+
+        tp._ensure_public_target = fake_check
+        try:
+            # Valid WebP split into small 4-byte chunks across the 12-byte magic header and 32-byte sniff threshold.
+            webp_payload = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 40
+            webp_chunks = [webp_payload[i:i + 4] for i in range(0, len(webp_payload), 4)]
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        headers={"Content-Type": "application/octet-stream"},
+                        stream=ChunkedStream(webp_chunks),
+                    )
+                )
+            )
+            try:
+                body, media_type = await tp.fetch_thumbnail("https://public.example/split.webp", client=client)
+                assert body == webp_payload
+                assert media_type == "image/webp"
+            finally:
+                await client.aclose()
+
+            # Valid raster image shorter than 32 bytes must succeed via the post-loop check.
+            short_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        headers={"Content-Type": "image/png"},
+                        stream=ChunkedStream([short_png[:4], short_png[4:]]),
+                    )
+                )
+            )
+            try:
+                body, media_type = await tp.fetch_thumbnail("https://public.example/tiny.png", client=client)
+                assert body == short_png
+                assert media_type == "image/png"
+            finally:
+                await client.aclose()
+
+            # Empty and short non-raster bodies (< 32 bytes) must still be rejected.
+            for url, chunks in (
+                ("https://public.example/empty.bin", []),
+                ("https://public.example/short.html", [b"<html>hi</html>"]),
+            ):
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda req, c=chunks: httpx.Response(
+                            200,
+                            headers={"Content-Type": "image/png"},
+                            stream=ChunkedStream(c),
+                        )
+                    )
+                )
+                try:
+                    with pytest.raises(tp.ProxyError, match="unsupported media type"):
+                        await tp.fetch_thumbnail(url, client=client)
+                finally:
+                    await client.aclose()
+        finally:
+            tp._ensure_public_target = orig
 
     asyncio.run(run())
 
@@ -2682,6 +2970,7 @@ def test_security_fixes_dotenv_basic_throttling_keys_csrf_and_thumb_magic(env, t
     # 5. /settings/keys works on unauthenticated loopback using _form_csrf.
     env.delenv("TRIVET_USER")
     env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
     local_app = _fresh("app")
     local_client = _SyncASGIClient(local_app.app)
     kpage = local_client.get("/settings/keys")
@@ -2994,6 +3283,7 @@ def test_pr5_local_csrf_same_origin_key_sources_and_banners(env, tmp_path, monke
 
     env.delenv("TRIVET_USER")
     env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
     env.setenv("SERPER_API_KEY", "serper-env-12345")
     prov = _fresh("providers")
     env_map, sources = prov.load_env_with_sources()
@@ -3298,3 +3588,59 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_debug_rank_enforces_shared_search_rate_limit(env, monkeypatch):
+    import base64
+    from providers import BY_NAME, EngineResult, Hit
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    calls = 0
+
+    async def fake_run(cli, spec, query, limit, env, timeout, opts, mode="web"):
+        nonlocal calls
+        calls += 1
+        return EngineResult("brave", ok=True, ms=10, hits=[
+            Hit("Example", "https://example.com/a", "test snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Empty queries do not consume search rate-limit quota.
+    for path in ("/debug/rank", "/debug/rank?q=", "/debug/rank?q=+%20"):
+        r_empty = client.get(path, headers=hdrs)
+        assert r_empty.status_code == 200
+        assert "Add ?q=your+query" in r_empty.text
+    assert app_mod._RECENT == {}
+    assert calls == 0
+
+    # Non-empty queries consume the shared search rate-limit bucket up to RATE_LIMIT.
+    for _ in range(app_mod.RATE_LIMIT):
+        r = client.get("/debug/rank?q=test&nocache=1", headers=hdrs)
+        assert r.status_code == 200
+
+    calls_at_limit = calls
+    assert calls_at_limit > 0
+
+    # Exceeding RATE_LIMIT returns 429 with Retry-After: 60 and does not call engines.
+    r_limited = client.get("/debug/rank?q=test&nocache=1", headers=hdrs)
+    assert r_limited.status_code == 429
+    assert r_limited.headers.get("retry-after") == "60"
+    assert "Too many searches" in r_limited.text
+    assert calls == calls_at_limit
+
+    # Bucket is shared with /api/search for the same caller.
+    r_api = client.get("/api/search?q=test", headers=hdrs)
+    assert r_api.status_code == 429
+    assert r_api.headers.get("retry-after") == "60"
+
+    # Empty query remains unthrottled even after the search bucket is exhausted.
+    r_empty_after = client.get("/debug/rank?q=", headers=hdrs)
+    assert r_empty_after.status_code == 200
+    assert "Add ?q=your+query" in r_empty_after.text

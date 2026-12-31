@@ -31,6 +31,7 @@ FAILURE_WINDOW = 15 * 60
 SECRET_FILE = os.path.expanduser(
     os.environ.get("TRIVET_SESSION_SECRET_FILE", "~/.config/trivet/session-secret"))
 _MEM_SECRET: str = ""
+_SECRET_CACHE: tuple[tuple[str, ...], str] | None = None
 
 
 def _secret_candidates() -> list[str]:
@@ -52,20 +53,26 @@ def session_secret() -> str:
     `~/.config/trivet/session-secret` (0600) — falling back to `~/.cache/trivet/session-secret`
     under read-only home directories, and memoized in memory if neither path is writable.
     """
-    global _MEM_SECRET
+    global _MEM_SECRET, _SECRET_CACHE
     configured = os.environ.get("TRIVET_SESSION_SECRET", "").strip()
     if configured:
         return configured
     candidates = _secret_candidates()
+    cache_key = tuple(candidates)
+    cached = _SECRET_CACHE
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
     for path in candidates:
         try:
             with open(path) as fh:
                 existing = fh.read().strip()
                 if existing:
+                    _SECRET_CACHE = (cache_key, existing)
                     return existing
         except OSError:
             continue
     if _MEM_SECRET:
+        _SECRET_CACHE = (cache_key, _MEM_SECRET)
         return _MEM_SECRET
     generated = secrets.token_urlsafe(48)
     for path in candidates:
@@ -78,10 +85,12 @@ def session_secret() -> str:
                 fh.write(generated)
             print(f"WARNING: no TRIVET_SESSION_SECRET set; generated one at {path}",
                   file=__import__("sys").stderr, flush=True)
+            _SECRET_CACHE = (cache_key, generated)
             return generated
         except OSError:
             continue
     _MEM_SECRET = generated
+    _SECRET_CACHE = (cache_key, generated)
     return generated
 
 
