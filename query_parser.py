@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import domains
+import hosts
 import providers
 
 _TLD_SUFFIX_RE = re.compile(r"^\.[a-z]{2,15}(?:\.[a-z]{2,10})?$")
@@ -235,21 +236,6 @@ def _host_matches(host: str, target: str) -> bool:
     return host == target or host.endswith("." + target)
 
 
-def _clean_host(host: str, url: str = "") -> str:
-    h = (host or "").strip().lower()
-    if not h and url:
-        try:
-            h = (urlsplit(url).hostname or "").lower()
-        except ValueError:
-            h = ""
-    else:
-        if "@" in h:
-            h = h.rsplit("@", 1)[-1]
-        h = h.split(":")[0]
-    h = h.rstrip(".")
-    return h[4:] if h.startswith("www.") else h
-
-
 def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
                 title: str = "", snippet: str = "",
                 published: str | None = None,
@@ -257,7 +243,7 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
     """Enforce parsed site:, -site:, -term, exact phrase, and date bounds locally."""
     if parsed is None or not parsed.has_operators:
         return True
-    h = _clean_host(host, url)
+    h = hosts.clean_host(host, url)
     if parsed.include_domains and not any(_host_matches(h, d) for d in parsed.include_domains):
         return False
     if parsed.include_paths and url:

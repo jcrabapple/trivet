@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import db
+import hosts
 
 VALID_ACTIONS = ("block", "lower", "raise", "pin")
 ACTION_LABELS = {
@@ -97,8 +98,7 @@ def normalize_domain(raw: str, *, allow_paths: bool = True) -> str:
     while host.startswith("*."):
         had_wildcard = True
         host = host[2:]
-    if host.startswith("www.") and host.count(".") >= 2:
-        host = host[4:]
+    host = hosts.strip_www(host, preserve_two_label=True)
     if not host or len(host) > 253 or not _HOST_RE.match(host):
         return ""
     labels = host.split(".")
@@ -113,9 +113,7 @@ def match_rule(host: str, rules: dict[str, str]) -> tuple[str, str] | None:
     """Return (matched_domain, action) for host or its nearest parent domain."""
     if not host or not rules:
         return None
-    h = host.strip().lower().split("@")[-1].split(":")[0].rstrip(".")
-    if h.startswith("www."):
-        h = h[4:]
+    h = hosts.normalize_host(host)
     parts = h.split(".")
     for i in range(len(parts) - 1):
         cand = ".".join(parts[i:])

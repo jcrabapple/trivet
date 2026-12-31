@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import hosts
 from providers import EngineResult, Hit
 
 TRACKING_PREFIXES = ("utm_", "mc_", "hs_", "pk_", "oly_", "vero_",
@@ -26,11 +27,7 @@ DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 def host_of(url: str) -> str:
     """Normalized hostname without scheme, userinfo, port, trailing dot, or www."""
-    try:
-        host = (urlsplit((url or "").strip()).hostname or "").lower().rstrip(".")
-    except ValueError:
-        return ""
-    return host[4:] if host.startswith("www.") else host
+    return hosts.host_of(url)
 
 
 def canonical_url(url: str) -> str:
@@ -40,9 +37,7 @@ def canonical_url(url: str) -> str:
         port = parts.port
     except ValueError:
         return url.strip()
-    host = (parts.hostname or "").lower().rstrip(".")
-    if host.startswith("www."):
-        host = host[4:]
+    host = hosts.normalize_host(parts.hostname or "", strip_port=False)
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     if port and DEFAULT_PORTS.get(parts.scheme.lower()) != str(port):
