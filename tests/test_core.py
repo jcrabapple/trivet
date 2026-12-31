@@ -3298,3 +3298,118 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_recent_prefixes_covering_index_plan_and_semantics(env):
+    import sqlite3
+
+    db_mod = _fresh("db")
+    db_mod.reset_init_cache()
+    db_file = db_mod.db_path()
+
+    # Simulate a pre-existing DB created before idx_queries_query_created existed.
+    conn = sqlite3.connect(db_file)
+    conn.execute("""
+        CREATE TABLE queries (
+            key        TEXT PRIMARY KEY,
+            query      TEXT NOT NULL,
+            payload    TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )""")
+    conn.execute("CREATE INDEX idx_created ON queries(created_at)")
+    conn.commit()
+    conn.close()
+
+    cache_mod = _fresh("cache")
+
+    # Opening via cache._connect() must auto-create the covering index.
+    with cache_mod._connect() as c:
+        indexes = {
+            r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='queries'"
+            ).fetchall()
+        }
+        assert "idx_queries_query_created" in indexes
+
+        plan_rows = [
+            r[3] for r in c.execute(
+                "EXPLAIN QUERY PLAN SELECT query, MAX(created_at) AS ts FROM queries "
+                "WHERE query COLLATE NOCASE > ? AND query COLLATE NOCASE <= ? "
+                "GROUP BY query COLLATE NOCASE ORDER BY ts DESC LIMIT ?",
+                ("pyth", "pyth\U0010ffff", 8),
+            ).fetchall()
+        ]
+        plan_text = " | ".join(plan_rows)
+        assert "SEARCH queries USING COVERING INDEX idx_queries_query_created" in plan_text
+        assert "SCAN queries" not in plan_text
+        assert "USE TEMP B-TREE FOR GROUP BY" not in plan_text
+
+        # Seed mixed-case, duplicate-recency, exact-match, and special-character rows.
+        rows = [
+            ("k_exact_lo", "python", "{}", 500.0),
+            ("k_exact_hi", "PYTHON", "{}", 600.0),
+            ("k_old", "Python Docs", "{}", 100.0),
+            ("k_mid", "python asyncio", "{}", 200.0),
+            ("k_new_dup", "python docs", "{}", 300.0),
+            ("k_other", "pythoo unrelated", "{}", 400.0),
+            ("k_at_ok", "a@example.com", "{}", 100.0),
+            ("k_at_bracket", "a[bracket]", "{}", 200.0),
+            ("k_at_alpha", "aAlpha", "{}", 300.0),
+            ("k_pct_ok", "100% pure", "{}", 100.0),
+            ("k_pct_wild", "1000 miles", "{}", 200.0),
+            ("k_us_ok", "foo_bar", "{}", 100.0),
+            ("k_us_wild", "fooa", "{}", 200.0),
+            ("k_bs_ok", "c:\\users\\me", "{}", 100.0),
+            ("k_bs_no", "c:users", "{}", 200.0),
+        ]
+        c.executemany(
+            "INSERT INTO queries (key, query, payload, created_at) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+
+    # Exact matches (any case) excluded; grouped case-insensitively and ordered by MAX(created_at) DESC.
+    py_res = cache_mod.recent_prefixes("PYTHON", limit=5)
+    assert [q.lower() for q in py_res] == ["python docs", "python asyncio"]
+
+    # Special characters are matched literally without wildcard expansion or NOCASE range leaks.
+    assert cache_mod.recent_prefixes("a@", limit=5) == ["a@example.com"]
+    assert cache_mod.recent_prefixes("100%", limit=5) == ["100% pure"]
+    assert cache_mod.recent_prefixes("foo_", limit=5) == ["foo_bar"]
+    assert cache_mod.recent_prefixes("c:\\", limit=5) == ["c:\\users\\me"]
+    assert cache_mod.recent_prefixes("p", limit=5) == []
+
+
+def test_api_suggest_local_mode_scans_once_and_returns_up_to_eight(env, monkeypatch):
+    import base64
+
+    db_mod = _fresh("db")
+    db_mod.reset_init_cache()
+    cache_mod = _fresh("cache")
+    with cache_mod._connect() as c:
+        c.executemany(
+            "INSERT INTO queries (key, query, payload, created_at) VALUES (?, ?, ?, ?)",
+            [(f"k{i}", f"rust async topic {i}", "{}", 100.0 + i) for i in range(10)],
+        )
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    calls: list[tuple[str, int]] = []
+    real_recent = app_mod.suggest.cache.recent_prefixes
+
+    def spy_recent(prefix: str, limit: int = 5) -> list[str]:
+        calls.append((prefix, limit))
+        return real_recent(prefix, limit=limit)
+
+    monkeypatch.setattr(app_mod.suggest.cache, "recent_prefixes", spy_recent)
+
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+    client.cookies.set("tv_suggest_engine", "local")
+    resp = client.get("/api/suggest?q=rust+as", headers=hdrs)
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "private, max-age=30"
+    suggestions = resp.json()["suggestions"]
+    assert len(suggestions) == 8
+    assert suggestions[0] == "rust async topic 9"
+    assert calls == [("rust as", 8)]
+

@@ -1995,10 +1995,10 @@ async def api_suggest(
         return JSONResponse({"ok": False, "error": "rate limited"},
                             status_code=429, headers={"Retry-After": "60"})
 
-    local = suggest.local_history(query, limit=4)
     pref = _cookie(request, "suggest_engine", "auto")
     if pref == "local":
         return _payload(suggest.local_history(query, limit=8), "private, max-age=30")
+    local = suggest.local_history(query, limit=4)
 
     primary = _suggest_engine(request)
     # Never silently fall back across vendors: "auto" stays on free DuckDuckGo
