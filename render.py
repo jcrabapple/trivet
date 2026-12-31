@@ -1235,6 +1235,16 @@ def _tabs(q: str, time_range: str, ss: str, mode: str = "web",
             f'</nav>')
 
 
+_BRAND = (
+    '<a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true">'
+    '<path d="M96 112H416L384 160H128Z"/>'
+    '<path d="M128 160H176L164 400H120Z"/>'
+    '<path d="M232 160H280L276 400H236Z"/>'
+    '<path d="M336 160H384L392 400H348Z"/>'
+    '</svg>trivet</a>'
+)
+
+
 def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
          suggest: bool = False, has_keys: bool = True) -> str:
     off = len(configured) - len(enabled)
@@ -1250,7 +1260,7 @@ def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
         if enabled and not has_keys else ""
     )
     body = f"""<div class="wrap"><div class="home">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
+  {_BRAND}
   <div class="tag">A search engine over agentic indexes.</div>
   {_search_form("", suggest=suggest)}
   <div class="engines">{engines_block}</div>
@@ -1296,6 +1306,15 @@ def _nav(current: str = "", auth_enabled: bool = False,
     if auth_enabled:
         links.append('<a href="/logout">Log out</a>')
     return f'<nav class="nav" aria-label="Primary">{"".join(links)}</nav>'
+
+
+def _top_header(current: str = "", auth_enabled: bool = False,
+                q: str = "", suggest: bool = False) -> str:
+    return f"""<header class="top"><div class="wrap inner">
+  {_BRAND}
+  {_search_form(q, suggest=suggest)}
+  {_nav(current, auth_enabled)}
+</div></header>"""
 
 
 def _settings_tabs(active: str) -> str:
@@ -1351,6 +1370,28 @@ def _highlight_snippet(snippet: str, query: str) -> str:
     return "".join(out)
 
 
+def _search_url(q: str, engines_on: set[str], time_range: str, ss: str, per: int,
+                mode: str = "web", *, page: int | None = None,
+                capsule: str = "", img_size: str = "",
+                web_override: bool = False, personalized: bool = True,
+                **overrides: object) -> str:
+    params: dict[str, object] = {
+        "q": q,
+        "tab": mode if mode in ("images", "news") else "",
+        "capsule": capsule if mode == "web" else "",
+        "size": img_size if mode == "images" else "",
+        "page": page,
+        "engines": ",".join(sorted(engines_on)),
+        "time": time_range,
+        "ss": ss,
+        "per": per,
+        "web": 1 if web_override else "",
+        "personalized": "0" if not personalized else "",
+    }
+    params.update(overrides)
+    return "/search?" + urlencode({k: v for k, v in params.items() if v})
+
+
 def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
              time_range: str, ss: str, per: int, mode: str = "web",
              capsule=None, all_capsules: list | None = None,
@@ -1361,20 +1402,14 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
     time_map = dict(TIME_LABELS)
 
     def base(**over):
-        params: dict[str, object] = {
-            "q": q,
-            "tab": mode if mode in ("images", "news") else "",
-            "capsule": cap_slug if mode == "web" else "",
-            "size": img_size if mode == "images" else "",
-            "engines": ",".join(sorted(engines_on)),
-            "time": time_range,
-            "ss": ss,
-            "per": per,
-            "web": 1 if web_override else "",
-            "personalized": "0" if not personalized else "",
+        kw: dict[str, object] = {
+            "capsule": cap_slug,
+            "img_size": img_size,
+            "web_override": web_override,
+            "personalized": personalized,
         }
-        params.update(over)
-        return "/search?" + urlencode({k: v for k, v in params.items() if v})
+        kw.update(over)
+        return _search_url(q, engines_on, time_range, ss, per, mode, **kw)
 
     dropdowns: list[str] = []
 
@@ -1505,7 +1540,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
 
     pers_html = ""
     if show_personalized:
-        pers_href = base(personalized="" if not personalized else "0")
+        pers_href = base(personalized=not personalized)
         pers_cls = "pers-toggle on" if personalized else "pers-toggle is-off"
         pers_pressed = "true" if personalized else "false"
         pers_label = "Personalized" if personalized else "Personalized: Off"
@@ -1624,6 +1659,14 @@ def _domain_menu(domain: str, user_rule: str = "", csrf: str = "",
             f'<div class="dmenu">{"".join(parts)}</div></details>')
 
 
+def _provenance_labels(hit_engines: list[str] | set[str] | tuple[str, ...],
+                       engines: dict[str, Spec]) -> list[str]:
+    """Return known engine display labels in stable Spec order."""
+    order = {s.name: i for i, s in enumerate(engines.values())}
+    return [engines[e].label for e in sorted(hit_engines, key=lambda n: order.get(n, 99))
+            if e in engines]
+
+
 def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
             rep=None, new_tab: bool = False, mode: str = "web",
             user_rule: str = "", matched_domain: str = "", csrf: str = "",
@@ -1640,9 +1683,7 @@ def _result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
     else:
         src_lead = f'<span class="dom">{escape(hit.domain)}</span>'
     # stable badge order (Spec order), so the same page always renders the same way
-    order = {s.name: i for i, s in enumerate(engines.values())}
-    names = [engines[e].label for e in sorted(hit.engines, key=lambda n: order.get(n, 99))
-             if e in engines]
+    names = _provenance_labels(hit.engines, engines)
     provenance = (f'<div class="prov">Found by {escape(" · ".join(names))}</div>'
                   if names else "")
     # Same page, different query string: that is a URL variant, not a reprint, and
@@ -1678,9 +1719,7 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
     if not src:
         return ""
     preview_src = thumb_proxy.proxy_path(hit.image_url or hit.thumb_url) or src
-    order = {s.name: i for i, s in enumerate(engines.values())}
-    names = [engines[e].label for e in sorted(hit.engines, key=lambda n: order.get(n, 99))
-             if e in engines]
+    names = _provenance_labels(hit.engines, engines)
     eng_txt = " · ".join(names)
     prov = "Found by " + eng_txt if eng_txt else ""
     agree = (f'<span class="iagree" title="{escape(prov)}">{len(names)}×</span>'
@@ -2048,11 +2087,13 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     ok = [r for r in results if r.ok]
 
     refresh_url = (
-        _page_url(q, page, engines_on, time_range, ss, per, mode, cap_slug,
-                  img_size, web_override, personalized=personalized) + "&nocache=1"
+        _search_url(q, engines_on, time_range, ss, per, mode, page=page,
+                    capsule=cap_slug, img_size=img_size,
+                    web_override=web_override, personalized=personalized) + "&nocache=1"
     )
-    unpers_url = _page_url(q, 1, engines_on, time_range, ss, per, mode, cap_slug,
-                           img_size, web_override, personalized=False)
+    unpers_url = _search_url(q, engines_on, time_range, ss, per, mode, page=1,
+                             capsule=cap_slug, img_size=img_size,
+                             web_override=web_override, personalized=False)
     fail_box = _error_banner(failed, by_name, refresh_url)
 
     noun = "engine" if len(ok) == 1 else "engines"
@@ -2092,8 +2133,9 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 
     reps = reps or {}
     user_rules = user_rules or {}
-    next_url = current_url or _page_url(q, page, engines_on, time_range, ss, per, mode,
-                                        cap_slug, img_size, web_override, personalized=personalized)
+    next_url = current_url or _search_url(q, engines_on, time_range, ss, per, mode,
+                                          page=page, capsule=cap_slug, img_size=img_size,
+                                          web_override=web_override, personalized=personalized)
     prefs_href = f"/preferences?{urlencode({'next': next_url})}" if next_url else "/preferences"
     all_engine_names = {s.name for s in all_engines}
     total_pages = max(1, math.ceil(total_unique / max(1, per)))
@@ -2104,10 +2146,10 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             matched_rule = domains.match_rule(h.domain, user_rules) if personalized else None
             matched_dom = matched_rule[0] if matched_rule else ""
             rule_act = matched_rule[1] if matched_rule else ""
-            more_url = _page_url(_site_query(q, h.domain), 1, engines_on, time_range, ss, per,
-                                 mode, "", personalized=personalized)
-            excl_url = _page_url(_site_query(q, h.domain, exclude=True), 1, engines_on, time_range,
-                                 ss, per, mode, "", personalized=personalized)
+            more_url = _search_url(_site_query(q, h.domain), engines_on, time_range, ss, per,
+                                   mode, page=1, personalized=personalized)
+            excl_url = _search_url(_site_query(q, h.domain, exclude=True), engines_on, time_range,
+                                   ss, per, mode, page=1, personalized=personalized)
             img_tiles.append(_image_result(
                 h, by_name, reps.get(h.domain), new_tab,
                 user_rule=rule_act, matched_domain=matched_dom, csrf=csrf,
@@ -2121,10 +2163,10 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             matched_rule = domains.match_rule(h.domain, user_rules) if personalized else None
             matched_dom = matched_rule[0] if matched_rule else ""
             rule_act = matched_rule[1] if matched_rule else ""
-            more_url = _page_url(_site_query(q, h.domain), 1, engines_on, time_range, ss, per,
-                                 mode, "", personalized=personalized)
-            excl_url = _page_url(_site_query(q, h.domain, exclude=True), 1, engines_on, time_range,
-                                 ss, per, mode, "", personalized=personalized)
+            more_url = _search_url(_site_query(q, h.domain), engines_on, time_range, ss, per,
+                                   mode, page=1, personalized=personalized)
+            excl_url = _search_url(_site_query(q, h.domain, exclude=True), engines_on, time_range,
+                                   ss, per, mode, page=1, personalized=personalized)
             indie_badge = ""
             if capsule and getattr(capsule, "kind", "") == "indie":
                 is_ver, in_ds = capsules.is_indie_hit(h.domain, h.url)
@@ -2155,20 +2197,21 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                          f'<a href="/settings/keys">API key settings</a></div></div>')
         elif page > 1:
             back_page = min(page - 1, total_pages)
-            back_url = _page_url(q, back_page, engines_on, time_range, ss, per, mode,
-                                 cap_slug, img_size, web_override, personalized=personalized)
+            back_url = _search_url(q, engines_on, time_range, ss, per, mode,
+                                   page=back_page, capsule=cap_slug, img_size=img_size,
+                                   web_override=web_override, personalized=personalized)
             actions = [f'<a class="primary" href="{escape(back_url)}">Back to page {back_page}</a>']
             if capsule and mode == "web":
-                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, "", personalized=personalized))}">Search all web</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, personalized=personalized))}">Search all web</a>')
             if mode == "images" and img_size:
-                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, "", "", web_override, personalized=personalized))}">All sizes</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, web_override=web_override, personalized=personalized))}">All sizes</a>')
             if time_range != "any":
-                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, "any", ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Any time</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, "any", ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">Any time</a>')
             if all_engine_names - engines_on:
-                actions.append(f'<a href="{escape(_page_url(q, 1, all_engine_names, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">All engines</a>')
+                actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">All engines</a>')
             if blocked_count > 0 and personalized:
                 actions.append(f'<a href="{escape(unpers_url)}">Show unpersonalized</a>')
-            actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized) + "&nocache=1")}">Refresh results</a>')
+            actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized) + "&nocache=1")}">Refresh results</a>')
             in_cap = f' in <b>{escape(capsule.name)}</b>' if (capsule and mode == "web") else ""
             hint = (f"You are past page {total_pages} of {total_pages}."
                     if total_unique > 0 else "Try returning to page 1 or broadening your filters.")
@@ -2176,7 +2219,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                          f'<p class="none-hint">{hint}</p>'
                          f'<div class="none-actions">{"".join(actions)}</div></div>')
         elif capsule and mode == "web":
-            all_web_url = _page_url(q, 1, engines_on, time_range, ss, per, mode, "", personalized=personalized)
+            all_web_url = _search_url(q, engines_on, time_range, ss, per, mode, page=1, personalized=personalized)
             extra_note = ""
             if getattr(capsule, "kind", "") == "indie" and smallweb_size == 0:
                 extra_note = " The Indie Web directory has not finished downloading yet."
@@ -2185,9 +2228,9 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                 actions.append(f'<a href="{escape(unpers_url)}">Show unpersonalized</a>')
                 actions.append('<a href="/settings/domains">Domain rules</a>')
             if time_range != "any":
-                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, "any", ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Any time</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, "any", ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">Any time</a>')
             if all_engine_names - engines_on:
-                actions.append(f'<a href="{escape(_page_url(q, 1, all_engine_names, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">All engines</a>')
+                actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">All engines</a>')
             actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
             body_hits = (f'<div class="none"><p class="none-title">No results for <b>{escape(q)}</b> in <b>{escape(capsule.name)}</b>.</p>'
                          f'{f"<p class=none-hint>{extra_note.strip()}</p>" if extra_note else ""}'
@@ -2201,11 +2244,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         else:
             actions = []
             if mode == "images" and img_size:
-                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, time_range, ss, per, mode, "", "", web_override, personalized=personalized))}">All sizes</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, web_override=web_override, personalized=personalized))}">All sizes</a>')
             if time_range != "any":
-                actions.append(f'<a href="{escape(_page_url(q, 1, engines_on, "any", ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Any time</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, "any", ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">Any time</a>')
             if all_engine_names - engines_on:
-                actions.append(f'<a href="{escape(_page_url(q, 1, all_engine_names, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">All engines</a>')
+                actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">All engines</a>')
             actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
             body_hits = (f'<div class="none"><p class="none-title">No {kind} for <b>{escape(q)}</b>.</p>'
                          f'<p class="none-hint">Try fewer words, a wider time range, or more engines.</p>'
@@ -2218,24 +2261,24 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         if page > 1:
             prev_page = min(page - 1, total_pages)
             prev_link = (f'<a class="side" rel="prev" href="'
-                         f'{escape(_page_url(q, prev_page, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">← Previous</a>')
+                         f'{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=prev_page, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">← Previous</a>')
         start_p = max(1, min(page, total_pages) - 2)
         end_p = min(total_pages, page + 2)
         for p in range(start_p, end_p + 1):
             if p == page:
                 nums.append(f'<span class="cur">{p}</span>')
             else:
-                nums.append(f'<a href="{escape(_page_url(q, p, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">{p}</a>')
+                nums.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=p, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">{p}</a>')
         if page < total_pages:
             next_link = (f'<a class="side" rel="next" href="'
-                         f'{escape(_page_url(q, page + 1, engines_on, time_range, ss, per, mode, cap_slug, img_size, web_override, personalized=personalized))}">Next →</a>')
+                         f'{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=page + 1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">Next →</a>')
     pages = ([prev_link or '<span class="side gap"></span>'],
              [f'<span class="nums">{"".join(nums)}</span>',
               f'<span class="pos">page {page} / {total_pages}</span>'],
              [next_link or '<span class="side gap"></span>'])
 
     web_fallback_url = (
-        _page_url(q, 1, engines_on, time_range, ss, per, mode, "", personalized=personalized) + "&web=1"
+        _search_url(q, engines_on, time_range, ss, per, mode, page=1, personalized=personalized) + "&web=1"
         if instant_only else ""
     )
     instant_html = _instant_card(instant_answer, web_url=web_fallback_url)
@@ -2270,8 +2313,9 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             reduced = _strip_operator(q, k, v)
             rm_html = ""
             if reduced and reduced != q:
-                rm_href = _page_url(reduced, 1, engines_on, time_range, ss, per, mode,
-                                    cap_slug, img_size, web_override, personalized=personalized)
+                rm_href = _search_url(reduced, engines_on, time_range, ss, per, mode,
+                                      page=1, capsule=cap_slug, img_size=img_size,
+                                      web_override=web_override, personalized=personalized)
                 rm_html = f'<a class="oprm" href="{escape(rm_href)}" aria-label="Remove {escape(k)} filter" title="Remove filter">×</a>'
             chip_bits.append(f'<span class="opchip"><span>{escape(k)}:</span><b>{escape(v)}</b>{rm_html}</span>')
         if chip_bits:
@@ -2283,8 +2327,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     if nocache:
         qa_api_params["nocache"] = 1
     qa_api_url = "/api/answer?" + urlencode(qa_api_params)
-    qa_fallback_url = (_page_url(q, page, engines_on, time_range, ss, per, mode,
-                                 cap_slug, personalized=personalized) + "&answer=1")
+    qa_fallback_url = (_search_url(q, engines_on, time_range, ss, per, mode,
+                                   page=page, capsule=cap_slug, personalized=personalized) + "&answer=1")
     if nocache:
         qa_fallback_url += "&nocache=1"
 
@@ -2331,7 +2375,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     top_err = f'<div class="errbox" role="alert">{escape(error)}</div>' if error else ""
 
     body = f"""<header class="top has-tabs"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
+  {_BRAND}
   {_search_form(q, mode, suggest=suggest, capsule=cap_slug,
                 time_range=time_range, ss=ss, engines_on=engines_on,
                 per=per, img_size=img_size, personalized=personalized)}
@@ -2372,7 +2416,7 @@ def _safe_href(url: str) -> str:
 
 def rate_limited(theme: str = "") -> str:
     body = f"""<div class="wrap"><div class="home" style="padding-top:18vh">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
+  {_BRAND}
   <div class="tag">Too many searches. Wait a minute and try again.</div>
   <p style="color:var(--muted);font-size:13px;max-width:420px;margin:14px auto 0">
   Every query spends real money against a paid API, so the instance limits how
@@ -2392,32 +2436,13 @@ def _human_age(seconds: float) -> str:
     return f"{int(seconds // 86400)}d"
 
 
-def _page_url(q, page, engines_on, time_range, ss, per, mode: str = "web",
-              capsule: str = "", img_size: str = "", web_override: bool = False,
-              personalized: bool = True) -> str:
-    params: dict[str, object] = {
-        "q": q,
-        "tab": mode if mode in ("images", "news") else "",
-        "capsule": capsule if mode == "web" else "",
-        "size": img_size if mode == "images" and img_size else "",
-        "page": page,
-        "engines": ",".join(sorted(engines_on)),
-        "time": time_range,
-        "ss": ss,
-        "per": per,
-        "web": 1 if web_override else "",
-        "personalized": "0" if not personalized else "",
-    }
-    return "/search?" + urlencode({k: v for k, v in params.items() if v})
-
-
 def login(next_path: str = "/", error: str = "", theme: str = "",
           session_days: int = 90) -> str:
     err = (f'<p class="err">{escape(error)}</p>' if error else "")
     days = max(1, int(session_days))
     day_label = "1 day" if days == 1 else f"{days} days"
     body = f"""<div class="wrap"><div class="home" style="padding-top:14vh">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
+  {_BRAND}
   <div class="tag">Sign in to search.</div>
   <form class="search login" method="post" action="/login" style="max-width:420px;margin:0 auto">
     <input type="hidden" name="next" value="{escape(next_path)}">
@@ -2642,11 +2667,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
 
     other = 168 if hours <= 24 else 24
     other_label = "7 days" if hours <= 24 else "24 hours"
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form("", suggest=suggest)}
-  {_nav("/stats", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/stats", auth_enabled, suggest=suggest)}
 <div class="wrap"><div class="prefs" style="max-width:860px">
   <div class="stabs"><span class="cur">Engine speed &amp; spend</span><a href="/stats/feedback">Feedback &amp; eval</a></div>
   <h1>Engine speed · {window}</h1>
@@ -2775,11 +2796,7 @@ def feedback_page(totals: dict[str, int], positions: list[dict],
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
     aff_state = "enabled" if affinity_on else "off (opt-in)"
 
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form("", suggest=suggest)}
-  {_nav("/stats/feedback", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/stats/feedback", auth_enabled, suggest=suggest)}
 <div class="wrap"><div class="prefs" style="max-width:860px">
   <div class="stabs"><a href="/stats">Engine speed &amp; spend</a><span class="cur">Feedback &amp; eval</span></div>
   <h1>Click feedback &amp; eval loop</h1>
@@ -2902,11 +2919,7 @@ def rank_debug(q: str, ranked: list, rrf: list, cfg: dict, cached: bool,
       <button type="submit">Save to eval</button>
     </div>
   </form>"""
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form(q, suggest=suggest)}
-  {_nav("/debug/rank", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/debug/rank", auth_enabled, q=q, suggest=suggest)}
 <div class="wrap" style="max-width:1220px">
   <h1 style="font-size:19px;margin:22px 0 6px">Ranking: <b>{escape(q)}</b></h1>
   <p style="color:var(--muted);font-size:13px;margin:0 0 14px">
@@ -3084,11 +3097,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   </fieldset>""" if prefs_hash else ""
 
     next_input = f'<input type="hidden" name="next" value="{escape(next_path)}">' if next_path else ""
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form(q, suggest=suggest and (suggest_any or suggest_engine == "local"))}
-  {_nav("/preferences", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/preferences", auth_enabled, q=q, suggest=suggest and (suggest_any or suggest_engine == "local"))}
 <div class="wrap"><div class="prefs">
   {_settings_tabs("preferences")}
   <h1>Preferences</h1>
@@ -3289,11 +3298,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
             msg = f'<p class="ok-msg" role="status">{escape(message)}</p>'
     else:
         msg = ""
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form("", suggest=suggest)}
-  {_nav("/settings/keys", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/settings/keys", auth_enabled, suggest=suggest)}
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("keys")}
   <h1>API keys</h1>
@@ -3400,11 +3405,7 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
     msg_html = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
 
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form("", suggest=suggest)}
-  {_nav("/settings/domains", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/settings/domains", auth_enabled, suggest=suggest)}
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("domains")}
   <h1>Personal domains</h1>
@@ -3576,11 +3577,7 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
     msg_html = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
 
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form("", suggest=suggest)}
-  {_nav("/settings/capsules", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/settings/capsules", auth_enabled, suggest=suggest)}
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("capsules")}
   <h1>Capsules</h1>
@@ -3711,11 +3708,7 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
     msg_html = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
 
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form("", suggest=suggest)}
-  {_nav("/settings/bangs", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/settings/bangs", auth_enabled, suggest=suggest)}
 <div class="wrap"><div class="prefs" style="max-width:760px">
   {_settings_tabs("bangs")}
   <h1>Custom bangs</h1>
@@ -3811,11 +3804,7 @@ def about(engines: list[Spec], theme: str = "", suggest: bool = False,
         f"<tr><td><b>{escape(s.label)}</b></td><td>{escape(s.blurb)}</td>"
         f"<td>{escape(caps(s))}</td></tr>"
         for s in engines)
-    body = f"""<header class="top"><div class="wrap inner">
-  <a class="brand" href="/"><svg class="mk" viewBox="0 0 512 512" aria-hidden="true"><path d="M96 112H416L384 160H128Z"/><path d="M128 160H176L164 400H120Z"/><path d="M232 160H280L276 400H236Z"/><path d="M336 160H384L392 400H348Z"/></svg>trivet</a>
-  {_search_form("", suggest=suggest)}
-  {_nav("/about", auth_enabled)}
-</div></header>
+    body = f"""{_top_header("/about", auth_enabled, suggest=suggest)}
 <div class="wrap"><div class="prefs">
   <h1>About <span class="sub" style="font-size:12px">{escape(VERSION)}</span></h1>
   <p>A search engine for humans. Each query fans out to independent search

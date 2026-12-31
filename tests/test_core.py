@@ -3298,3 +3298,56 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_render_shared_helpers():
+    import render
+    from providers import BY_NAME
+
+    # _top_header: brand markup, search form state, active nav link, and optional logout
+    hdr = render._top_header("/stats", auth_enabled=False, q="rust", suggest=True)
+    assert hdr.startswith('<header class="top"><div class="wrap inner">')
+    assert hdr.endswith("</div></header>")
+    assert render._BRAND in hdr
+    assert 'value="rust"' in hdr
+    assert 'data-suggest="1"' in hdr
+    assert '<a class="on" aria-current="page" href="/stats">Engine stats</a>' in hdr
+    assert "/logout" not in hdr
+
+    hdr_auth = render._top_header("/preferences", auth_enabled=True, q="", suggest=False)
+    assert '<a class="on" aria-current="page" href="/preferences">Preferences</a>' in hdr_auth
+    assert '<a href="/logout">Log out</a>' in hdr_auth
+    assert 'data-suggest="1"' not in hdr_auth
+
+    # _provenance_labels: stable Spec order and unknown engine filtering
+    specs = list(BY_NAME.values())[:3]
+    engines = {s.name: s for s in specs}
+    labels = render._provenance_labels([specs[2].name, "missing_engine", specs[0].name], engines)
+    assert labels == [specs[0].label, specs[2].label]
+    assert render._provenance_labels(["unknown_only"], engines) == []
+    assert render._provenance_labels([], engines) == []
+
+    # _search_url: parameter ordering, truthy filtering, mode-gating, and overrides
+    url_web = render._search_url(
+        "python", {"exa", "brave"}, "week", "moderate", 10, "web",
+        page=2, capsule="indie", img_size="large", web_override=True, personalized=False,
+    )
+    assert url_web == (
+        "/search?q=python&capsule=indie&page=2&engines=brave%2Cexa"
+        "&time=week&ss=moderate&per=10&web=1&personalized=0"
+    )
+
+    # Falsy page is omitted; images mode includes tab & size and drops capsule
+    url_img = render._search_url(
+        "cats", {"brave"}, "any", "strict", 24, "images",
+        page=None, capsule="indie", img_size="wide",
+    )
+    assert url_img == "/search?q=cats&tab=images&size=wide&engines=brave&time=any&ss=strict&per=24"
+
+    # Overrides can replace values, drop keys with falsy values, and append extra params
+    url_over = render._search_url(
+        "cats", {"brave"}, "day", "moderate", 10, "web",
+        page=0, capsule="indie", time="", engines="exa", nocache=1,
+    )
+    assert url_over == "/search?q=cats&capsule=indie&engines=exa&ss=moderate&per=10&nocache=1"
+
