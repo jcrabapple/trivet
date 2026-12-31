@@ -3298,3 +3298,59 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_serp_keyboard_navigation_and_help_overlay(env):
+    from merge import MergedHit
+    from providers import BY_NAME
+
+    render = _fresh("render")
+    hits = [
+        MergedHit(title="First Result", url="https://first.example/a",
+                  snippet="Alpha snippet", engines=["brave"], score=1.0, best_rank=1),
+        MergedHit(title="Second Result", url="https://second.example/b",
+                  snippet="Beta snippet", engines=["exa"], score=0.9, best_rank=2),
+    ]
+    html = render.results_page(
+        q="android browser", hits=hits, page=1, per=10, total_unique=2, elapsed=0.05,
+        results=[], engines_on={"brave", "exa"},
+        all_engines=[BY_NAME["brave"], BY_NAME["exa"]],
+        time_range="any", ss="moderate", mode="web", new_tab=True,
+    )
+
+    # Highlight styles for both web and image result cards
+    assert "article.res.kb-active{" in html
+    assert "figure.ires.kb-active{" in html
+    assert ".kb-help{" in html
+    assert ".kb-help[hidden]{display:none}" in html
+
+    # Shared editable-element guard and modifier key guard
+    assert "const isEditable = (el) =>" in html
+    assert "tag === 'INPUT'" in html
+    assert "tag === 'TEXTAREA'" in html
+    assert "tag === 'SELECT'" in html
+    assert "el.isContentEditable" in html
+    assert "if (e.ctrlKey || e.metaKey || e.altKey) return;" in html
+
+    # SERP navigation, opening, click beacon, new_tab support, and scrolling
+    assert "article.res, figure.ires" in html
+    assert "e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp'" in html
+    assert "scrollIntoView({block: 'nearest'})" in html
+    assert "e.key === 'Enter' || e.key === 't' || e.key === 'o'" in html
+    assert "sendClick(cur);" in html
+    assert "e.shiftKey || cur.target === '_blank'" in html
+    assert "window.open(cur.href, '_blank', 'noopener')" in html
+    assert "card.querySelector('h2 a') || card.querySelector('.ititle')" in html
+    assert 'target="_blank"' in html
+
+    # Help overlay markup (hidden by default for zero-JS baseline)
+    assert '<aside id="kb-help" class="kb-help" role="dialog" aria-label="Keyboard shortcuts" hidden>' in html
+    assert '<kbd class="kbd">j</kbd>' in html
+    assert '<kbd class="kbd">k</kbd>' in html
+    assert '<kbd class="kbd">Enter</kbd>' in html
+    assert '<kbd class="kbd">Shift</kbd>' in html
+    assert '<kbd class="kbd">t</kbd>' in html
+    assert '<kbd class="kbd">?</kbd>' in html
+    assert '<kbd class="kbd">Esc</kbd>' in html
+    assert "Press Esc to close" in html
+

@@ -223,10 +223,12 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   padding:6px 12px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}
 .fdd-foot a{padding:4px 6px;font-size:12px;color:var(--muted)}
 .fdd-foot a:hover{color:var(--fg);background:transparent}
-article.res{padding:17px 0 18px;border-bottom:1px solid var(--line);transition:background .1s}
+article.res{padding:17px 0 18px;border-bottom:1px solid var(--line);transition:background .1s,box-shadow .1s}
 article.res:last-of-type{border-bottom:0}
-article.res.kb-cur{background:color-mix(in srgb,var(--accent) 6%,transparent);
-  box-shadow:inset 3px 0 0 var(--accent);margin:0 -10px;padding-left:10px;padding-right:10px;border-radius:8px}
+article.res.kb-active{position:relative;z-index:1;background:color-mix(in srgb,var(--accent) 7%,transparent);
+  box-shadow:0 0 0 2px var(--accent),inset 3px 0 0 var(--accent);border-bottom-color:transparent;
+  margin:4px -12px;padding:15px 12px 16px;border-radius:10px}
+article.res.kb-active h2 a:focus,figure.ires.kb-active .ititle:focus{outline:none}
 mark.hl{background:transparent;color:var(--fg);font-weight:600}
 dialog.ipreview{border:1px solid var(--line);border-radius:14px;padding:14px;max-width:min(820px,94vw);
   max-height:90vh;background:var(--bg);color:var(--fg);box-shadow:0 20px 60px rgba(0,0,0,.38)}
@@ -391,7 +393,9 @@ article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1
 .dupes{font-size:11.5px;color:var(--muted);margin-top:6px}
 .igrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));
   gap:16px 14px;margin:12px 0 8px}
-.ires{margin:0;min-width:0;display:flex;flex-direction:column;gap:6px}
+.ires{margin:0;min-width:0;display:flex;flex-direction:column;gap:6px;border-radius:10px;transition:background .1s,box-shadow .1s}
+figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,var(--accent) 8%,transparent);
+  box-shadow:0 0 0 2px var(--accent);margin:-5px;padding:5px;border-radius:12px}
 .ithumb{position:relative;display:block;aspect-ratio:4/3;border-radius:10px;
   overflow:hidden;background:var(--chip);border:1px solid var(--line)}
 .ithumb img{width:100%;height:100%;object-fit:cover;display:block;
@@ -484,6 +488,7 @@ footer a{color:var(--muted)}
   .fdd-menu{left:0;right:0;min-width:0;max-width:none;top:calc(100% - 2px)}
   .fdd-menu a,.fdd-check{min-height:38px}
   article.res{padding:15px 0 16px}
+  article.res.kb-active{margin:3px -8px;padding:13px 8px 14px}
   article.res h2{font-size:18px;line-height:1.3}
   article.res p{font-size:14px;
     overflow:hidden}
@@ -517,6 +522,25 @@ footer a{color:var(--muted)}
   padding:10px 18px;font-weight:600;cursor:pointer}
 .kbd{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;
   padding:0 5px;margin-left:8px}
+.kb-help{position:fixed;right:20px;bottom:20px;z-index:90;width:296px;max-width:calc(100vw - 28px);
+  background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:12px;
+  padding:14px 16px;box-shadow:0 12px 32px rgba(0,0,0,.18);font-size:12.5px;line-height:1.4}
+.kb-help[hidden]{display:none}
+.kb-help-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding-bottom:8px;margin-bottom:10px;border-bottom:1px solid var(--line)}
+.kb-help-head h3{margin:0;font-size:12.5px;font-weight:600;color:var(--fg)}
+.kb-help-close{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;
+  border:0;border-radius:5px;background:transparent;color:var(--muted);font-size:15px;line-height:1;cursor:pointer}
+.kb-help-close:hover{background:var(--chip);color:var(--fg)}
+.kb-help dl{margin:0;display:flex;flex-direction:column;gap:7px}
+.kb-help .kb-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.kb-help dt{color:var(--muted);font-size:12px}
+.kb-help dd{margin:0;display:flex;align-items:center;gap:4px;color:var(--muted);font-size:11px;white-space:nowrap}
+.kb-help .kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;
+  padding:0 6px;margin-left:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:11px;font-weight:500;line-height:1;color:var(--fg);background:var(--chip);
+  border:1px solid var(--line);border-bottom-width:2px;border-radius:5px}
+.kb-help-foot{margin:10px 0 0;padding-top:8px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
 """
 
 
@@ -772,6 +796,22 @@ def layout(title: str, body: str, theme: str = "", impression_id: str = "") -> s
       href="/opensearch.xml">
 <style>{CSS}</style></head>
 <body data-imp="{escape(impression_id)}">{body}
+<aside id="kb-help" class="kb-help" role="dialog" aria-label="Keyboard shortcuts" hidden>
+  <div class="kb-help-head">
+    <h3>Keyboard shortcuts</h3>
+    <button type="button" id="kb-help-close" class="kb-help-close" aria-label="Close keyboard shortcuts">&times;</button>
+  </div>
+  <dl>
+    <div class="kb-row"><dt>Next result</dt><dd><kbd class="kbd">j</kbd><kbd class="kbd">&darr;</kbd></dd></div>
+    <div class="kb-row"><dt>Previous result</dt><dd><kbd class="kbd">k</kbd><kbd class="kbd">&uarr;</kbd></dd></div>
+    <div class="kb-row"><dt>Open result</dt><dd><kbd class="kbd">Enter</kbd></dd></div>
+    <div class="kb-row"><dt>Open in new tab</dt><dd><kbd class="kbd">Shift</kbd><span>+</span><kbd class="kbd">Enter</kbd><span>/</span><kbd class="kbd">t</kbd></dd></div>
+    <div class="kb-row"><dt>Focus search</dt><dd><kbd class="kbd">/</kbd></dd></div>
+    <div class="kb-row"><dt>Toggle shortcuts</dt><dd><kbd class="kbd">?</kbd></dd></div>
+    <div class="kb-row"><dt>Close or clear</dt><dd><kbd class="kbd">Esc</kbd></dd></div>
+  </dl>
+  <p class="kb-help-foot">Press Esc to close</p>
+</aside>
 <script>{AUTOSUGGEST_JS}</script>
 <script>
 // click beacon: send before navigation so the click is attributed to this
@@ -789,48 +829,82 @@ const sendClick = (el) => {{
 const resultLink = (e) => (e.target.closest && e.target.closest('article.res h2 a'));
 document.addEventListener('click', e => sendClick(resultLink(e)), true);
 document.addEventListener('auxclick', e => sendClick(resultLink(e)), true);
-addEventListener('keydown',e=>{{
-  if(document.querySelector('dialog[open]')) return;
-  const active=document.activeElement;
-  const tag=(active&&active.tagName)||'';
-  const typing=tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||(active&&active.isContentEditable);
-  const interactive=tag==='A'||tag==='BUTTON'||tag==='SUMMARY'||(active&&active.getAttribute&&active.getAttribute('role')==='button');
-  if(e.key==='/'&&!typing){{
-    const i=document.querySelector('input[type=search]'); if(i){{e.preventDefault();i.focus();i.select();}}
+const isEditable = (el) => {{
+  if (!el) return false;
+  const tag = el.tagName || '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+}};
+const kbHelp = document.getElementById('kb-help');
+const kbHelpClose = document.getElementById('kb-help-close');
+if (kbHelpClose && kbHelp) kbHelpClose.addEventListener('click', () => {{ kbHelp.hidden = true; }});
+const kbCardLink = (card) => card && (card.querySelector('h2 a') || card.querySelector('.ititle'));
+const clearKbActive = () => {{
+  const cur = document.querySelector('article.res.kb-active, figure.ires.kb-active');
+  if (!cur) return false;
+  cur.classList.remove('kb-active');
+  cur.removeAttribute('aria-selected');
+  const link = kbCardLink(cur);
+  if (link && document.activeElement === link) link.blur();
+  return true;
+}};
+addEventListener('keydown', e => {{
+  if (document.querySelector('dialog[open]')) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const active = document.activeElement;
+  const tag = (active && active.tagName) || '';
+  const typing = isEditable(e.target) || isEditable(active);
+  const interactive = tag === 'A' || tag === 'BUTTON' || tag === 'SUMMARY' || (active && active.getAttribute && active.getAttribute('role') === 'button');
+  if (e.key === 'Escape') {{
+    document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d => d.open = false);
+    if (kbHelp && !kbHelp.hidden) {{ kbHelp.hidden = true; return; }}
+    if (clearKbActive()) return;
+    const i = document.querySelector('input[type=search]');
+    if (i) i.blur();
+    return;
   }}
-  if(e.key==='Escape'){{
-    const i=document.querySelector('input[type=search]'); if(i) i.blur();
-    document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>d.open=false);
-  }}
-  if(typing||e.metaKey||e.ctrlKey||e.altKey) return;
-  if(e.key==='j'||e.key==='k'){{
-    const cards=[...document.querySelectorAll('article.res')];
-    if(!cards.length) return;
+  if (typing) return;
+  if (e.key === '/') {{
+    const i = document.querySelector('input[type=search]');
+    if (i) {{ e.preventDefault(); i.focus(); i.select(); }}
+  }} else if (e.key === '?') {{
+    if (kbHelp) {{ e.preventDefault(); kbHelp.hidden = !kbHelp.hidden; }}
+  }} else if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') {{
+    const cards = [...document.querySelectorAll('article.res, figure.ires')];
+    if (!cards.length) return;
     e.preventDefault();
-    let idx=cards.findIndex(c=>c.classList.contains('kb-cur'));
-    if(idx>=0) cards[idx].classList.remove('kb-cur');
-    idx=e.key==='j'?(idx+1)%cards.length:(idx<=0?cards.length-1:idx-1);
-    cards[idx].classList.add('kb-cur');
-    const link=cards[idx].querySelector('h2 a');
-    if(link) link.focus({{preventScroll:true}});
-    cards[idx].scrollIntoView({{block:'nearest',behavior:'smooth'}});
-  }} else if(e.key==='Enter'||e.key==='o'){{
-    const cur=document.querySelector('article.res.kb-cur h2 a');
-    if(!cur) return;
-    if(e.key==='Enter'&&interactive&&active!==cur) return;
-    if(e.key==='o'&&interactive&&active!==cur) return;
+    let idx = cards.findIndex(c => c.classList.contains('kb-active'));
+    if (idx >= 0) {{
+      cards[idx].classList.remove('kb-active');
+      cards[idx].removeAttribute('aria-selected');
+    }}
+    const down = e.key === 'j' || e.key === 'ArrowDown';
+    idx = down ? (idx + 1) % cards.length : (idx <= 0 ? cards.length - 1 : idx - 1);
+    cards[idx].classList.add('kb-active');
+    cards[idx].setAttribute('aria-selected', 'true');
+    const link = kbCardLink(cards[idx]);
+    if (link) link.focus({{preventScroll: true}});
+    cards[idx].scrollIntoView({{block: 'nearest'}});
+  }} else if (e.key === 'Enter' || e.key === 't' || e.key === 'o') {{
+    const card = document.querySelector('article.res.kb-active, figure.ires.kb-active');
+    const cur = kbCardLink(card);
+    if (!cur) return;
+    if (interactive && active !== cur) return;
     e.preventDefault();
-    if(e.key==='o'){{ sendClick(cur); window.open(cur.href,'_blank','noopener'); }}
-    else {{ cur.click(); }}
-  }} else if(e.key==='1'||e.key==='2'||e.key==='3'){{
-    const tabs=document.querySelectorAll('.tabs a');
-    const t=tabs[Number(e.key)-1];
-    if(t){{ e.preventDefault(); window.location.href=t.href; }}
-  }} else if(e.key==='q'){{
-    const qa=document.getElementById('qa-trigger');
-    if(qa&&!qa.hidden){{ e.preventDefault(); qa.click(); return; }}
-    const card=document.querySelector('#qa-slot .quick');
-    if(card){{ e.preventDefault(); card.scrollIntoView({{behavior:'smooth',block:'nearest'}}); }}
+    sendClick(cur);
+    if (e.key === 't' || e.key === 'o' || e.shiftKey || cur.target === '_blank') {{
+      window.open(cur.href, '_blank', 'noopener');
+    }} else {{
+      window.location.href = cur.href;
+    }}
+  }} else if (e.key === '1' || e.key === '2' || e.key === '3') {{
+    const tabs = document.querySelectorAll('.tabs a');
+    const t = tabs[Number(e.key) - 1];
+    if (t) {{ e.preventDefault(); window.location.href = t.href; }}
+  }} else if (e.key === 'q') {{
+    const qa = document.getElementById('qa-trigger');
+    if (qa && !qa.hidden) {{ e.preventDefault(); qa.click(); return; }}
+    const card = document.querySelector('#qa-slot .quick');
+    if (card) {{ e.preventDefault(); card.scrollIntoView({{behavior: 'smooth', block: 'nearest'}}); }}
   }}
 }});
 // Progressive inline lightbox for image search thumbnails
@@ -1047,8 +1121,8 @@ document.addEventListener('click',e=>{{
       const u = a.href;
       if (u && !seen.has(u)) {{ seen.add(u); urls.push(u); }}
     }}
-    let text = paras.join('\n\n');
-    if (urls.length) text += (text ? '\n\n' : '') + 'Sources:\n' + urls.join('\n');
+    let text = paras.join('\\n\\n');
+    if (urls.length) text += (text ? '\\n\\n' : '') + 'Sources:\\n' + urls.join('\\n');
     return text;
   }};
   const loadAnswer = (url, fallbackHref, label, prefsHref, force) => {{
