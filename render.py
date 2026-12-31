@@ -31,6 +31,7 @@ CSS = """
   --bg:#fff; --fg:#1b1d21; --muted:#6b7280; --line:#e3e6ea; --field:#fff;
   --card:#f8f9fb; --link:#1a4fd6; --visited:#6b3fb5; --chip:#f3f5f8;
   --accent:#1a4fd6; --accent-fg:#fff; --warn:#b45309; --danger:#b42318; --ok:#127a4b;
+  --focus-ring:var(--accent); --focus-width:2px; --focus-offset:2px;
 }
 html[data-theme="dark"]{
   --bg:#15171b; --fg:#e7e9ee; --muted:#9aa3b2; --line:#2a2f38; --field:#1d2027;
@@ -51,20 +52,23 @@ body{font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans
 a{color:var(--link);text-decoration:none}
 a:hover{text-decoration:underline}
 a:visited{color:var(--visited)}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,
+textarea:focus-visible,summary:focus-visible,[tabindex]:not([tabindex="-1"]):focus-visible{
+  outline:var(--focus-width) solid var(--focus-ring);outline-offset:var(--focus-offset)
+}
 .wrap{max-width:860px;margin:0 auto;padding:0 18px}
 form.search{display:flex;align-items:center}
 form.search .sb{position:relative;display:flex;align-items:center;flex:1;min-width:0}
 form.search input[type=search]{flex:1;background:var(--field);
   border:1px solid color-mix(in srgb,var(--fg) 15%,transparent);
   color:var(--fg);padding:11px 44px 11px 16px;border-radius:24px;font-size:15px;
-  outline:none;min-width:0;transition:border-color .12s,box-shadow .12s}
-form.search input[type=search]:focus{border-color:var(--accent);
-  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent)}
+  min-width:0;transition:border-color .12s}
+form.search input[type=search]:focus{border-color:var(--accent)}
 form.search button{position:absolute;right:5px;width:34px;height:34px;padding:0;
   display:inline-flex;align-items:center;justify-content:center;
   background:transparent;border:0;border-radius:50%;color:var(--muted);cursor:pointer}
 form.search button:hover,form.search button:focus-visible{color:var(--accent);
-  background:color-mix(in srgb,var(--accent) 10%,transparent);outline:none}
+  background:color-mix(in srgb,var(--accent) 10%,transparent)}
 form.search .btn-icon{width:18px;height:18px}
 form.search .suggestions{position:absolute;top:calc(100% + 7px);left:0;right:0;z-index:80;
   max-height:min(360px,60vh);overflow-y:auto;padding:6px;background:var(--field);
@@ -448,7 +452,6 @@ article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1
 .none-actions a:hover{background:var(--chip);text-decoration:none}
 .none-actions a.primary{background:var(--accent);border-color:var(--accent);
   color:var(--accent-fg);font-weight:600}
-.none-actions a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
   color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
 footer a{color:var(--muted)}
@@ -476,7 +479,8 @@ footer a{color:var(--muted)}
   .status .refresh::after,.diag summary::after{content:"";position:absolute;inset:-8px -4px}
   /* compact dropdown bar wraps cleanly on phones; open menus span full width so
      they never clip past a 320-390px viewport edge */
-  .filters{gap:6px;margin:8px 0 0;padding-bottom:9px}
+  .filters{gap:6px;margin:8px 0 0;padding:4px 0 9px}
+  .filters a:focus-visible{outline-offset:1px}
   .fdd{position:static}
   .fdd summary,.pers-toggle,.qa-btn{min-height:30px;padding:4px 10px;font-size:12.5px}
   .qa-btn{margin-left:0}
@@ -517,6 +521,13 @@ footer a{color:var(--muted)}
   padding:10px 18px;font-weight:600;cursor:pointer}
 .kbd{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;
   padding:0 5px;margin-left:8px}
+@media (forced-colors: active){
+  :root{--focus-ring:Highlight}
+  a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,
+  textarea:focus-visible,summary:focus-visible,[tabindex]:not([tabindex="-1"]):focus-visible{
+    outline:2px solid Highlight;outline-offset:2px
+  }
+}
 """
 
 
@@ -2433,9 +2444,9 @@ def login(next_path: str = "/", error: str = "", theme: str = "",
     extra = """
 .login .sb{flex:1}
 .login input{background:var(--field);border:1px solid color-mix(in srgb,var(--fg) 15%,transparent);
-  color:var(--fg);padding:11px 16px;border-radius:24px;font-size:16px;min-width:0;outline:none}
-.login input:focus{border-color:var(--accent);
-  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent)}
+  color:var(--fg);padding:11px 16px;border-radius:24px;font-size:16px;min-width:0;
+  transition:border-color .12s}
+.login input:focus{border-color:var(--accent)}
 .login button.solid{position:static;width:auto;height:auto;flex:0 0 auto;white-space:nowrap;
   padding:11px 20px;border-radius:24px;background:var(--accent);color:var(--accent-fg);
   font-size:14px;font-weight:600;display:inline-flex;align-items:center;justify-content:center}
@@ -2670,7 +2681,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
     radial-gradient(farthest-side at 100% 50%,rgba(0,0,0,.14),transparent) 100% 0;
   background-repeat:no-repeat;background-size:40px 100%,40px 100%,14px 100%,14px 100%;
   background-attachment:local,local,scroll,scroll}
-.tablewrap:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+.tablewrap:focus-visible{border-radius:6px}
 html[data-theme="dark"] .tablewrap{
   background:linear-gradient(to right,var(--bg) 30%,transparent),
     linear-gradient(to left,var(--bg) 30%,transparent) 100% 0,
@@ -3178,7 +3189,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   width:16px;height:16px;border:1px solid var(--line);border-radius:50%;
   font-size:11px;font-weight:700;line-height:1;color:var(--muted);cursor:help;
   text-transform:none;letter-spacing:0;flex:0 0 auto}
-.help:hover,.help:focus{border-color:var(--accent);color:var(--fg);outline:none}
+.help:hover,.help:focus{border-color:var(--accent);color:var(--fg)}
 .help .tip{position:absolute;top:150%;left:0;z-index:20;width:min(280px,78vw);
   visibility:hidden;opacity:0;transition:opacity .12s;padding:9px 11px;border-radius:9px;
   background:var(--card);border:1px solid var(--line);box-shadow:0 8px 24px rgba(0,0,0,.18);

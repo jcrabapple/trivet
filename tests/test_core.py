@@ -3298,3 +3298,42 @@ def test_pr16_domain_validation_pin_tier_smallweb_and_unpersonalized(env, monkey
     api_unpers = client.get("/api/search?q=python&engines=brave&personalized=0", headers=hdrs)
     assert api_unpers.json()["personalized"] is False
     assert any(h["url"] == "https://blocked.example/post" for h in api_unpers.json()["results"])
+
+
+def test_unified_focus_visible_tokens_and_no_outline_suppression(env, monkeypatch):
+    import base64
+    import pathlib
+    import re
+    from providers import BY_NAME, EngineResult, Hit
+
+    render_src = (pathlib.Path(__file__).resolve().parent.parent / "render.py").read_text()
+    assert not re.search(r"outline\s*:\s*(none|0)\b", render_src, re.IGNORECASE)
+
+    render_mod = _fresh("render")
+    assert "--focus-ring:var(--accent)" in render_mod.CSS
+    assert "--focus-width:2px" in render_mod.CSS
+    assert "--focus-offset:2px" in render_mod.CSS
+    assert "outline:var(--focus-width) solid var(--focus-ring);outline-offset:var(--focus-offset)" in render_mod.CSS
+    assert "@media (forced-colors: active)" in render_mod.CSS
+    assert "outline:2px solid Highlight;outline-offset:2px" in render_mod.CSS
+    assert ".filters a:focus-visible{outline-offset:1px}" in render_mod.CSS
+
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    async def fake_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=20, hits=[
+            Hit("Example", "https://example.com/a", "example snippet", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    for path in ("/", "/search?q=example&engines=brave", "/login", "/preferences", "/settings/keys", "/about"):
+        resp = client.get(path, headers=hdrs)
+        assert resp.status_code == 200, path
+        assert not re.search(r"outline\s*:\s*(none|0)\b", resp.text, re.IGNORECASE), path
+        assert "--focus-ring:var(--accent)" in resp.text, path
+
