@@ -100,6 +100,61 @@ def test_loopback_without_credentials_is_allowed(env):
     app._check_auth_config("127.0.0.1")      # no exception
 
 
+def test_empty_host_without_credentials_refuses(env):
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    app = _fresh("app")
+    with pytest.raises(SystemExit):
+        app._check_auth_config("")
+    with pytest.raises(SystemExit):
+        app._check_auth_config("   ")
+
+
+def test_asgi_lifespan_refuses_half_configured_credentials(env):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    app = _fresh("app")
+    with pytest.raises(RuntimeError, match="half-configured"):
+        with TestClient(app.app):
+            pass
+
+
+def test_asgi_lifespan_refuses_unauthenticated_without_bind_host(env):
+    from fastapi.testclient import TestClient
+
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.delenv("TRIVET_BIND_HOST", raising=False)
+    app = _fresh("app")
+    with pytest.raises(RuntimeError, match="Refusing to bind"):
+        with TestClient(app.app):
+            pass
+
+
+def test_asgi_lifespan_allows_explicit_loopback_and_authenticated(env, capsys):
+    from fastapi.testclient import TestClient
+
+    # Explicit loopback TRIVET_BIND_HOST without credentials starts with warning.
+    env.delenv("TRIVET_USER")
+    env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
+    app = _fresh("app")
+    with TestClient(app.app) as client:
+        assert client.get("/healthz").status_code == 200
+    err = capsys.readouterr().err
+    assert err.count("authentication disabled, bound to loopback only") == 1
+
+    # Both credentials set without TRIVET_BIND_HOST starts cleanly.
+    env.setenv("TRIVET_USER", "admin")
+    env.setenv("TRIVET_PASS", "hunter2")
+    env.delenv("TRIVET_BIND_HOST", raising=False)
+    auth_app = _fresh("app")
+    with TestClient(auth_app.app) as client:
+        assert client.get("/healthz").status_code == 200
+
+
 # ------------------------------------------------------------------ url handling
 def test_safe_href_rejects_non_http_schemes(env):
     render = _fresh("render")
@@ -2682,6 +2737,7 @@ def test_security_fixes_dotenv_basic_throttling_keys_csrf_and_thumb_magic(env, t
     # 5. /settings/keys works on unauthenticated loopback using _form_csrf.
     env.delenv("TRIVET_USER")
     env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
     local_app = _fresh("app")
     local_client = _SyncASGIClient(local_app.app)
     kpage = local_client.get("/settings/keys")
@@ -2994,6 +3050,7 @@ def test_pr5_local_csrf_same_origin_key_sources_and_banners(env, tmp_path, monke
 
     env.delenv("TRIVET_USER")
     env.delenv("TRIVET_PASS")
+    env.setenv("TRIVET_BIND_HOST", "127.0.0.1")
     env.setenv("SERPER_API_KEY", "serper-env-12345")
     prov = _fresh("providers")
     env_map, sources = prov.load_env_with_sources()
