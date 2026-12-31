@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable
 from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
@@ -808,49 +808,19 @@ def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
                         domain_affinity=domain_affinity)
 
 
-_IMAGE_REP_PENALTY = {"malware": 0.010, "spam": 0.006, "ads": 0.002, "suspicious": 0.002}
+_MEDIA_REP_PENALTY = {"malware": 0.010, "spam": 0.006, "ads": 0.002, "suspicious": 0.002}
 _MEDIA_USER_DELTA = {"pin": 0.020, "raise": 0.012, "lower": -0.012}
 
 
-def _order_images(merged: list, reps: dict | None = None,
-                  user_rules: dict[str, str] | None = None,
-                  parsed_query: query_parser.ParsedQuery | None = None,
-                  img_size: str = "") -> list:
-    """Rank image hits by RRF consensus, demoting flagged hosts and tiny icons."""
+def _order_media(merged: list, reps: dict | None = None,
+                 user_rules: dict[str, str] | None = None,
+                 parsed_query: query_parser.ParsedQuery | None = None,
+                 use_published: bool = False,
+                 hit_filter: Callable[[Any], bool] | None = None,
+                 score_delta: Callable[[Any], float] | None = None) -> list:
+    """Shared media ranking pipeline: rules, query filter, reputation, pin-first sort."""
     reps = reps or {}
     user_rules = user_rules or {}
-    scored = []
-    for h in merged:
-        matched = domains.match_rule(h.domain, user_rules)
-        act = matched[1] if matched else ""
-        if act == "block":
-            continue
-        if parsed_query is not None and not query_parser.matches_hit(
-                parsed_query, h.domain, h.url, h.title or "", h.snippet or ""):
-            continue
-        if img_size and not _img_size_ok(h, img_size):
-            continue
-        s = h.score
-        if act:
-            s += _MEDIA_USER_DELTA.get(act, 0.0)
-        rep = reps.get(h.domain)
-        if rep is not None and getattr(rep, "flagged", False):
-            if not (act in ("pin", "raise") and getattr(rep, "source", "") == "list"):
-                s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
-        if 0 < max(h.width, h.height) < 120:
-            s -= 0.004
-        scored.append((0 if act == "pin" else 1, s, h))
-    scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
-    return [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
-
-
-def _order_news(merged: list, reps: dict | None = None,
-                user_rules: dict[str, str] | None = None,
-                parsed_query: query_parser.ParsedQuery | None = None) -> list:
-    """Blend RRF consensus with a 36h half-life recency curve for news queries."""
-    reps = reps or {}
-    user_rules = user_rules or {}
-    now = time.time()
     scored = []
     for h in merged:
         matched = domains.match_rule(h.domain, user_rules)
@@ -859,20 +829,54 @@ def _order_news(merged: list, reps: dict | None = None,
             continue
         if parsed_query is not None and not query_parser.matches_hit(
                 parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
-                getattr(h, "published", None)):
+                getattr(h, "published", None) if use_published else None):
+            continue
+        if hit_filter is not None and not hit_filter(h):
             continue
         s = h.score
         if act:
             s += _MEDIA_USER_DELTA.get(act, 0.0)
-        age = parse_age_hours(h.published, now=now)
-        s += 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
         rep = reps.get(h.domain)
         if rep is not None and getattr(rep, "flagged", False):
             if not (act in ("pin", "raise") and getattr(rep, "source", "") == "list"):
-                s -= _IMAGE_REP_PENALTY.get(rep.category, 0.002)
+                s -= _MEDIA_REP_PENALTY.get(rep.category, 0.002)
+        if score_delta is not None:
+            s += score_delta(h)
         scored.append((0 if act == "pin" else 1, s, h))
     scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
     return [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
+
+
+def _order_images(merged: list, reps: dict | None = None,
+                  user_rules: dict[str, str] | None = None,
+                  parsed_query: query_parser.ParsedQuery | None = None,
+                  img_size: str = "") -> list:
+    """Rank image hits by RRF consensus, demoting flagged hosts and tiny icons."""
+    hit_filter = (lambda h: _img_size_ok(h, img_size)) if img_size else None
+
+    def _tiny_icon_delta(h) -> float:
+        return -0.004 if 0 < max(h.width, h.height) < 120 else 0.0
+
+    return _order_media(
+        merged, reps, user_rules=user_rules, parsed_query=parsed_query,
+        use_published=False, hit_filter=hit_filter, score_delta=_tiny_icon_delta,
+    )
+
+
+def _order_news(merged: list, reps: dict | None = None,
+                user_rules: dict[str, str] | None = None,
+                parsed_query: query_parser.ParsedQuery | None = None) -> list:
+    """Blend RRF consensus with a 36h half-life recency curve for news queries."""
+    now = time.time()
+
+    def _recency_delta(h) -> float:
+        age = parse_age_hours(h.published, now=now)
+        return 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
+
+    return _order_media(
+        merged, reps, user_rules=user_rules, parsed_query=parsed_query,
+        use_published=True, score_delta=_recency_delta,
+    )
 
 
 def _rank_for_mode(mode: str, merged: list, query: str, ranker: str,

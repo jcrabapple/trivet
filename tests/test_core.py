@@ -479,6 +479,156 @@ def test_news_ranker_prefers_fresh_stories_and_consensus(env):
     assert urls[2] == "https://9to5linux.com/lk72"
 
 
+def test_order_images_rules_reputation_size_and_tiny_icons(env):
+    merge_mod = _fresh("merge")
+    rep_mod = _fresh("reputation")
+    qp_mod = _fresh("query_parser")
+    app_mod = _fresh("app")
+
+    blocked = merge_mod.MergedHit(
+        title="Blocked", url="https://blocked.example/a.jpg",
+        score=0.090, best_rank=1, width=1200, height=800,
+    )
+    pinned_low = merge_mod.MergedHit(
+        title="Pinned", url="https://pinned.example/b.jpg",
+        score=0.005, best_rank=5, width=1200, height=800,
+        published="2020-01-01T00:00:00Z",
+    )
+    normal_high = merge_mod.MergedHit(
+        title="Normal", url="https://normal.example/c.jpg",
+        score=0.050, best_rank=1, width=1200, height=800,
+        published="2020-01-01T00:00:00Z",
+    )
+    tiny_icon = merge_mod.MergedHit(
+        title="Tiny", url="https://tiny.example/icon.png",
+        score=0.050, best_rank=1, width=64, height=64,
+    )
+    unknown_dims = merge_mod.MergedHit(
+        title="UnknownDims", url="https://unknown.example/d.jpg",
+        score=0.050, best_rank=2, width=0, height=0,
+    )
+    raised_list_flagged = merge_mod.MergedHit(
+        title="RaisedList", url="https://listflag.example/e.jpg",
+        score=0.020, best_rank=3, width=1200, height=800,
+    )
+    raised_adguard_flagged = merge_mod.MergedHit(
+        title="RaisedAdguard", url="https://agflag.example/f.jpg",
+        score=0.020, best_rank=4, width=1200, height=800,
+    )
+
+    user_rules = {
+        "blocked.example": "block",
+        "pinned.example": "pin",
+        "listflag.example": "raise",
+        "agflag.example": "raise",
+    }
+    reps = {
+        "listflag.example": rep_mod.Reputation("listflag.example", category="spam", source="list"),
+        "agflag.example": rep_mod.Reputation("agflag.example", category="spam", source="adguard"),
+    }
+    # Image queries must ignore after:/before: date bounds even when hit.published is set.
+    parsed = qp_mod.parse("cats after:2025-01-01")
+
+    ranked = app_mod._order_images(
+        [blocked, pinned_low, normal_high, tiny_icon, unknown_dims,
+         raised_list_flagged, raised_adguard_flagged],
+        reps=reps, user_rules=user_rules, parsed_query=parsed,
+    )
+    by_url = {r.hit.url: r for r in ranked}
+    urls = [r.hit.url for r in ranked]
+
+    assert "https://blocked.example/a.jpg" not in by_url
+    # Pin-first sorting puts pinned_low ahead of higher-scoring normal_high.
+    assert urls[0] == "https://pinned.example/b.jpg"
+    assert by_url["https://pinned.example/b.jpg"].score == pytest.approx(0.025)
+    # Normal (best_rank=1) beats unknown_dims (best_rank=2, no tiny penalty) which beats tiny_icon (-0.004).
+    assert urls[1] == "https://normal.example/c.jpg"
+    assert urls[2] == "https://unknown.example/d.jpg"
+    assert by_url["https://unknown.example/d.jpg"].score == pytest.approx(0.050)
+    assert urls[3] == "https://tiny.example/icon.png"
+    assert by_url["https://tiny.example/icon.png"].score == pytest.approx(0.046)
+    # List-sourced reputation flag is exempt for raised domain; adguard-sourced flag is still penalized.
+    assert by_url["https://listflag.example/e.jpg"].score == pytest.approx(0.032)
+    assert by_url["https://agflag.example/f.jpg"].score == pytest.approx(0.026)
+
+    # img_size filter excludes small and unknown-dimension images.
+    large_only = app_mod._order_images(
+        [normal_high, tiny_icon, unknown_dims], img_size="large",
+    )
+    assert [r.hit.url for r in large_only] == ["https://normal.example/c.jpg"]
+
+
+def test_order_news_rules_reputation_date_bounds_and_recency(env, monkeypatch):
+    merge_mod = _fresh("merge")
+    rep_mod = _fresh("reputation")
+    qp_mod = _fresh("query_parser")
+    app_mod = _fresh("app")
+
+    now_calls = 0
+    fixed_now = 1_760_000_000.0
+
+    def fake_time():
+        nonlocal now_calls
+        now_calls += 1
+        return fixed_now
+
+    monkeypatch.setattr(app_mod.time, "time", fake_time)
+
+    blocked = merge_mod.MergedHit(
+        title="Blocked", url="https://blocked.example/1",
+        score=0.090, best_rank=1, published="1 hour ago",
+    )
+    too_old = merge_mod.MergedHit(
+        title="TooOld", url="https://old.example/2",
+        score=0.080, best_rank=1, published="2020-01-01T00:00:00Z",
+    )
+    pinned_list_flagged = merge_mod.MergedHit(
+        title="Pinned", url="https://pinned.example/3",
+        score=0.005, best_rank=5, published=None,
+    )
+    fresh = merge_mod.MergedHit(
+        title="Fresh", url="https://fresh.example/4",
+        score=0.020, best_rank=2, published="36 hours ago",
+    )
+    flagged_adguard = merge_mod.MergedHit(
+        title="Flagged", url="https://flagged.example/5",
+        score=0.020, best_rank=1, published="36 hours ago",
+    )
+
+    user_rules = {
+        "blocked.example": "block",
+        "pinned.example": "pin",
+    }
+    reps = {
+        "pinned.example": rep_mod.Reputation("pinned.example", category="malware", source="list"),
+        "flagged.example": rep_mod.Reputation("flagged.example", category="malware", source="adguard"),
+    }
+    parsed = qp_mod.parse("kernel after:2024-01-01")
+
+    ranked = app_mod._order_news(
+        [blocked, too_old, pinned_list_flagged, fresh, flagged_adguard],
+        reps=reps, user_rules=user_rules, parsed_query=parsed,
+    )
+    by_url = {r.hit.url: r for r in ranked}
+    urls = [r.hit.url for r in ranked]
+
+    # time.time() is captured once per _order_news call.
+    assert now_calls == 1
+    assert "https://blocked.example/1" not in by_url
+    assert "https://old.example/2" not in by_url
+    # Pin-first beats fresh; list-source malware flag is exempt on pinned domain; unknown age adds 0.0015.
+    assert urls == [
+        "https://pinned.example/3",
+        "https://fresh.example/4",
+        "https://flagged.example/5",
+    ]
+    assert by_url["https://pinned.example/3"].score == pytest.approx(0.005 + 0.020 + 0.0015)
+    # 36h age -> 0.018 / (1 + 36/36) = 0.009 recency bonus.
+    assert by_url["https://fresh.example/4"].score == pytest.approx(0.020 + 0.009)
+    # Adguard malware penalty (-0.010) applies to flagged.example.
+    assert by_url["https://flagged.example/5"].score == pytest.approx(0.020 + 0.009 - 0.010)
+
+
 def test_strip_leading_title_cleans_duplicated_headlines(env):
     providers = _fresh("providers")
     title = "Longtime Linux Developer Steps Down From Some Roles"
