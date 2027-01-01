@@ -3041,7 +3041,16 @@ def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypat
     assert "Wide Photo" in r_wide.text
     assert "Portrait Photo" not in r_wide.text
     assert "Tiny Icon" not in r_wide.text
-    assert '<dialog id="ipreview"' in r_wide.text
+    assert '<dialog id="ipreview" class="ipreview" aria-labelledby="ipreview-title">' in r_wide.text
+    assert '<span id="ipreview-title" class="iptitle"></span>' in r_wide.text
+    assert '<button type="button" class="ithumb" aria-haspopup="dialog"' in r_wide.text
+    assert '<button type="button" class="ititle" aria-haspopup="dialog">Wide Photo</button>' in r_wide.text
+    assert '<a class="ithumb"' not in r_wide.text
+    assert '<a class="ititle"' not in r_wide.text
+    assert '<a class="ifull"' in r_wide.text
+    assert "dlg.setAttribute('aria-label','Image preview')" in rd.APP_JS
+    assert "lastTrigger=trigger;" in rd.APP_JS
+    assert "lastTrigger&&lastTrigger.isConnected&&lastTrigger.focus" in rd.APP_JS
     assert '<summary><span class="fdd-lbl">Size</span> <span class="fdd-val">Wide</span>' in r_wide.text
     assert "size=wide" in r_wide.text
 
