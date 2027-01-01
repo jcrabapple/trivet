@@ -36,6 +36,7 @@ import cache
 import capsules
 import domains
 import feedback
+import hosts
 import instant
 import prefs_store
 import providers
@@ -628,6 +629,7 @@ def _count_blocked(merged: list, user_rules: dict[str, str],
 
 
 IMAGE_SIZE_CHOICES = ("", "large", "wide", "portrait", "square")
+ORDER_CHOICES = ("relevance", "recency", "website")
 
 
 def _img_size_ok(h: MergedHit, size_filter: str) -> bool:
@@ -656,9 +658,13 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                  use_affinity: bool = False,
                  img_size: str = "",
                  bypass_breaker: bool = False,
-                 personalized: bool = True) -> dict[str, Any]:
+                 personalized: bool = True,
+                 order: str = "relevance",
+                 verbatim: bool = False) -> dict[str, Any]:
     query = query[:MAX_QUERY]
-    parsed = query_parser.parse(query)
+    sort_order = order if (mode != "images" and order in ORDER_CHOICES) else "relevance"
+    verbatim_on = bool(verbatim) and mode != "images"
+    parsed = query_parser.parse(query, verbatim=verbatim_on)
     active_cap = capsule if mode == "web" else None
     specs = [BY_NAME[n] for n in engine_names if n in BY_NAME]
     cap = 60 if mode == "images" else 50
@@ -689,12 +695,13 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
             ranked = _rank_for_mode(mode, merged, query, ranker, reps,
                                     user_rules=user_rules, capsule=active_cap,
                                     parsed_query=parsed, domain_affinity=affinity_map,
-                                    img_size=img_size)
+                                    img_size=img_size, order=sort_order)
             blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size) if personalized else 0
             return {"results": engines, "merged": merged, "ranked": ranked,
                     "reps": reps, "user_rules": user_rules,
                     "blocked_count": blocked, "parsed_query": parsed,
                     "personalized": personalized,
+                    "order": sort_order, "verbatim": verbatim_on,
                     "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
                     "elapsed": 0.0, "fetch": fetch, "cached_age": hit["age_s"]}
 
@@ -782,20 +789,55 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     ranked = _rank_for_mode(mode, merged, query, ranker, reps,
                             user_rules=user_rules, capsule=active_cap,
                             parsed_query=parsed, domain_affinity=affinity_map,
-                            img_size=img_size)
+                            img_size=img_size, order=sort_order)
     blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size) if personalized else 0
     return {"results": results, "merged": merged, "ranked": ranked, "reps": reps,
             "user_rules": user_rules, "blocked_count": blocked, "parsed_query": parsed,
             "personalized": personalized,
+            "order": sort_order, "verbatim": verbatim_on,
             "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
             "elapsed": elapsed, "fetch": fetch, "cached_age": None}
+
+
+def _is_pinned(item: ranking.Ranked, user_rules: dict[str, str] | None) -> bool:
+    if item.features and item.features.user_rule == "pin":
+        return True
+    if not user_rules:
+        return False
+    matched = domains.match_rule(item.hit.domain, user_rules)
+    return bool(matched and matched[1] == "pin")
+
+
+def _apply_order(ranked: list[ranking.Ranked], order: str,
+                 user_rules: dict[str, str] | None = None) -> list[ranking.Ranked]:
+    """Post-rank ordering for recency (newest first) or website (alphabetical by host)."""
+    if order == "recency":
+        now = time.time()
+        indexed = []
+        for idx, item in enumerate(ranked):
+            pin_tier = 0 if _is_pinned(item, user_rules) else 1
+            age = parse_age_hours(getattr(item.hit, "published", None), now=now)
+            indexed.append(((pin_tier, 0 if age is not None else 1,
+                             age if age is not None else 0.0, idx), item))
+        indexed.sort(key=lambda pair: pair[0])
+        return [item for _, item in indexed]
+    if order == "website":
+        indexed = []
+        for idx, item in enumerate(ranked):
+            pin_tier = 0 if _is_pinned(item, user_rules) else 1
+            host = hosts.clean_host(getattr(item.hit, "domain", ""), item.hit.url)
+            indexed.append(((pin_tier, host, idx), item))
+        indexed.sort(key=lambda pair: pair[0])
+        return [item for _, item in indexed]
+    return ranked
 
 
 def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
            user_rules: dict[str, str] | None = None,
            capsule: capsules.Capsule | None = None,
            parsed_query: query_parser.ParsedQuery | None = None,
-           domain_affinity: dict[str, float] | None = None) -> list:
+           domain_affinity: dict[str, float] | None = None,
+           order: str = "relevance") -> list:
     """Ranker v1 scores features; 'rrf' keeps the raw fusion order for comparison."""
     if ranker == "rrf":
         filtered = merged
@@ -809,7 +851,7 @@ def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
                 h for h in filtered
                 if capsules.matches_hit(capsule, h.domain, h.url)
             ]
-        if parsed_query is not None and parsed_query.has_operators:
+        if parsed_query is not None and (parsed_query.has_operators or parsed_query.verbatim):
             filtered = [
                 h for h in filtered
                 if query_parser.matches_hit(
@@ -817,11 +859,15 @@ def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
                     getattr(h, "published", None))
             ]
         ordered = sorted(filtered, key=lambda h: (-h.score, h.best_rank))
-        return [ranking.Ranked(hit=h, score=h.score) for h in ordered]
-    return ranking.rank(merged, query, reputation=reps,
-                        user_rules=user_rules, capsule=capsule,
-                        parsed_query=parsed_query,
-                        domain_affinity=domain_affinity)
+        ranked = [ranking.Ranked(hit=h, score=h.score) for h in ordered]
+        return _apply_order(ranked, order, user_rules)
+    ranked = ranking.rank(merged, query,
+                          diversify_results=(order != "website"),
+                          reputation=reps,
+                          user_rules=user_rules, capsule=capsule,
+                          parsed_query=parsed_query,
+                          domain_affinity=domain_affinity)
+    return _apply_order(ranked, order, user_rules)
 
 
 _MEDIA_REP_PENALTY = {"malware": 0.010, "spam": 0.006, "ads": 0.002, "suspicious": 0.002}
@@ -881,7 +927,8 @@ def _order_images(merged: list, reps: dict | None = None,
 
 def _order_news(merged: list, reps: dict | None = None,
                 user_rules: dict[str, str] | None = None,
-                parsed_query: query_parser.ParsedQuery | None = None) -> list:
+                parsed_query: query_parser.ParsedQuery | None = None,
+                order: str = "relevance") -> list:
     """Blend RRF consensus with a 36h half-life recency curve for news queries."""
     now = time.time()
 
@@ -889,10 +936,11 @@ def _order_news(merged: list, reps: dict | None = None,
         age = parse_age_hours(h.published, now=now)
         return 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
 
-    return _order_media(
+    ranked = _order_media(
         merged, reps, user_rules=user_rules, parsed_query=parsed_query,
         use_published=True, score_delta=_recency_delta,
     )
+    return _apply_order(ranked, order, user_rules)
 
 
 def _rank_for_mode(mode: str, merged: list, query: str, ranker: str,
@@ -901,15 +949,17 @@ def _rank_for_mode(mode: str, merged: list, query: str, ranker: str,
                    capsule: capsules.Capsule | None = None,
                    parsed_query: query_parser.ParsedQuery | None = None,
                    domain_affinity: dict[str, float] | None = None,
-                   img_size: str = "") -> list:
+                   img_size: str = "",
+                   order: str = "relevance") -> list:
     if mode == "images":
         return _order_images(merged, reps, user_rules=user_rules,
                              parsed_query=parsed_query, img_size=img_size)
     if mode == "news":
-        return _order_news(merged, reps, user_rules=user_rules, parsed_query=parsed_query)
+        return _order_news(merged, reps, user_rules=user_rules,
+                           parsed_query=parsed_query, order=order)
     return _order(merged, query, ranker, reps, user_rules=user_rules,
                   capsule=capsule, parsed_query=parsed_query,
-                  domain_affinity=domain_affinity)
+                  domain_affinity=domain_affinity, order=order)
 
 
 # ------------------------------------------------------------------- routes
@@ -1117,6 +1167,8 @@ async def search_page(
     nocache: Annotated[int, Query()] = 0,
     rank: Annotated[str, Query()] = "v1",
     personalized: Annotated[int, Query()] = 1,
+    order: Annotated[str, Query(max_length=16)] = "relevance",
+    verbatim: Annotated[int, Query()] = 0,
 ) -> HTMLResponse:
     q = q.strip()
     q, quick_bang = _strip_quick_bang(q)
@@ -1124,6 +1176,8 @@ async def search_page(
     img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
     theme = _cookie(request, "theme")
     personalized_on = personalized != 0
+    sort_order = order if (mode != "images" and order in ORDER_CHOICES) else "relevance"
+    verbatim_on = (verbatim != 0) and mode != "images"
     active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
     pool = _pool_for(mode)
     chosen = _pick_engines(request, engines, pool=pool)
@@ -1164,7 +1218,8 @@ async def search_page(
         data = {"results": [], "merged": [], "ranked": [], "reps": {},
                 "user_rules": {}, "blocked_count": 0, "window": [],
                 "elapsed": 0.0, "fetch": 0, "cached_age": None,
-                "personalized": personalized_on}
+                "personalized": personalized_on,
+                "order": sort_order, "verbatim": verbatim_on}
     else:
         search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
                              use_cache=not nocache, ranker=rank,
@@ -1173,7 +1228,9 @@ async def search_page(
                              use_affinity=_affinity_enabled(request),
                              img_size=img_size,
                              bypass_breaker=bool(nocache),
-                             personalized=personalized_on)
+                             personalized=personalized_on,
+                             order=sort_order,
+                             verbatim=verbatim_on)
         if explicit_answer and ans_engine:
             # Explicit ?answer=1 / ?qa=1 (on-demand zero-JS link or bookmark): web search hits
             # SQLite cache in ~2ms while the answer provider generates synchronously.
@@ -1228,6 +1285,8 @@ async def search_page(
         img_size=img_size,
         web_override=bool(web),
         personalized=personalized_on,
+        order=sort_order,
+        verbatim=verbatim_on,
         auth_enabled=_auth_enabled()))
 
 
@@ -2125,6 +2184,8 @@ async def api_search(
     rank: Annotated[str, Query()] = "v1",
     explain: Annotated[int, Query()] = 0,
     personalized: Annotated[int, Query()] = 1,
+    order: Annotated[str, Query(max_length=16)] = "relevance",
+    verbatim: Annotated[int, Query()] = 0,
 ) -> JSONResponse:
     q, quick_bang = _strip_quick_bang(q.strip())
     if not q:
@@ -2136,6 +2197,8 @@ async def api_search(
     mode = tab if tab in ("images", "news") else "web"
     img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
     personalized_on = personalized != 0
+    sort_order = order if (mode != "images" and order in ORDER_CHOICES) else "relevance"
+    verbatim_on = (verbatim != 0) and mode != "images"
     active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
     instant_ans = (instant.evaluate(q)
                    if mode == "web" and page == 1 and not active_capsule else None)
@@ -2144,6 +2207,7 @@ async def api_search(
             "query": q, "mode": mode, "capsule": None,
             "instant": _instant_dict(instant_ans),
             "personalized": personalized_on,
+            "order": sort_order, "verbatim": verbatim_on,
             "blocked_count": 0, "took_ms": 0, "cached_age_s": None,
             "quick_answer": None, "unique": 0, "raw": 0, "consensus": {},
             "engines": [], "results": [], "ranker": "instant", "ranked_all": [],
@@ -2164,7 +2228,9 @@ async def api_search(
                          use_affinity=_affinity_enabled(request),
                          img_size=img_size,
                          bypass_breaker=bool(nocache),
-                         personalized=personalized_on)
+                         personalized=personalized_on,
+                         order=sort_order,
+                         verbatim=verbatim_on)
     want_answer = (mode == "web" and page == 1 and not (instant_ans and instant_ans.skip_engines and not web)
                    and _answer_enabled(request)
                    and (include_answer == 1 or answer == 1 or quick_bang))
@@ -2216,6 +2282,8 @@ async def api_search(
         ),
         "instant": _instant_dict(instant_ans),
         "personalized": data.get("personalized", True),
+        "order": data.get("order", sort_order),
+        "verbatim": data.get("verbatim", verbatim_on),
         "blocked_count": data.get("blocked_count", 0),
         "took_ms": int(data["elapsed"] * 1000),
         "cached_age_s": round(data["cached_age"], 1) if data["cached_age"] is not None else None,

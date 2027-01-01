@@ -866,7 +866,10 @@ def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
             h for h in filtered
             if capsules.matches_hit(capsule, host_of(h.url), h.url)
         ]
-    if parsed_query is not None and getattr(parsed_query, "has_operators", False):
+    if parsed_query is not None and (
+        getattr(parsed_query, "has_operators", False)
+        or getattr(parsed_query, "verbatim", False)
+    ):
         filtered = [
             h for h in filtered
             if query_parser.matches_hit(
