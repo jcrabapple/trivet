@@ -5566,7 +5566,7 @@ def test_search_filter_aria_pagination_and_inline_script():
     )
     # No mismatched aria-label on filter <summary> triggers, and space separates label/value
     fdd_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', web_html)
-    assert len(fdd_summaries) == 3
+    assert len(fdd_summaries) == 4  # Capsule, Time, Engines, Order
     for attrs, inner in fdd_summaries:
         assert "aria-label=" not in attrs
         assert '</span> <span class="fdd-val">' in inner
@@ -7287,4 +7287,246 @@ def test_domains_page_placeholder_helper_inline_notes_and_remove_confirm(env):
     assert bad.status_code == 303
     assert "error=" in bad.headers["location"]
     assert doms.get_rule("github.io") is None
+
+
+def test_query_parser_verbatim_matching_and_cache_signature(env):
+    qp = _fresh("query_parser")
+
+    plain = qp.parse("asyncio create_task")
+    verb = qp.parse("asyncio create_task", verbatim=True)
+    assert plain.verbatim is False
+    assert verb.verbatim is True
+    assert plain.has_operators is False
+    assert verb.has_operators is False
+    assert plain.cache_signature() == verb.cache_signature() == ""
+
+    # Case-insensitive literal match across title, snippet, and URL
+    assert qp.matches_hit(verb, "docs.python.org", "https://docs.python.org/3/library/asyncio.html",
+                          title="Using Asyncio Create_Task", snippet="Coroutines") is True
+    assert qp.matches_hit(verb, "example.com", "https://example.com/blog",
+                          title="Python guide", snippet="Call asyncio create_task in Python") is True
+    assert qp.matches_hit(verb, "example.com", "https://example.com/asyncio%20create_task",
+                          title="Other", snippet="asyncio create_task") is True
+    assert qp.matches_hit(verb, "example.com", "https://example.com/python-tasks",
+                          title="Asyncio tasks", snippet="create_task schedules coroutines") is False
+
+    # Works alongside operators without altering cache_signature
+    op_plain = qp.parse("site:docs.python.org asyncio create_task")
+    op_verb = qp.parse("site:docs.python.org asyncio create_task", verbatim=True)
+    assert op_plain.cache_signature() == op_verb.cache_signature()
+    assert qp.matches_hit(op_verb, "docs.python.org", "https://docs.python.org/task",
+                          title="asyncio create_task", snippet="docs") is True
+    assert qp.matches_hit(op_verb, "other.org", "https://other.org/task",
+                          title="asyncio create_task", snippet="docs") is False
+    assert qp.matches_hit(op_verb, "docs.python.org", "https://docs.python.org/task",
+                          title="asyncio", snippet="create_task separately") is False
+
+
+def test_recency_and_website_order_web_and_news_with_pins_and_no_diversify(env):
+    app = _fresh("app")
+    from merge import MergedHit
+
+    hits = [
+        MergedHit(title="Old Docs 1", url="https://docs.python.org/old-1",
+                  snippet="python asyncio create_task guide", engines=["brave"],
+                  score=0.050, best_rank=1, published="30 days ago"),
+        MergedHit(title="Undated High", url="https://alpha.example/undated-high",
+                  snippet="python asyncio create_task overview", engines=["brave", "serper"],
+                  score=0.060, best_rank=1, published=None),
+        MergedHit(title="Newest Tutorial", url="https://pythontutorial.net/new",
+                  snippet="python asyncio create_task tutorial", engines=["brave"],
+                  score=0.020, best_rank=5, published="2 hours ago"),
+        MergedHit(title="Mid Docs 2", url="https://docs.python.org/mid-2",
+                  snippet="python asyncio create_task reference", engines=["brave"],
+                  score=0.045, best_rank=2, published="3 days ago"),
+        MergedHit(title="Third Docs 3", url="https://docs.python.org/third-3",
+                  snippet="python asyncio create_task examples", engines=["brave"],
+                  score=0.040, best_rank=3, published="10 days ago"),
+        MergedHit(title="Undated Low", url="https://zeta.example/undated-low",
+                  snippet="python asyncio create_task notes", engines=["brave"],
+                  score=0.010, best_rank=8, published=None),
+    ]
+
+    # Recency order (Web): newest dated first, then undated in relevance order
+    rec_web = app._rank_for_mode("web", hits, "python asyncio create_task", "v1", None, order="recency")
+    rec_urls = [r.hit.url for r in rec_web]
+    assert rec_urls[:4] == [
+        "https://pythontutorial.net/new",
+        "https://docs.python.org/mid-2",
+        "https://docs.python.org/third-3",
+        "https://docs.python.org/old-1",
+    ]
+    assert set(rec_urls[4:]) == {
+        "https://alpha.example/undated-high",
+        "https://zeta.example/undated-low",
+    }
+    assert rec_urls.index("https://alpha.example/undated-high") < rec_urls.index("https://zeta.example/undated-low")
+
+    # Pinned domain stays on top during recency sort when personalized, overridden when user_rules={}
+    pinned_rec = app._rank_for_mode(
+        "web", hits, "python asyncio create_task", "v1", None,
+        user_rules={"zeta.example": "pin"}, order="recency",
+    )
+    assert pinned_rec[0].hit.url == "https://zeta.example/undated-low"
+    assert pinned_rec[1].hit.url == "https://pythontutorial.net/new"
+
+    # Website order (Web): alphabetical by host, domain diversification disabled so all 3 docs.python.org stay together
+    web_site = app._rank_for_mode("web", hits, "python asyncio create_task", "v1", None, order="website")
+    site_hosts = [r.hit.domain for r in web_site]
+    assert site_hosts == [
+        "alpha.example",
+        "docs.python.org",
+        "docs.python.org",
+        "docs.python.org",
+        "pythontutorial.net",
+        "zeta.example",
+    ]
+
+    # News mode recency and website sort
+    rec_news = app._rank_for_mode("news", hits, "python asyncio create_task", "v1", None, order="recency")
+    assert [r.hit.url for r in rec_news[:4]] == [
+        "https://pythontutorial.net/new",
+        "https://docs.python.org/mid-2",
+        "https://docs.python.org/third-3",
+        "https://docs.python.org/old-1",
+    ]
+    site_news = app._rank_for_mode("news", hits, "python asyncio create_task", "v1", None, order="website")
+    assert [r.hit.domain for r in site_news] == sorted(r.hit.domain for r in site_news)
+
+
+def test_order_and_verbatim_cache_reuse_api_and_serp_ui(env, monkeypatch):
+    import re
+    import providers
+
+    app = _fresh("app")
+    env.setenv("BRAVE_API_KEY", "test-key")
+    app = _fresh("app")
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_run_engine(client, spec, query, fetch, env_map, timeout, opts,
+                              mode="web", bypass_breaker=False):
+        calls.append((spec.name, mode))
+        return providers.EngineResult(
+            name=spec.name, ok=True, ms=25,
+            hits=[
+                providers.Hit(
+                    title="Coroutines and tasks",
+                    url="https://docs.python.org/3/library/asyncio-task.html",
+                    snippet="Use python asyncio create_task to schedule coroutines.",
+                    engine=spec.name, rank=1, published="5 days ago",
+                ),
+                providers.Hit(
+                    title="Asyncio overview",
+                    url="https://pythontutorial.net/asyncio-overview",
+                    snippet="Learn how async tasks work in Python.",
+                    engine=spec.name, rank=2, published="1 hour ago",
+                ),
+                providers.Hit(
+                    title="Deep dive into python asyncio create_task",
+                    url="https://alpha.dev/create-task",
+                    snippet="Exact match for python asyncio create_task here.",
+                    engine=spec.name, rank=3, published="2 days ago",
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(app, "run_engine", fake_run_engine)
+    client = _SyncASGIClient(app.app)
+    auth_mod = _fresh("auth")
+    token = auth_mod.issue_token("admin")
+    hdrs = {"Cookie": f"{auth_mod.COOKIE_NAME}={token}"}
+
+    # 1. Cold search populates cache (1 upstream call)
+    r1 = client.get("/api/search?q=python+asyncio+create_task&engines=brave", headers=hdrs)
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["order"] == "relevance"
+    assert d1["verbatim"] is False
+    assert len(d1["results"]) == 3
+    assert len(calls) == 1
+
+    # 2. Switching to order=recency and order=website reuses cache with ZERO upstream calls
+    r_rec = client.get("/api/search?q=python+asyncio+create_task&engines=brave&order=recency", headers=hdrs)
+    assert r_rec.status_code == 200
+    d_rec = r_rec.json()
+    assert d_rec["order"] == "recency"
+    assert d_rec["verbatim"] is False
+    assert d_rec["cached_age_s"] is not None
+    assert [x["url"] for x in d_rec["results"]] == [
+        "https://pythontutorial.net/asyncio-overview",
+        "https://alpha.dev/create-task",
+        "https://docs.python.org/3/library/asyncio-task.html",
+    ]
+    assert len(calls) == 1
+
+    r_site = client.get("/api/search?q=python+asyncio+create_task&engines=brave&order=website", headers=hdrs)
+    assert r_site.status_code == 200
+    d_site = r_site.json()
+    assert d_site["order"] == "website"
+    assert [x["url"] for x in d_site["results"]] == [
+        "https://alpha.dev/create-task",
+        "https://docs.python.org/3/library/asyncio-task.html",
+        "https://pythontutorial.net/asyncio-overview",
+    ]
+    assert len(calls) == 1
+
+    # 3. Toggling verbatim=1 filters cached candidates locally with ZERO upstream calls
+    r_verb = client.get("/api/search?q=python+asyncio+create_task&engines=brave&order=recency&verbatim=1", headers=hdrs)
+    assert r_verb.status_code == 200
+    d_verb = r_verb.json()
+    assert d_verb["order"] == "recency"
+    assert d_verb["verbatim"] is True
+    assert [x["url"] for x in d_verb["results"]] == [
+        "https://alpha.dev/create-task",
+        "https://docs.python.org/3/library/asyncio-task.html",
+    ]
+    assert len(calls) == 1
+
+    # 4. Web HTML SERP renders active Order & Verbatim controls and preserves params everywhere
+    html_resp = client.get("/search?q=python+asyncio+create_task&engines=brave&order=recency&verbatim=1", headers=hdrs)
+    assert html_resp.status_code == 200
+    body = html_resp.text
+    assert len(calls) == 1  # Still cached!
+    assert '<details class="fdd is-active"><summary><span class="fdd-lbl">Order</span> <span class="fdd-val">Recency</span>' in body
+    assert 'class="verb-toggle is-active" aria-pressed="true"' in body
+    assert '<span>Verbatim: On</span>' in body
+    # Search form hidden inputs preserve order & verbatim
+    assert '<input type="hidden" name="order" value="recency">' in body
+    assert '<input type="hidden" name="verbatim" value="1">' in body
+    # News tab preserves order & verbatim; Images tab omits them
+    assert 'tab=news&amp;order=recency&amp;verbatim=1' in body
+    assert 'tab=images&amp;order=' not in body
+    assert 'tab=images&amp;verbatim=' not in body
+    # Pagination Next/Prev links preserve order & verbatim
+    import render
+    from merge import MergedHit
+    paged_html = render.results_page(
+        q="python asyncio create_task",
+        hits=[MergedHit(title=f"R{i}", url=f"https://ex.test/{i}", snippet="python asyncio create_task",
+                        engines=["brave"], score=1.0, best_rank=i) for i in range(10)],
+        page=2, per=10, total_unique=30, elapsed=0.1,
+        results=[providers.EngineResult("brave", True, ms=20)],
+        engines_on={"brave"}, all_engines=[providers.BY_NAME["brave"]],
+        time_range="any", ss="moderate", order="recency", verbatim=True,
+    )
+    prev_m = re.search(r'<a class="side" rel="prev" href="([^"]+)"', paged_html)
+    next_m = re.search(r'<a class="side" rel="next" href="([^"]+)"', paged_html)
+    assert prev_m is not None and "order=recency" in prev_m.group(1) and "verbatim=1" in prev_m.group(1)
+    assert next_m is not None and "order=recency" in next_m.group(1) and "verbatim=1" in next_m.group(1)
+
+    # 5. Images mode excludes Order & Verbatim controls
+    img_resp = client.get("/search?q=python+asyncio+create_task&tab=images&engines=brave&order=recency&verbatim=1", headers=hdrs)
+    assert img_resp.status_code == 200
+    assert '<span class="fdd-lbl">Order</span>' not in img_resp.text
+    assert 'class="verb-form"' not in img_resp.text
+
+    # 6. Verbatim zero-match empty state offers Turn off Verbatim and quoted upstream retry
+    r_empty = client.get("/search?q=unmatched_exact_phrase_xyz&engines=brave&verbatim=1", headers=hdrs)
+    assert r_empty.status_code == 200
+    empty_html = r_empty.text
+    assert "No verbatim results for <b>unmatched_exact_phrase_xyz</b>." in empty_html
+    assert "Turn off Verbatim" in empty_html
+    assert 'Search &ldquo;unmatched_exact_phrase_xyz&rdquo; upstream' in empty_html
+    assert "q=%22unmatched_exact_phrase_xyz%22" in empty_html
 

@@ -40,6 +40,7 @@ class ParsedQuery:
     include_paths: tuple[tuple[str, str], ...] = ()  # (domain, /path-prefix)
     after: str = ""            # YYYY-MM-DD
     before: str = ""           # YYYY-MM-DD
+    verbatim: bool = False
 
     @property
     def has_operators(self) -> bool:
@@ -145,11 +146,11 @@ def _parse_date(raw: str, *, end_of_period: bool = False) -> str:
     return f"{year:04d}-{month:02d}-{day:02d}"
 
 
-def parse(raw_query: str) -> ParsedQuery:
+def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
     """Parse site:, -site:, after:, before:, -term, and quoted exact phrases out of a query."""
     raw = (raw_query or "").strip()
     if not raw:
-        return ParsedQuery(raw="", clean_query="")
+        return ParsedQuery(raw="", clean_query="", verbatim=verbatim)
 
     inc: list[str] = []
     inc_paths: list[tuple[str, str]] = []
@@ -225,6 +226,7 @@ def parse(raw_query: str) -> ParsedQuery:
         include_paths=tuple(inc_paths),
         after=after,
         before=before,
+        verbatim=verbatim,
     )
 
 
@@ -240,8 +242,8 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
                 title: str = "", snippet: str = "",
                 published: str | None = None,
                 *, now: datetime | None = None) -> bool:
-    """Enforce parsed site:, -site:, -term, exact phrase, and date bounds locally."""
-    if parsed is None or not parsed.has_operators:
+    """Enforce parsed site:, -site:, -term, exact phrase, verbatim, and date bounds locally."""
+    if parsed is None or not (parsed.has_operators or parsed.verbatim):
         return True
     h = hosts.clean_host(host, url)
     if parsed.include_domains and not any(_host_matches(h, d) for d in parsed.include_domains):
@@ -261,6 +263,14 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
         for phrase in parsed.exact_phrases:
             if phrase.lower() not in haystack:
                 return False
+    if parsed.verbatim:
+        needle = " ".join(parsed.clean_query.replace('"', " ").split()).lower()
+        if needle and not any(
+            needle in " ".join(field.lower().split())
+            for field in (title, snippet, url)
+            if field
+        ):
+            return False
     if parsed.exclude_terms:
         text_hay = " ".join(f"{title} {snippet}".lower().split())
         for term in parsed.exclude_terms:
