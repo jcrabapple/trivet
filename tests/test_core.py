@@ -5667,7 +5667,7 @@ def test_search_rss_and_csv_serializers():
     rows = list(csv.reader(io.StringIO(csv_str)))
     assert rows[0] == ["title", "url", "snippet", "engines", "published", "domain", "source"]
     assert len(rows) == 5
-    assert rows[1][0] == "Python & <XML> Guide\x00"
+    assert rows[1][0] == "Python & <XML> Guide"
     assert rows[1][3] == "brave,exa"
     assert rows[1][5] == "example.com"
     assert rows[1][6] == "Example News"

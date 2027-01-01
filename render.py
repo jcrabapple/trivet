@@ -4244,7 +4244,7 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def _csv_safe(val: object) -> str:
-    s = "" if val is None else str(val)
+    s = "" if val is None else str(val).replace("\x00", "")
     if s and s[0] in _CSV_FORMULA_PREFIXES:
         return "'" + s
     return s
