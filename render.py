@@ -5,13 +5,16 @@ URL you can bookmark or share, and there is no build step.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import time
 from datetime import datetime, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 from html import escape
 from urllib.parse import urlencode, urlsplit
 
@@ -165,6 +168,14 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
   white-space:nowrap;display:inline-flex;align-items:center;gap:3px;min-height:26px;
   padding:2px 6px;border-radius:6px}
 .status .refresh:hover{color:var(--fg);background:var(--chip);text-decoration:none}
+.status-tools{display:inline-flex;align-items:center;gap:10px;min-width:0}
+.status .exports{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.status .exports a{display:inline-flex;align-items:center;gap:4px;color:var(--muted);
+  text-decoration:none;font-size:12px;padding:2px 3px;border-radius:4px}
+.status .exports a:hover{color:var(--fg);text-decoration:none}
+.status .exports svg{width:12px;height:12px;flex:0 0 auto;opacity:.75}
+.status .export-sep{color:var(--muted);opacity:.55;user-select:none}
+.status .status-div{display:inline-block;width:1px;height:12px;background:var(--line);flex:0 0 auto}
 .status .hidden-note{color:var(--muted)}
 .status .hidden-note a{color:var(--link);text-decoration:underline;text-underline-offset:2px}
 .diag{display:contents}
@@ -549,7 +560,12 @@ footer a:hover,footer a:focus-visible{text-decoration:underline}
   form.search input[type=search]{flex:1 1 100%;min-width:0;font-size:16px;
     padding:11px 44px 11px 16px;border-radius:22px}
   header.top form.search button{width:38px;height:38px}
-  .status{margin:8px 0 2px;font-size:12px;gap:6px 8px}
+  .status{grid-template-columns:minmax(0,1fr) auto;margin:8px 0 2px;font-size:12px;gap:4px 8px}
+  .status-main{grid-column:1;grid-row:1}
+  .diag summary{grid-column:2;grid-row:1}
+  .status-tools{grid-column:1 / -1;grid-row:2;gap:8px}
+  .diag::details-content,.diagbody{grid-row:3}
+  .status .exports{gap:4px}
   .status .refresh::after,.diag summary::after{content:"";position:absolute;inset:-8px -4px}
   /* compact dropdown bar wraps cleanly on phones; open menus span full width so
      they never clip past a 320-390px viewport edge */
@@ -1398,9 +1414,15 @@ def layout(
     extra_css: str = "",
     include_suggest: bool = False,
     include_app_js: bool = True,
+    rss_url: str = "",
 ) -> str:
     theme_attr = f' data-theme="{escape(theme)}"' if theme in ("light", "dark") else ""
     extra_style = f"\n<style>{extra_css}</style>" if extra_css else ""
+    rss_tag = (
+        f'\n<link rel="alternate" type="application/rss+xml" title="{escape(title)}" '
+        f'href="{escape(rss_url)}">'
+        if rss_url else ""
+    )
     help_html = KB_HELP_HTML if include_app_js else ""
     scripts = []
     if include_suggest:
@@ -1414,7 +1436,7 @@ def layout(
 <title>{escape(title)}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="search" type="application/opensearchdescription+xml" title="trivet"
-      href="/opensearch.xml">
+      href="/opensearch.xml">{rss_tag}
 <link rel="stylesheet" href="{CSS_URL}">{extra_style}</head>
 <body data-imp="{escape(impression_id)}">{body}{help_html}{scripts_html}</body></html>"""
 
@@ -1431,6 +1453,7 @@ def _page(
     main_attrs: str = "",
     include_suggest: bool = False,
     include_app_js: bool = True,
+    rss_url: str = "",
 ) -> str:
     """Shared document shell with skip link, optional top-level header/footer, and <main>."""
     skip = '<a class="skip-link" href="#main">Skip to main content</a>'
@@ -1449,6 +1472,7 @@ def _page(
         extra_css=extra_css,
         include_suggest=include_suggest,
         include_app_js=include_app_js,
+        rss_url=rss_url,
     )
 
 
@@ -2661,7 +2685,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  order: str = "relevance",
                  verbatim: bool = False,
                  auth_enabled: bool = False,
-                 domain_flash: dict | None = None) -> str:
+                 domain_flash: dict | None = None,
+                 feed_token: str = "") -> str:
     by_name = {s.name: s for s in all_engines}
     cap_slug = getattr(capsule, "slug", "") if (capsule and mode == "web") else ""
     order = order if (mode != "images" and order in ("relevance", "recency", "website")) else "relevance"
@@ -2716,6 +2741,52 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     refresh_link = (
         f'<a class="refresh" href="{escape(refresh_url)}" '
         f'title="Search the engines again instead of using the cache">↻ Refresh</a>'
+    )
+    rss_overrides: dict[str, object] = {"format": "rss"}
+    if feed_token:
+        rss_overrides["token"] = feed_token
+    rss_url = (
+        _search_url(q, engines_on, time_range, ss, per, mode, page=None,
+                    capsule=cap_slug, img_size=img_size, duration=duration,
+                    web_override=web_override, personalized=personalized,
+                    order=order, verbatim=verbatim,
+                    **rss_overrides)
+        if q else ""
+    )
+    csv_url = (
+        _search_url(q, engines_on, time_range, ss, per, mode,
+                    page=page if page > 1 else None,
+                    capsule=cap_slug, img_size=img_size, duration=duration,
+                    web_override=web_override, personalized=personalized,
+                    order=order, verbatim=verbatim,
+                    format="csv")
+        if q else ""
+    )
+    json_url = (
+        _search_url(q, engines_on, time_range, ss, per, mode,
+                    page=page if page > 1 else None,
+                    capsule=cap_slug, img_size=img_size, duration=duration,
+                    web_override=web_override, personalized=personalized,
+                    order=order, verbatim=verbatim,
+                    format="json")
+        if q else ""
+    )
+    rss_icon = (
+        '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/>'
+        '<circle cx="5" cy="19" r="1.5" fill="currentColor" stroke="none"/></svg>'
+    )
+    exports_html = (
+        f'<span class="exports" aria-label="Export search results">'
+        f'<a href="{escape(rss_url)}" title="Export as RSS">{rss_icon}<span>RSS</span></a>'
+        f'<span class="export-sep" aria-hidden="true">·</span>'
+        f'<a href="{escape(csv_url)}" title="Export as CSV">CSV</a>'
+        f'<span class="export-sep" aria-hidden="true">·</span>'
+        f'<a href="{escape(json_url)}" title="Export as JSON">JSON</a>'
+        f'</span>'
+        f'<span class="status-div" aria-hidden="true"></span>'
+        if q else ""
     )
 
     reps = reps or {}
@@ -2942,7 +3013,9 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
       <span class="ssep" aria-hidden="true">·</span>
       {timing}
     </div>
-    {refresh_link}
+    <div class="status-tools">
+      {exports_html}{refresh_link}
+    </div>
     <details class="diag"{diag_open}>
       <summary aria-label="Search details: {answer_hint}">
         <span class="dtxt">Details</span><span class="plus" aria-hidden="true"></span>
@@ -3097,7 +3170,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     title_prefix = f"{q} · {capsule.name}" if (q and capsule and mode == "web") else q
     return _page(f"{title_prefix} · trivet" if title_prefix else "trivet", main_html,
                  header=header, footer=footer, theme=theme,
-                 impression_id=impression_id, include_suggest=suggest)
+                 impression_id=impression_id, include_suggest=suggest,
+                 rss_url=rss_url)
 
 
 def _safe_href(url: str) -> str:
@@ -4687,6 +4761,121 @@ def opensearch_xml(base: str, suggest_url: str = "") -> str:
         '  <InputEncoding>UTF-8</InputEncoding>\n'
         '</OpenSearchDescription>'
     )
+
+
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _xml_escape(val: str | None) -> str:
+    if not val:
+        return ""
+    return escape(_XML_CTRL_RE.sub("", str(val)))
+
+
+def _rss_pubdate(raw: str | None) -> str:
+    """Convert an absolute date string to an RFC 2822 GMT date for RSS <pubDate>."""
+    if not raw:
+        return ""
+    text = " ".join(str(raw).strip().split())
+    if not text:
+        return ""
+    dt: datetime | None = None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    if dt is None and "," in text:
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            pass
+    if dt is None:
+        for fmt in ("%B %d, %Y", "%b %d, %Y", "%d %b %Y", "%d %B %Y"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return format_datetime(dt.astimezone(timezone.utc), usegmt=True)
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def search_rss_xml(q: str, hits: list[MergedHit], *, link: str = "", mode: str = "web") -> str:
+    """Render search results as a valid RSS 2.0 XML document."""
+    chan_title = f"{q} · trivet" if q else "trivet"
+    chan_desc = f"Trivet {mode} search results for {q}" if q else "Trivet search results"
+    chan_link = link or "/search"
+    items: list[str] = []
+    for h in hits:
+        title = h.title or h.url
+        url = h.url or ""
+        snippet = (h.snippet or "").strip()
+        engine_names = [BY_NAME[e].label if e in BY_NAME else e for e in h.engines]
+        if engine_names:
+            attrib = f"Found by {', '.join(engine_names)}"
+            desc = f"{snippet}\n\n{attrib}" if snippet else attrib
+        else:
+            desc = snippet
+        pub = _rss_pubdate(h.published)
+        lines = [
+            "    <item>",
+            f"      <title>{_xml_escape(title)}</title>",
+            f"      <link>{_xml_escape(url)}</link>",
+            f'      <guid isPermaLink="true">{_xml_escape(url)}</guid>',
+            f"      <description>{_xml_escape(desc)}</description>",
+        ]
+        if pub:
+            lines.append(f"      <pubDate>{_xml_escape(pub)}</pubDate>")
+        for eng in h.engines:
+            lines.append(f"      <category>{_xml_escape(eng)}</category>")
+        lines.append("    </item>")
+        items.append("\n".join(lines))
+    items_block = ("\n" + "\n".join(items)) if items else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<rss version="2.0">\n'
+        '  <channel>\n'
+        f'    <title>{_xml_escape(chan_title)}</title>\n'
+        f'    <link>{_xml_escape(chan_link)}</link>\n'
+        f'    <description>{_xml_escape(chan_desc)}</description>'
+        f'{items_block}\n'
+        '  </channel>\n'
+        '</rss>'
+    )
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(val: object) -> str:
+    s = "" if val is None else str(val).replace("\x00", "")
+    if s and s[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + s
+    return s
+
+
+def search_csv(hits: list[MergedHit]) -> str:
+    """Render search results as CSV with formula-injection neutralization."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow(["title", "url", "snippet", "engines", "published", "domain", "source"])
+    for h in hits:
+        writer.writerow([
+            _csv_safe(h.title),
+            _csv_safe(h.url),
+            _csv_safe(h.snippet),
+            _csv_safe(",".join(h.engines)),
+            _csv_safe(h.published or ""),
+            _csv_safe(h.domain),
+            _csv_safe(h.source_name or h.domain),
+        ])
+    return buf.getvalue()
 
 
 FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="#1a4fd6"><path d="M4 7H28L26 10H6Z"/><path d="M8 10H13L12 26H7Z"/><path d="M14 10H18V26H14Z"/><path d="M19 10H24L25 26H20Z"/></svg>"""

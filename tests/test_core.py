@@ -7530,3 +7530,316 @@ def test_order_and_verbatim_cache_reuse_api_and_serp_ui(env, monkeypatch):
     assert 'Search &ldquo;unmatched_exact_phrase_xyz&rdquo; upstream' in empty_html
     assert "q=%22unmatched_exact_phrase_xyz%22" in empty_html
 
+
+def test_search_rss_and_csv_serializers():
+    import csv
+    import io
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    from merge import MergedHit
+    import render as rd
+
+    hits = [
+        MergedHit(
+            title="Python & <XML> Guide\x00",
+            url="https://example.com/py?a=1&b=2",
+            snippet="Clean snippet\x0b with <tags> & details.",
+            engines=["brave", "exa"],
+            score=0.95,
+            published="2026-05-10T14:30:00Z",
+            source_name="Example News",
+        ),
+        MergedHit(
+            title="=SUM(A1:A2)",
+            url="https://evil.example/sheet",
+            snippet="+cmd|' /C calc'!A0",
+            engines=["serper"],
+            score=0.5,
+            published="2 hours ago",  # relative/non-RFC2822 -> omitted from <pubDate>
+        ),
+        MergedHit(
+            title="-1+1",
+            url="https://example.org/minus",
+            snippet="@RISK\tcell",
+            engines=["brave"],
+            score=0.4,
+            published="not-a-valid-date",
+        ),
+        MergedHit(
+            title="\tTabTitle",
+            url="https://example.net/tab",
+            snippet="\rCRSnippet",
+            engines=["brave"],
+            score=0.3,
+            published="Tue, 10 Nov 2026 11:00:00 GMT",
+        ),
+    ]
+
+    xml_str = rd.search_rss_xml("python <test>", hits, link="https://trivet.local/search?q=python+%3Ctest%3E")
+    root = ET.fromstring(xml_str)
+    assert root.tag == "rss"
+    assert root.attrib["version"] == "2.0"
+    channel = root.find("channel")
+    assert channel is not None
+    assert channel.findtext("title") == "python <test> · trivet"
+    assert channel.findtext("link") == "https://trivet.local/search?q=python+%3Ctest%3E"
+    items = channel.findall("item")
+    assert len(items) == 4
+    assert items[0].findtext("title") == "Python & <XML> Guide"
+    assert items[0].findtext("link") == "https://example.com/py?a=1&b=2"
+    assert items[0].findtext("guid") == "https://example.com/py?a=1&b=2"
+    assert "Found by Brave, Exa" in (items[0].findtext("description") or "")
+    assert [c.text for c in items[0].findall("category")] == ["brave", "exa"]
+    pub0 = items[0].findtext("pubDate")
+    assert pub0 and parsedate_to_datetime(pub0).year == 2026
+    # Unparseable/relative dates must be omitted instead of emitting malformed <pubDate>.
+    assert items[1].find("pubDate") is None
+    assert items[2].find("pubDate") is None
+    pub3 = items[3].findtext("pubDate")
+    assert pub3 and parsedate_to_datetime(pub3).year == 2026
+
+    # Empty hit list produces a valid empty RSS <channel>.
+    empty_xml = ET.fromstring(rd.search_rss_xml("nothing", []))
+    assert empty_xml.find("channel") is not None
+    assert empty_xml.find("channel").findall("item") == []
+
+    # CSV header, row values, and formula-injection escaping for =, +, -, @, \t, \r.
+    csv_str = rd.search_csv(hits)
+    rows = list(csv.reader(io.StringIO(csv_str)))
+    assert rows[0] == ["title", "url", "snippet", "engines", "published", "domain", "source"]
+    assert len(rows) == 5
+    assert rows[1][0] == "Python & <XML> Guide"
+    assert rows[1][3] == "brave,exa"
+    assert rows[1][5] == "example.com"
+    assert rows[1][6] == "Example News"
+    assert rows[2][0] == "'=SUM(A1:A2)"
+    assert rows[2][2] == "'+cmd|' /C calc'!A0"
+    assert rows[3][0] == "'-1+1"
+    assert rows[3][2] == "'@RISK\tcell"
+    assert rows[4][0] == "'\tTabTitle"
+    assert rows[4][2] == "'\rCRSnippet"
+
+    # Empty hit list produces header-only CSV.
+    empty_rows = list(csv.reader(io.StringIO(rd.search_csv([]))))
+    assert empty_rows == [["title", "url", "snippet", "engines", "published", "domain", "source"]]
+
+
+def test_search_export_formats_and_serp_links(env, monkeypatch):
+    import base64
+    import csv
+    import io
+    import xml.etree.ElementTree as ET
+    from merge import MergedHit
+    from providers import EngineResult, Hit
+    from ranking import Ranked
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["exa"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "k1", "EXA_API_KEY": "k2"}
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    sample_hit = MergedHit(
+        title="FastAPI Docs",
+        url="https://fastapi.tiangolo.com/",
+        snippet="FastAPI framework, high performance.",
+        engines=["brave"],
+        score=0.91,
+        published="2026-04-01T00:00:00Z",
+    )
+
+    async def fake_search(q, chosen, page, per, ss, time_range, **kw):
+        er = EngineResult(name="brave", ok=True, ms=42, hits=[
+            Hit(title=sample_hit.title, url=sample_hit.url, snippet=sample_hit.snippet,
+                engine="brave", rank=1, published=sample_hit.published)
+        ])
+        return {
+            "results": [er],
+            "merged": [sample_hit],
+            "ranked": [Ranked(hit=sample_hit, score=sample_hit.score)],
+            "reps": {},
+            "user_rules": {},
+            "blocked_count": 0,
+            "window": [sample_hit],
+            "elapsed": 0.05,
+            "fetch": 1,
+            "cached_age": None,
+            "personalized": kw.get("personalized", True),
+        }
+
+    impressions_logged = []
+    answers_called = []
+
+    def fake_log_impression(*args, **kwargs):
+        impressions_logged.append((args, kwargs))
+
+    async def fake_answers_get(*args, **kwargs):
+        answers_called.append((args, kwargs))
+        raise AssertionError("answers.get should not be called for export formats")
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+    monkeypatch.setattr(app_mod.feedback, "log_impression", fake_log_impression)
+    monkeypatch.setattr(app_mod.answers, "get", fake_answers_get)
+
+    # Unknown format -> HTTP 400.
+    bad = client.get("/search?q=fastapi&format=xml", headers=hdrs)
+    assert bad.status_code == 400
+
+    # RSS format -> valid RSS 2.0 XML, proper media type, no impression/answer calls.
+    rss = client.get("/search?q=fastapi&format=rss&answer=1", headers=hdrs)
+    assert rss.status_code == 200
+    assert rss.headers["content-type"].startswith("application/rss+xml")
+    rss_root = ET.fromstring(rss.text)
+    items = rss_root.findall("./channel/item")
+    assert len(items) == 1
+    assert items[0].findtext("title") == "FastAPI Docs"
+    assert "token=" not in (rss_root.findtext("./channel/link") or "")
+
+    # CSV format -> attachment download, proper media type, valid rows.
+    csv_resp = client.get("/search?q=fastapi&format=csv&answer=1", headers=hdrs)
+    assert csv_resp.status_code == 200
+    assert csv_resp.headers["content-type"].startswith("text/csv")
+    assert 'filename="trivet-results.csv"' in csv_resp.headers["content-disposition"]
+    csv_rows = list(csv.reader(io.StringIO(csv_resp.text)))
+    assert csv_rows[0] == ["title", "url", "snippet", "engines", "published", "domain", "source"]
+    assert csv_rows[1][0] == "FastAPI Docs"
+    assert csv_rows[1][1] == "https://fastapi.tiangolo.com/"
+
+    # JSON format -> parity with /api/search structured result rows.
+    json_resp = client.get("/search?q=fastapi&format=json&answer=1", headers=hdrs)
+    api_resp = client.get("/api/search?q=fastapi", headers=hdrs)
+    assert json_resp.status_code == 200
+    assert api_resp.status_code == 200
+    j_body = json_resp.json()
+    a_body = api_resp.json()
+    assert j_body["query"] == a_body["query"] == "fastapi"
+    assert j_body["results"] == a_body["results"]
+    assert j_body["results"][0]["title"] == "FastAPI Docs"
+
+    # Non-HTML exports did not log impressions or trigger quick answers.
+    assert impressions_logged == []
+    assert answers_called == []
+
+    # Edge cases: empty query, bang query, and instant-only query return valid empty RSS/CSV without redirecting.
+    for edge_q in ("", "!w+fastapi", "2%2B2"):
+        r_rss = client.get(f"/search?q={edge_q}&format=rss", headers=hdrs)
+        assert r_rss.status_code == 200
+        assert ET.fromstring(r_rss.text).findall("./channel/item") == []
+        r_csv = client.get(f"/search?q={edge_q}&format=csv", headers=hdrs)
+        assert r_csv.status_code == 200
+        assert list(csv.reader(io.StringIO(r_csv.text))) == [
+            ["title", "url", "snippet", "engines", "published", "domain", "source"]
+        ]
+
+    # HTML SERP includes RSS autodiscovery <link> and RSS/CSV/JSON export links preserving active filters.
+    html_resp = client.get(
+        "/search?q=fastapi&tab=news&time=week&ss=strict&engines=brave&per=20&personalized=0",
+        headers=hdrs,
+    )
+    assert html_resp.status_code == 200
+    assert 'rel="alternate" type="application/rss+xml"' in html_resp.text
+    assert 'title="Export as RSS"' in html_resp.text
+    assert 'title="Export as CSV"' in html_resp.text
+    assert 'title="Export as JSON"' in html_resp.text
+    for expected_param in ("q=fastapi", "tab=news", "time=week", "ss=strict", "engines=brave", "per=20", "personalized=0"):
+        assert expected_param in html_resp.text
+    assert "format=rss" in html_resp.text
+    assert "format=csv" in html_resp.text
+    assert "format=json" in html_resp.text
+
+
+def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
+    import base64
+    import re
+    import xml.etree.ElementTree as ET
+    from merge import MergedHit
+    from providers import EngineResult, Hit
+    from ranking import Ranked
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "k1"}
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    sample_hit = MergedHit(
+        title="Trivet RSS Item",
+        url="https://example.com/rss-item",
+        snippet="Scoped feed token test.",
+        engines=["brave"],
+        score=0.88,
+    )
+
+    async def fake_search(q, chosen, page, per, ss, time_range, **kw):
+        er = EngineResult(name="brave", ok=True, ms=15, hits=[
+            Hit(title=sample_hit.title, url=sample_hit.url, snippet=sample_hit.snippet, engine="brave", rank=1)
+        ])
+        return {
+            "results": [er], "merged": [sample_hit],
+            "ranked": [Ranked(hit=sample_hit, score=sample_hit.score)],
+            "reps": {}, "user_rules": {}, "blocked_count": 0,
+            "window": [sample_hit], "elapsed": 0.02, "fetch": 1,
+            "cached_age": None, "personalized": True,
+        }
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+
+    ftok = app_mod.auth.feed_token()
+    stok = app_mod.auth.suggest_token()
+    assert ftok and stok and ftok != stok
+    assert app_mod.auth.verify_feed_token(ftok)
+    assert not app_mod.auth.verify_feed_token(stok)
+    assert not app_mod.auth.verify_suggest_token(ftok)
+
+    # Protected instance blocks unauthenticated/bad/suggest tokens on /search?format=rss.
+    for blocked_url in (
+        "/search?q=trivet&format=rss",
+        "/search?q=trivet&format=rss&token=bad",
+        f"/search?q=trivet&format=rss&token={stok}",
+    ):
+        resp = client.get(blocked_url, follow_redirects=False)
+        assert resp.status_code == 303
+        assert resp.headers["location"].startswith("/login")
+
+    # Valid feed_token allows GET /search?format=rss only (not csv, json, or html).
+    ok_rss = client.get(f"/search?q=trivet&format=rss&token={ftok}", follow_redirects=False)
+    assert ok_rss.status_code == 200
+    assert ok_rss.headers["content-type"].startswith("application/rss+xml")
+    assert ET.fromstring(ok_rss.text).findtext("./channel/item/title") == "Trivet RSS Item"
+    for other_url in (
+        f"/search?q=trivet&format=csv&token={ftok}",
+        f"/search?q=trivet&format=json&token={ftok}",
+        f"/search?q=trivet&token={ftok}",
+    ):
+        resp = client.get(other_url, follow_redirects=False)
+        assert resp.status_code == 303
+        assert resp.headers["location"].startswith("/login")
+
+    # Authenticated HTML SERP embeds token= in RSS URLs only, not CSV/JSON URLs.
+    page = client.get("/search?q=trivet", headers=hdrs)
+    assert page.status_code == 200
+    alt_match = re.search(r'<link rel="alternate" type="application/rss\+xml"[^>]+href="([^"]+)"', page.text)
+    assert alt_match and f"token={ftok}" in alt_match.group(1)
+    rss_href = re.search(r'<a href="([^"]+)" title="Export as RSS">', page.text)
+    csv_href = re.search(r'<a href="([^"]+)" title="Export as CSV">', page.text)
+    json_href = re.search(r'<a href="([^"]+)" title="Export as JSON">', page.text)
+    assert rss_href and f"token={ftok}" in rss_href.group(1)
+    assert csv_href and "token=" not in csv_href.group(1)
+    assert json_href and "token=" not in json_href.group(1)
+
+    # Epoch bump revokes older feed tokens.
+    env.setenv("TRIVET_SESSION_EPOCH", "1")
+    revoked = client.get(f"/search?q=trivet&format=rss&token={ftok}", follow_redirects=False)
+    assert revoked.status_code == 303
+    assert revoked.headers["location"].startswith("/login")
+
+    # When auth is disabled, rendered RSS URLs omit token=.
+    monkeypatch.setattr(app_mod, "AUTH_USER", "")
+    monkeypatch.setattr(app_mod, "AUTH_PASS", "")
+    open_page = client.get("/search?q=trivet")
+    assert open_page.status_code == 200
+    open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
+    assert open_rss and "token=" not in open_rss.group(1)
+
