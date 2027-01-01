@@ -535,6 +535,9 @@ footer a{color:var(--muted)}
 .prefs .sub{font-size:12px;color:var(--muted);margin-left:auto}
 .prefs button{background:var(--accent);color:var(--accent-fg);border:0;border-radius:8px;
   padding:10px 18px;font-weight:600;cursor:pointer}
+.slist{list-style:none;margin:0;padding:0}
+.slist>li{margin:0;padding:0}
+.srow-title{display:inline;margin:0;font-size:inherit;font-weight:700;line-height:inherit}
 .kbd{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;
   padding:0 5px;margin-left:8px}
 .kb-help{position:fixed;right:20px;bottom:20px;z-index:90;width:296px;max-width:calc(100vw - 28px);
@@ -1515,6 +1518,77 @@ def _settings_tabs(active: str) -> str:
         for key, href, label in items
     ]
     return f'<nav class="stabs" aria-label="Settings sections">{"".join(bits)}</nav>'
+
+
+def _settings_list(items: list[str], list_class: str, empty_text: str = "") -> str:
+    """Wrap non-empty settings rows in a semantic ul/li list; otherwise render p.empty."""
+    if not items:
+        return f'<p class="empty">{escape(empty_text)}</p>' if empty_text else ""
+    lis = "".join(f"<li>{item}</li>" for item in items)
+    return f'<ul class="slist {escape(list_class)}" role="list">{lis}</ul>'
+
+
+def _action_aria_label(label: str, item: str, *, context: str = "") -> str:
+    """Build a WCAG 2.5.3-compliant aria-label starting with the exact visible label."""
+    parts = [label.strip()]
+    if context:
+        parts.append(context.strip())
+    parts.append(item)
+    return " ".join(p for p in parts if p)
+
+
+def _settings_action_button(
+    label: str,
+    item: str,
+    *,
+    context: str = "",
+    cls: str = "",
+    btn_type: str = "",
+    name: str = "",
+    value: str = "",
+    formnovalidate: bool = False,
+    disabled: bool = False,
+    title: str = "",
+    confirm: str = "",
+) -> str:
+    """Render a settings row button with an escaped item-scoped aria-label."""
+    aria = _action_aria_label(label, item, context=context)
+    attrs: list[str] = []
+    if btn_type:
+        attrs.append(f'type="{escape(btn_type)}"')
+    if cls:
+        attrs.append(f'class="{escape(cls)}"')
+    if name:
+        attrs.append(f'name="{escape(name)}"')
+    if value:
+        attrs.append(f'value="{escape(value)}"')
+    if formnovalidate:
+        attrs.append("formnovalidate")
+    if title:
+        attrs.append(f'title="{escape(title)}"')
+    if confirm:
+        attrs.append(f'data-confirm="{escape(confirm)}"')
+    attrs.append(f'aria-label="{escape(aria)}"')
+    if disabled:
+        attrs.append("disabled")
+    return f'<button {" ".join(attrs)}>{escape(label)}</button>'
+
+
+def _settings_action_link(
+    label: str,
+    item: str,
+    href: str,
+    *,
+    context: str = "",
+    cls: str = "btnlink",
+) -> str:
+    """Render a settings row link with an escaped item-scoped aria-label."""
+    aria = _action_aria_label(label, item, context=context)
+    cls_attr = f' class="{escape(cls)}"' if cls else ""
+    return (
+        f'<a{cls_attr} href="{escape(href)}" '
+        f'aria-label="{escape(aria)}">{escape(label)}</a>'
+    )
 
 
 def _highlight_snippet(snippet: str, query: str) -> str:
@@ -3491,18 +3565,45 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
             if overridden else
             "Remove this key? The engine stops working until a new one is saved."
         )
-        remove = (f'<button class="kdel" name="action" value="delete" formnovalidate'
-                  f' data-confirm="{escape(remove_prompt)}"{disabled}>Remove</button>'
-                  if stored else "")
+        remove = (
+            _settings_action_button(
+                "Remove",
+                spec.label,
+                context="API key for",
+                cls="kdel",
+                name="action",
+                value="delete",
+                formnovalidate=True,
+                disabled=not can_store,
+                confirm=remove_prompt,
+            )
+            if stored else ""
+        )
         test_btn = (
-            '<button class="ktest" name="action" value="test" formnovalidate '
-            'title="Run a live 1-result probe and clear any cooldown">Test</button>'
+            _settings_action_button(
+                "Test",
+                spec.label,
+                context="API key for",
+                cls="ktest",
+                name="action",
+                value="test",
+                formnovalidate=True,
+                title="Run a live 1-result probe and clear any cooldown",
+            )
             if active else ""
+        )
+        save_btn = _settings_action_button(
+            "Save",
+            spec.label,
+            context="API key for",
+            name="action",
+            value="save",
+            disabled=not can_store,
         )
         return f"""<form class="krow" method="post" action="/settings/keys" autocomplete="off">
       <input type="hidden" name="csrf" value="{escape(csrf)}">
       <input type="hidden" name="key" value="{escape(key_name)}">
-      <div class="kname"><b>{escape(spec.label)}</b>
+      <div class="kname"><h2 class="srow-title">{escape(spec.label)}</h2>
         <span class="ksub">{escape(spec.tier)} · {escape(key_name)}</span></div>
       <div class="kstate-cell">{state}</div>
       <input class="kinput" type="text" name="value" placeholder="paste key"
@@ -3510,10 +3611,10 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
              autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
              data-1p-ignore data-bwignore data-lpignore="true"
              data-protonpass-ignore="true" data-form-type="other" required{disabled}>
-      <div class="kacts"><button name="action" value="save"{disabled}>Save</button>{test_btn}{remove}</div>
+      <div class="kacts">{save_btn}{test_btn}{remove}</div>
     </form>"""
 
-    rows = "".join(row(s) for s in engines)
+    rows_list = _settings_list([row(s) for s in engines], "keys")
     banner = ""
     if not can_store:
         banner = (
@@ -3541,7 +3642,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
   Keys are encrypted with AES-256-GCM before they touch the database, and the page
   only ever shows the last four characters. Leaving a field blank changes nothing.</p>
   {banner}{msg}
-  <div class="keys">{rows}</div>
+  {rows_list}
   <p style="color:var(--muted);font-size:12px;margin-top:16px">
   An engine appears in Preferences as soon as its key is saved. Keys set here win over
   a <code>.env</code> file; an exported environment variable wins over both.</p>
@@ -3614,9 +3715,15 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
             f'{escape(domains.ACTION_LABELS[a])}</option>'
             for a in domains.VALID_ACTIONS
         )
+        update_btn = _settings_action_button(
+            "Update", dom, context="rule for", btn_type="submit"
+        )
+        remove_btn = _settings_action_button(
+            "Remove", dom, context="rule for", cls="kdel", btn_type="submit"
+        )
         return f"""<div class="drow">
       <div class="dinfo">
-        <b>{escape(dom)}</b>
+        <h2 class="srow-title">{escape(dom)}</h2>
         <span class="dtag" data-act="{escape(act)}">{escape(domains.ACTION_LABELS.get(act, act))}</span>
         {f'<span class="dnote">{escape(note)}</span>' if note else ''}
       </div>
@@ -3627,20 +3734,24 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
           <input type="hidden" name="domain" value="{escape(dom)}">
           <input type="hidden" name="note" value="{escape(note)}">
           <select name="action" aria-label="Action for {escape(dom)}">{opts}</select>
-          <button type="submit">Update</button>
+          {update_btn}
         </form>
         <form method="post" action="/settings/domains" class="dinline">
           <input type="hidden" name="csrf" value="{escape(csrf)}">
           <input type="hidden" name="mode" value="delete">
           <input type="hidden" name="domain" value="{escape(dom)}">
-          <button type="submit" class="kdel">Remove</button>
+          {remove_btn}
         </form>
       </div>
     </div>"""
 
-    rule_rows = "".join(_row(r) for r in rules) or (
-        '<p class="empty">No personal domain rules yet. Use the ··· menu on any search '
-        'result or add a domain above.</p>'
+    rules_list = _settings_list(
+        [_row(r) for r in rules],
+        "dlist",
+        empty_text=(
+            "No personal domain rules yet. Use the ··· menu on any search "
+            "result or add a domain above."
+        ),
     )
     msg_html = f'<p class="ok-msg">{escape(message)}</p>' if message else ""
     err_html = f'<p class="warn">{escape(error)}</p>' if error else ""
@@ -3662,7 +3773,7 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
     <input type="text" name="note" placeholder="Optional note" aria-label="Optional note">
     <button type="submit" class="primary">Add rule</button>
   </form>
-  <div class="dlist">{rule_rows}</div>
+  {rules_list}
   <details class="io">
     <summary>Import &amp; export (JSON or uBlacklist)</summary>
     <div class="iobody">
@@ -3761,31 +3872,43 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
         if c.time_range and c.time_range != "any":
             meta_bits.append(f"default time: {c.time_range}")
         burl = f"{base_url}/search?capsule={c.slug}&q=%s" if base_url else f"/search?capsule={c.slug}&q=%s"
+        toggle_btn = _settings_action_button(
+            toggle_lbl, c.name, context="capsule", btn_type="submit"
+        )
         actions = [
             f'<form method="post" action="/settings/capsules" class="dinline">'
             f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
             f'<input type="hidden" name="action" value="toggle">'
             f'<input type="hidden" name="slug" value="{escape(c.slug)}">'
             f'<input type="hidden" name="enabled" value="{next_en}">'
-            f'<button type="submit">{toggle_lbl}</button></form>'
+            f'{toggle_btn}</form>'
         ]
         if not c.builtin:
             actions.append(
-                f'<a class="btnlink" href="/settings/capsules?edit={escape(c.slug)}">Edit</a>'
+                _settings_action_link(
+                    "Edit", c.name, f"/settings/capsules?edit={c.slug}", context="capsule"
+                )
+            )
+            delete_btn = _settings_action_button(
+                "Delete",
+                c.name,
+                context="capsule",
+                cls="kdel",
+                btn_type="submit",
+                confirm=f"Delete capsule {c.name}?",
             )
             actions.append(
                 f'<form method="post" action="/settings/capsules" class="dinline">'
                 f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
                 f'<input type="hidden" name="action" value="delete">'
                 f'<input type="hidden" name="slug" value="{escape(c.slug)}">'
-                f'<button type="submit" class="kdel" '
-                f'data-confirm="Delete capsule {escape(c.name)}?">Delete</button></form>'
+                f'{delete_btn}</form>'
             )
         cls = "ccard" + ("" if c.enabled else " is-off")
         return f"""<div class="{cls}">
       <div class="chead">
         <div>
-          <b>{escape(c.name)}</b>
+          <h3 class="srow-title">{escape(c.name)}</h3>
           <span class="cstate">{escape(status)}</span>
         </div>
         <div class="dcontrols">{"".join(actions)}</div>
@@ -3795,9 +3918,11 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
       <div class="curl"><span>Bookmark / browser URL</span><code>{escape(burl)}</code></div>
     </div>"""
 
-    builtin_html = "".join(_cap_card(c) for c in builtins)
-    custom_html = "".join(_cap_card(c) for c in customs) or (
-        '<p class="empty">No custom capsules yet. Create one below to scope searches to your favorite sites.</p>'
+    builtin_list = _settings_list([_cap_card(c) for c in builtins], "clist")
+    custom_list = _settings_list(
+        [_cap_card(c) for c in customs],
+        "clist",
+        empty_text="No custom capsules yet. Create one below to scope searches to your favorite sites.",
     )
 
     ed_name = editing.name if editing else ""
@@ -3827,9 +3952,9 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
   browser search keyword.</p>
   {msg_html}{err_html}
   <h2 class="sect">Built-in capsules</h2>
-  <div class="clist">{builtin_html}</div>
+  {builtin_list}
   <h2 class="sect">Custom capsules</h2>
-  <div class="clist">{custom_html}</div>
+  {custom_list}
   <form class="cform" method="post" action="/settings/capsules">
     <h2 class="sect" style="margin-top:0">{escape(form_title)}</h2>
     <input type="hidden" name="csrf" value="{escape(csrf)}">
@@ -3920,27 +4045,42 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
     """Manage custom user !bangs that override the built-in Kagi bang dataset."""
     def _row(b: dict) -> str:
         trig = b["trigger"]
+        bang_item = f"!{trig}"
+        edit_link = _settings_action_link(
+            "Edit", bang_item, f"/settings/bangs?edit={trig}", context="bang"
+        )
+        delete_btn = _settings_action_button(
+            "Delete",
+            bang_item,
+            context="bang",
+            cls="kdel",
+            btn_type="submit",
+            confirm=f"Delete custom bang !{trig}?",
+        )
         return f"""<div class="brow">
       <div class="binfo">
         <span class="btrig">!{escape(trig)}</span>
-        <b>{escape(b["name"])}</b>
+        <h3 class="srow-title">{escape(b["name"])}</h3>
         <span class="burl">{escape(b["template"])}</span>
       </div>
       <div class="dcontrols">
-        <a class="btnlink" href="/settings/bangs?edit={escape(trig)}">Edit</a>
+        {edit_link}
         <form method="post" action="/settings/bangs" class="dinline">
           <input type="hidden" name="csrf" value="{escape(csrf)}">
           <input type="hidden" name="action" value="delete">
           <input type="hidden" name="trigger" value="{escape(trig)}">
-          <button type="submit" class="kdel"
-                  data-confirm="Delete custom bang !{escape(trig)}?">Delete</button>
+          {delete_btn}
         </form>
       </div>
     </div>"""
 
-    rows_html = "".join(_row(b) for b in custom_bangs) or (
-        '<p class="empty">No custom bangs yet. Add shortcuts for your own sites, '
-        'self-hosted services, or overrides of built-in bangs below.</p>'
+    bangs_list = _settings_list(
+        [_row(b) for b in custom_bangs],
+        "blist",
+        empty_text=(
+            "No custom bangs yet. Add shortcuts for your own sites, "
+            "self-hosted services, or overrides of built-in bangs below."
+        ),
     )
     ed_trig = editing["trigger"] if editing else ""
     ed_name = editing["name"] if editing else ""
@@ -3978,7 +4118,7 @@ def bangs_page(custom_bangs: list[dict], builtin_count: int, editing: dict | Non
     </div>
   </form>
   <h2 class="sect">Your custom bangs ({len(custom_bangs)})</h2>
-  <div class="blist">{rows_html}</div>
+  {bangs_list}
   <p style="margin-top:18px;font-size:13px;display:flex;gap:14px;flex-wrap:wrap">
     <a href="/preferences">← Preferences</a>
     <a href="/settings/capsules">Capsules →</a>
