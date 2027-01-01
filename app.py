@@ -1023,6 +1023,81 @@ def _validate_restored_prefs(decoded: dict[str, Any], request: Request) -> dict[
     return _validate_prefs(decoded, request, normalize_engines=True)
 
 
+_RESTORE_DIFF_FIELDS: tuple[tuple[str, str], ...] = (
+    ("engines", "Engines"),
+    ("deep", "Run deep engines"),
+    ("theme", "Theme"),
+    ("ss", "Safesearch"),
+    ("per", "Results"),
+    ("newtab", "Open results in a new tab"),
+    ("suggest", "Live search suggestions"),
+    ("suggest_engine", "Suggestions engine"),
+    ("answer", "Quick answer"),
+    ("answer_auto", "Auto quick answer"),
+    ("answer_engine", "Answer engine"),
+    ("affinity", "Personal click affinity"),
+)
+
+
+def _effective_engines(raw_engines: str) -> list[str]:
+    valid = {s.name for s in ENGINES}
+    chosen = [e for e in raw_engines.split(",") if e in valid] if raw_engines else []
+    if not chosen:
+        chosen = [e for e in DEFAULT_ENGINES if e in valid] or [s.name for s in ENGINES]
+    return chosen
+
+
+def _format_pref_value(key: str, val: str) -> str:
+    if key == "engines":
+        selected = set(_effective_engines(val))
+        labels = [s.label for s in ENGINES if s.name in selected]
+        return ", ".join(labels) if labels else "None"
+    if key == "deep":
+        return "Always" if val == "always" else "Only when needed"
+    if key == "theme":
+        return {"light": "Light", "dark": "Dark"}.get(val, "System")
+    if key == "ss":
+        return {"off": "Off", "moderate": "Moderate", "strict": "Strict"}.get(val, "Moderate")
+    if key == "per":
+        return f"{val} per page"
+    if key in ("newtab", "suggest", "answer", "answer_auto", "affinity"):
+        return "On" if val == "1" else "Off"
+    if key == "suggest_engine":
+        return {
+            "auto": "Auto",
+            "ddg": "DuckDuckGo",
+            "serper": "Google (Serper)",
+            "brave": "Brave",
+            "local": "Local history only",
+        }.get(val, val)
+    if key == "answer_engine":
+        if not val:
+            return "None"
+        spec = BY_NAME.get(val)
+        return spec.label if spec else val
+    return val
+
+
+def _build_restore_diff(
+    current: dict[str, str],
+    incoming: dict[str, str],
+) -> list[tuple[str, str, str]]:
+    diffs: list[tuple[str, str, str]] = []
+    for key, label in _RESTORE_DIFF_FIELDS:
+        cur_val = current.get(key, "")
+        inc_val = incoming.get(key, "")
+        if key == "engines":
+            if set(_effective_engines(cur_val)) == set(_effective_engines(inc_val)):
+                continue
+        elif cur_val == inc_val:
+            continue
+        cur_fmt = _format_pref_value(key, cur_val)
+        inc_fmt = _format_pref_value(key, inc_val)
+        if cur_fmt != inc_fmt:
+            diffs.append((label, cur_fmt, inc_fmt))
+    return diffs
+
+
 def _apply_prefs(resp: Response, request: Request, vals: dict[str, str]) -> None:
     prefs_store.save(vals, user=AUTH_USER or "default")
     secure_cookie = _is_https(request)
@@ -1284,7 +1359,7 @@ async def preferences_get(
     setup_base = base or ""
     search_url = f"{setup_base}/search?q=%s"
     suggest_url = _suggest_url_template(setup_base, "%s")
-    prefs_hash = _encode_prefs_hash({
+    current_prefs = {
         "engines": ",".join(chosen_list),
         "theme": theme_cur,
         "ss": ss_cur,
@@ -1297,13 +1372,19 @@ async def preferences_get(
         "answer_auto": "1" if answer_auto_on else "0",
         "deep": deep_cur,
         "affinity": "1" if affinity_on else "0",
-    })
+    }
+    prefs_hash = _encode_prefs_hash(current_prefs)
     restore_url = f"{setup_base}/preferences?restore={prefs_hash}"
     restore_prefill = ""
     restore_error = ""
+    restore_diff: list[tuple[str, str, str]] | None = None
     if restore:
-        if _decode_prefs_hash(restore) is not None:
+        decoded_restore = _decode_prefs_hash(restore)
+        if decoded_restore is not None:
             restore_prefill = restore.strip()
+            current_norm = _validate_restored_prefs(current_prefs, request)
+            incoming_norm = _validate_restored_prefs(decoded_restore, request)
+            restore_diff = _build_restore_diff(current_norm, incoming_norm)
         else:
             restore_error = "That preferences link or code is invalid or corrupted."
     return HTMLResponse(render.preferences(
@@ -1328,6 +1409,7 @@ async def preferences_get(
         restore_url=restore_url,
         restore_prefill=restore_prefill,
         restore_error=restore_error,
+        restore_diff=restore_diff,
         auth_enabled=_auth_enabled(),
     ))
 

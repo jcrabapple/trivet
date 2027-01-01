@@ -5588,3 +5588,175 @@ def test_static_hashed_assets_caching_csp_and_layout(env, monkeypatch):
         assert "<style>" in html_out and "</style>" in html_out
         assert marker in html_out
         assert rd.CSS not in html_out
+
+
+def test_preferences_restore_diff_preview_and_inline_form(env, monkeypatch):
+    import base64
+    import re
+
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["firecrawl"]]
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Current defaults: engines=brave (recommended default), theme="" (System), ss="moderate", per="10", newtab="0".
+    code = app_mod._encode_prefs_hash({
+        "engines": "firecrawl",
+        "theme": "dark",
+        "ss": "strict",
+        "per": "20",
+        "newtab": "1",
+        "suggest": "1",
+        "suggest_engine": "auto",
+        "answer": "0",
+        "answer_engine": "",
+        "answer_auto": "0",
+        "deep": "auto",
+        "affinity": "0",
+    })
+    res = client.get(f"/preferences?restore={code}", headers=hdrs)
+    assert res.status_code == 200
+    assert "set-cookie" not in res.headers
+
+    # Inline banner with human-readable diff preview.
+    assert 'class="restore-banner"' in res.text
+    assert "Ready to restore preferences" in res.text
+    assert "Engines: Brave &rarr; Firecrawl" in res.text
+    assert "Theme: System &rarr; Dark" in res.text
+    assert "Safesearch: Moderate &rarr; Strict" in res.text
+    assert "Results: 10 per page &rarr; 20 per page" in res.text
+    assert "Open results in a new tab: Off &rarr; On" in res.text
+
+    # Inline POST /preferences restore form with CSRF, action=restore, restore code, Restore settings button, and Cancel link.
+    banner_match = re.search(
+        r'<section class="restore-banner".*?</section>', res.text, re.DOTALL
+    )
+    assert banner_match is not None
+    banner_html = banner_match.group(0)
+    assert '<form class="restore-actions" action="/preferences" method="post">' in banner_html
+    assert 'name="action" value="restore"' in banner_html
+    assert f'name="restore" value="{code}"' in banner_html
+    assert "Restore settings</button>" in banner_html
+    assert '<a class="restore-cancel" href="/preferences">Cancel</a>' in banner_html
+    csrf_match = re.search(r'name="csrf" value="([^"]+)"', banner_html)
+    assert csrf_match is not None
+
+    # Manual restore form in sync_box remains available.
+    assert 'id="restore-hash-input"' in res.text
+
+    # Submitting the inline form applies the settings.
+    post_res = client.post(
+        "/preferences",
+        data={"csrf": csrf_match.group(1), "action": "restore", "restore": code},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert post_res.status_code == 303
+    assert "restored=1" in post_res.headers["location"]
+    assert post_res.cookies["tv_theme"] == "dark"
+    assert post_res.cookies["tv_per"] == "20"
+    assert post_res.cookies["tv_newtab"] == "1"
+
+
+def test_preferences_restore_unchanged_and_unconfigured_normalization(env, monkeypatch):
+    import base64
+    import re
+
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    # Only Firecrawl is configured (not an answer provider in answers.available unless supported;
+    # patch _answer_specs to [] so we test unconfigured answer provider normalization deterministically).
+    app_mod.ENGINES = [app_mod.BY_NAME["firecrawl"]]
+    monkeypatch.setattr(app_mod, "_answer_specs", lambda: [])
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # 1. Unchanged restore code (using the current page's own prefs_hash) shows explicit no-changes message.
+    base_page = client.get("/preferences", headers=hdrs)
+    assert base_page.status_code == 200
+    m = re.search(r'id="prefs-hash-input"[^>]*value="([^"]+)"', base_page.text)
+    assert m is not None
+    same_code = m.group(1)
+
+    same_res = client.get(f"/preferences?restore={same_code}", headers=hdrs)
+    assert same_res.status_code == 200
+    assert "set-cookie" not in same_res.headers
+    assert "No changes to restore" in same_res.text
+    assert "These settings already match your current preferences." in same_res.text
+    assert '<ul class="restore-diff">' not in same_res.text
+
+    # 2. Restore code referencing an unconfigured engine and unconfigured answer provider is normalized
+    #    via _validate_restored_prefs so the preview matches what POST /preferences actually applies.
+    unconfigured_code = app_mod._encode_prefs_hash({
+        "engines": "brave,exa",
+        "theme": "dark",
+        "ss": "moderate",
+        "per": "10",
+        "newtab": "0",
+        "suggest": "1",
+        "suggest_engine": "serper",
+        "answer": "1",
+        "answer_engine": "perplexity",
+        "answer_auto": "1",
+        "deep": "auto",
+        "affinity": "0",
+    })
+    norm_res = client.get(f"/preferences?restore={unconfigured_code}", headers=hdrs)
+    assert norm_res.status_code == 200
+    assert "set-cookie" not in norm_res.headers
+    banner_match = re.search(
+        r'<section class="restore-banner".*?</section>', norm_res.text, re.DOTALL
+    )
+    assert banner_match is not None
+    banner_html = banner_match.group(0)
+    assert "Theme: System &rarr; Dark" in banner_html
+    # Unconfigured engines/answer/suggest providers are stripped/normalized, so they must not appear as false diffs.
+    assert "Quick answer:" not in banner_html
+    assert "Answer engine:" not in banner_html
+    assert "Suggestions engine:" not in banner_html
+    assert "Engines:" not in banner_html
+
+
+def test_unified_keyboard_shortcuts_help_and_preferences(env, monkeypatch):
+    import base64
+    import re
+
+    _fresh("secrets_store")
+    rd = _fresh("render")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["firecrawl"]]
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # Both KB_HELP_HTML and /preferences must reflect all shortcuts from KB_SHORTCUTS / APP_JS.
+    prefs_res = client.get("/preferences", headers=hdrs)
+    assert prefs_res.status_code == 200
+    kb_ref_match = re.search(r'<p class="sub kb-ref">.*?</p>', prefs_res.text, re.DOTALL)
+    assert kb_ref_match is not None
+    kb_ref_html = kb_ref_match.group(0)
+
+    expected_keys = ("j", "↓", "k", "↑", "Enter", "Shift", "t", "o", "1", "2", "3", "q", "/", "?", "Esc")
+    for key in expected_keys:
+        assert f'<kbd class="kbd">{key}</kbd>' in rd.KB_HELP_HTML
+        assert f'<kbd class="kbd">{key}</kbd>' in kb_ref_html
+
+    # Enter is open result; Shift+Enter, t, and o are grouped together as open in new tab (not conflated with Enter).
+    assert (
+        '<div class="kb-row"><dt>Open result</dt><dd><kbd class="kbd">Enter</kbd></dd></div>'
+        in rd.KB_HELP_HTML
+    )
+    assert (
+        '<div class="kb-row"><dt>Open in new tab</dt><dd>'
+        '<kbd class="kbd">Shift</kbd><span>+</span><kbd class="kbd">Enter</kbd>'
+        '<span>/</span><kbd class="kbd">t</kbd><span>/</span><kbd class="kbd">o</kbd></dd></div>'
+        in rd.KB_HELP_HTML
+    )
+    assert (
+        '<kbd class="kbd">Enter</kbd> open result · '
+        '<kbd class="kbd">Shift</kbd>+<kbd class="kbd">Enter</kbd>/<kbd class="kbd">t</kbd>/<kbd class="kbd">o</kbd> open in new tab'
+        in kb_ref_html
+    )
+    assert "Switch tabs" in rd.KB_HELP_HTML and "switch tabs" in kb_ref_html
+    assert "Quick answer" in rd.KB_HELP_HTML and "quick answer" in kb_ref_html
+
