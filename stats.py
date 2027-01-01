@@ -241,7 +241,7 @@ def monthly_summary(now: datetime | None = None) -> dict[str, Any]:
     for engine, ok, kind, calls, reported_sum, reported_cnt, has_reported in rows:
         agg = by_eng.setdefault(engine, {
             "engine": engine, "calls": 0, "ok_calls": 0,
-            "by_kind": {"web": 0, "news": 0, "images": 0, "suggest": 0, "answer": 0},
+            "by_kind": {"web": 0, "news": 0, "images": 0, "videos": 0, "suggest": 0, "answer": 0},
             "est_cost_usd": 0.0, "reported_cost": False,
         })
         agg["calls"] += calls
