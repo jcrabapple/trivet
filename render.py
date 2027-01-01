@@ -537,7 +537,7 @@ footer a{color:var(--muted)}
   padding:10px 18px;font-weight:600;cursor:pointer}
 .kbd{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;
   padding:0 5px;margin-left:8px}
-.kb-help{position:fixed;right:20px;bottom:20px;z-index:90;width:296px;max-width:calc(100vw - 28px);
+.kb-help{position:fixed;right:20px;bottom:20px;z-index:90;width:328px;max-width:calc(100vw - 28px);
   background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:12px;
   padding:14px 16px;box-shadow:0 12px 32px rgba(0,0,0,.18);font-size:12.5px;line-height:1.4}
 .kb-help[hidden]{display:none}
@@ -1251,23 +1251,57 @@ STATIC_ASSETS: dict[str, tuple[bytes, str, str]] = {
 }
 
 
-KB_HELP_HTML = """
+KB_SHORTCUTS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
+    ("Next result", (("j",), ("↓",))),
+    ("Previous result", (("k",), ("↑",))),
+    ("Open result", (("Enter",),)),
+    ("Open in new tab", (("Shift", "Enter"), ("t",), ("o",))),
+    ("Switch tabs", (("1",), ("2",), ("3",))),
+    ("Quick answer", (("q",),)),
+    ("Focus search", (("/",),)),
+    ("Toggle shortcuts", (("?",),)),
+    ("Close or clear", (("Esc",),)),
+)
+
+
+def _format_kb_keys(groups: tuple[tuple[str, ...], ...], *, inline: bool = False) -> str:
+    join_chord = "+" if inline else "<span>+</span>"
+    join_alt = "/" if inline else "<span>/</span>"
+    rendered = [
+        join_chord.join(f'<kbd class="kbd">{escape(k)}</kbd>' for k in chord)
+        for chord in groups
+    ]
+    return join_alt.join(rendered)
+
+
+def _render_kb_help_html() -> str:
+    rows = "\n".join(
+        f'    <div class="kb-row"><dt>{escape(label)}</dt>'
+        f'<dd>{_format_kb_keys(groups)}</dd></div>'
+        for label, groups in KB_SHORTCUTS
+    )
+    return f"""
 <aside id="kb-help" class="kb-help" role="dialog" aria-label="Keyboard shortcuts" hidden>
   <div class="kb-help-head">
     <h3>Keyboard shortcuts</h3>
     <button type="button" id="kb-help-close" class="kb-help-close" aria-label="Close keyboard shortcuts">&times;</button>
   </div>
   <dl>
-    <div class="kb-row"><dt>Next result</dt><dd><kbd class="kbd">j</kbd><kbd class="kbd">&darr;</kbd></dd></div>
-    <div class="kb-row"><dt>Previous result</dt><dd><kbd class="kbd">k</kbd><kbd class="kbd">&uarr;</kbd></dd></div>
-    <div class="kb-row"><dt>Open result</dt><dd><kbd class="kbd">Enter</kbd></dd></div>
-    <div class="kb-row"><dt>Open in new tab</dt><dd><kbd class="kbd">Shift</kbd><span>+</span><kbd class="kbd">Enter</kbd><span>/</span><kbd class="kbd">t</kbd></dd></div>
-    <div class="kb-row"><dt>Focus search</dt><dd><kbd class="kbd">/</kbd></dd></div>
-    <div class="kb-row"><dt>Toggle shortcuts</dt><dd><kbd class="kbd">?</kbd></dd></div>
-    <div class="kb-row"><dt>Close or clear</dt><dd><kbd class="kbd">Esc</kbd></dd></div>
+{rows}
   </dl>
   <p class="kb-help-foot">Press Esc to close</p>
 </aside>"""
+
+
+def _render_kb_inline_html() -> str:
+    items = " · ".join(
+        f'{_format_kb_keys(groups, inline=True)} {escape(label.lower())}'
+        for label, groups in KB_SHORTCUTS
+    )
+    return f'<p class="sub kb-ref">Keyboard shortcuts on results: {items}.</p>'
+
+
+KB_HELP_HTML = _render_kb_help_html()
 
 
 def layout(
@@ -3188,6 +3222,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
                 restore_url: str = "",
                 restore_prefill: str = "",
                 restore_error: str = "",
+                restore_diff: list[tuple[str, str, str]] | None = None,
                 auth_enabled: bool = False) -> str:
     def _group(specs: list[Spec]) -> str:
         out = []
@@ -3275,10 +3310,39 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
     if restore_error:
         notices.append(f'<p class="warn" role="alert" style="margin:0 0 14px">{escape(restore_error)}</p>')
     elif restore_prefill:
-        notices.append(
-            '<p class="saved-banner" role="status">Ready to apply restored preferences — '
-            'review and click Restore below to confirm.</p>'
-        )
+        if restore_diff is not None and len(restore_diff) == 0:
+            notices.append(
+                '<section class="restore-banner" role="status" aria-label="Restore preferences confirmation">'
+                '<div class="restore-banner-head">'
+                '<h2 class="restore-title">No changes to restore</h2>'
+                '<div class="restore-actions">'
+                '<a class="restore-cancel" href="/preferences">Cancel</a>'
+                '</div></div>'
+                '<p class="restore-empty">These settings already match your current preferences.</p>'
+                '</section>'
+            )
+        else:
+            diff_items = ""
+            if restore_diff:
+                rows = "".join(
+                    f'<li>{escape(lbl)}: {escape(cur)} &rarr; {escape(inc)}</li>'
+                    for lbl, cur, inc in restore_diff
+                )
+                diff_items = f'<ul class="restore-diff">{rows}</ul>'
+            notices.append(
+                '<section class="restore-banner" role="status" aria-label="Restore preferences confirmation">'
+                '<div class="restore-banner-head">'
+                '<h2 class="restore-title">Ready to restore preferences</h2>'
+                '<form class="restore-actions" action="/preferences" method="post">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
+                '<input type="hidden" name="action" value="restore">'
+                f'<input type="hidden" name="restore" value="{escape(restore_prefill)}">'
+                '<button type="submit" class="restore-btn">Restore settings</button>'
+                '<a class="restore-cancel" href="/preferences">Cancel</a>'
+                '</form></div>'
+                f'{diff_items}'
+                '</section>'
+            )
 
     search_url, suggest_url = firefox_urls if firefox_urls else ("/search?q=%s", "")
     suggest_field = (
@@ -3353,7 +3417,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   </fieldset>
   <button type="submit">Save preferences</button>
   <p class="sub" style="margin:8px 0 0;font-size:12px">Saved preferences sync to this Trivet instance so new browsers inherit your defaults.</p>
-  <p class="sub" style="margin:6px 0 0;font-size:12px">Keyboard shortcuts on results: <span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> move · <span class="kbd">Enter</span>/<span class="kbd">o</span> open · <span class="kbd">q</span> quick answer · <span class="kbd">1</span>/<span class="kbd">2</span>/<span class="kbd">3</span> tabs.</p>
+  {_render_kb_inline_html()}
   </form>
   <fieldset class="setup-box"><legend>Set as default search engine</legend>
     <p class="setup-intro">Most browsers detect Trivet automatically via OpenSearch. To add it manually, copy these URLs:</p>
@@ -3374,6 +3438,23 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   margin:0 0 14px;padding:10px 12px;border-radius:8px;font-size:13px;
   border-left:3px solid var(--ok);background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--fg)}
 .saved-banner a{color:var(--link);font-weight:600;white-space:nowrap}
+.restore-banner{margin:0 0 16px;padding:12px 14px;border-radius:8px;
+  border:1px solid color-mix(in srgb,var(--ok) 28%,transparent);
+  border-left:4px solid var(--ok);
+  background:color-mix(in srgb,var(--ok) 9%,transparent);color:var(--fg)}
+.restore-banner-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.restore-title{margin:0;font-size:14px;font-weight:600;color:var(--fg)}
+.restore-actions{display:flex;align-items:center;gap:12px;flex-shrink:0}
+.restore-cancel{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.restore-cancel:hover{color:var(--fg)}
+.restore-diff{list-style:none;margin:9px 0 0;padding:0;display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px;font-size:12.5px;color:var(--muted);line-height:1.45}
+.restore-empty{margin:7px 0 0;font-size:12.5px;color:var(--muted)}
+.kb-ref{margin:6px 0 0;font-size:12px;line-height:1.7}
+.kb-ref .kbd{margin-left:0;padding:0 4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+@media (max-width:520px){
+  .restore-diff{grid-template-columns:1fr}
+}
 .setup-box{margin-top:16px}
 .setup-intro{margin:0 0 10px;font-size:12.5px;color:var(--muted);line-height:1.45}
 .copy-field{margin:8px 0}
