@@ -59,6 +59,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     if "kind" not in cols:
         conn.execute("ALTER TABLE engine_timings ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_eng_ts ON engine_timings(ts)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_eng_monthly_cov "
+        "ON engine_timings(engine, ok, kind, ts, cost_usd)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_eng_summary_cov "
+        "ON engine_timings(ts, id, engine, ms, ok, error)"
+    )
 
 
 def _conn():
@@ -144,12 +152,17 @@ def record_call(engine: str, ms: int, ok: bool, error: str | None = None,
         pass
 
 
+def _percentile_sorted(ordered: list[int], pct: float) -> int:
+    if not ordered:
+        return 0
+    idx = min(len(ordered) - 1, int(round((pct / 100) * (len(ordered) - 1))))
+    return ordered[idx]
+
+
 def _percentile(values: list[int], pct: float) -> int:
     if not values:
         return 0
-    ordered = sorted(values)
-    idx = min(len(ordered) - 1, int(round((pct / 100) * (len(ordered) - 1))))
-    return ordered[idx]
+    return _percentile_sorted(sorted(values), pct)
 
 
 def summary(hours: int = 24) -> list[dict[str, Any]]:
@@ -176,10 +189,17 @@ def summary(hours: int = 24) -> list[dict[str, Any]]:
                 agg["last_error"] = str(error)
     for agg in by_engine.values():
         times = agg.pop("times")
-        agg["p50"] = _percentile(times, 50)
-        agg["p95"] = _percentile(times, 95)
-        agg["mean"] = int(sum(times) / len(times)) if times else 0
-        agg["max"] = max(times) if times else 0
+        if times:
+            times.sort()
+            agg["p50"] = _percentile_sorted(times, 50)
+            agg["p95"] = _percentile_sorted(times, 95)
+            agg["mean"] = int(sum(times) / len(times))
+            agg["max"] = times[-1]
+        else:
+            agg["p50"] = 0
+            agg["p95"] = 0
+            agg["mean"] = 0
+            agg["max"] = 0
         agg["success"] = round(100 * (agg["samples"] - agg["fails"]) / agg["samples"], 1) \
             if agg["samples"] else 0.0
         out.append(agg)
@@ -200,26 +220,42 @@ def monthly_summary(now: datetime | None = None) -> dict[str, Any]:
     try:
         with _conn() as conn:
             rows = conn.execute(
-                "SELECT engine, ok, cost_usd, kind FROM engine_timings WHERE ts >= ?",
+                """
+                SELECT
+                    engine,
+                    ok,
+                    kind,
+                    COUNT(*),
+                    SUM(CASE WHEN cost_usd IS NOT NULL AND cost_usd >= 0 THEN cost_usd ELSE 0.0 END),
+                    SUM(CASE WHEN cost_usd IS NOT NULL AND cost_usd >= 0 THEN 1 ELSE 0 END),
+                    MAX(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END)
+                FROM engine_timings
+                WHERE ts >= ?
+                GROUP BY engine, ok, kind
+                """,
                 (month_start,),
             ).fetchall()
     except sqlite3.Error:
         rows = []
 
-    for engine, ok, cost_usd, kind in rows:
+    for engine, ok, kind, calls, reported_sum, reported_cnt, has_reported in rows:
         agg = by_eng.setdefault(engine, {
             "engine": engine, "calls": 0, "ok_calls": 0,
             "by_kind": {"web": 0, "news": 0, "images": 0, "suggest": 0, "answer": 0},
             "est_cost_usd": 0.0, "reported_cost": False,
         })
-        agg["calls"] += 1
+        agg["calls"] += calls
         if ok:
-            agg["ok_calls"] += 1
+            agg["ok_calls"] += calls
         k = kind if kind in agg["by_kind"] else "web"
-        agg["by_kind"][k] += 1
-        if cost_usd is not None:
+        agg["by_kind"][k] += calls
+        if has_reported:
             agg["reported_cost"] = True
-        agg["est_cost_usd"] += _estimate_cost(engine, bool(ok), cost_usd, kind=k)
+        est_cost = float(reported_sum or 0.0)
+        unreported = calls - int(reported_cnt or 0)
+        if ok and unreported > 0:
+            est_cost += unreported * _estimate_cost(engine, True, None, kind=k)
+        agg["est_cost_usd"] += est_cost
 
     items: list[dict[str, Any]] = []
     total_calls = 0
