@@ -506,6 +506,21 @@ def _form_csrf_ok(request: Request, submitted: str) -> bool:
     return bool(expected and submitted and hmac.compare_digest(submitted, expected))
 
 
+def _redirect_status(path: str, param: str, message: str) -> RedirectResponse:
+    sep = "&" if "?" in path else "?"
+    return RedirectResponse(f"{path}{sep}{param}={quote(message)}", status_code=303)
+
+
+async def _str_form(request: Request) -> dict[str, str]:
+    return {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+
+
+def _csrf_failure(request: Request, submitted: str, error_path: str) -> RedirectResponse | None:
+    if _form_csrf_ok(request, submitted):
+        return None
+    return _redirect_status(error_path, "error", "Bad or expired form token.")
+
+
 def _session(request: Request) -> str:
     return (request.cookies.get(auth.COOKIE_NAME)
             or request.cookies.get("ms_session", ""))
@@ -1335,15 +1350,12 @@ async def preferences_get(
 @app.post("/preferences")
 async def preferences_post(request: Request) -> Response:
     form = await request.form()
-    if not _form_csrf_ok(request, str(form.get("csrf", ""))):
-        return RedirectResponse("/preferences?error=" + quote("Bad or expired form token."),
-                                status_code=303)
+    if err := _csrf_failure(request, str(form.get("csrf", "")), "/preferences"):
+        return err
     if str(form.get("action", "")) == "restore":
         decoded = _decode_prefs_hash(str(form.get("restore", "")))
         if decoded is None:
-            return RedirectResponse(
-                "/preferences?error=" + quote("Invalid preferences code. Nothing was changed."),
-                status_code=303)
+            return _redirect_status("/preferences", "error", "Invalid preferences code. Nothing was changed.")
         resp = RedirectResponse("/preferences?restored=1", status_code=303)
         _apply_prefs(resp, request, _validate_restored_prefs(decoded, request))
         return resp
@@ -1462,62 +1474,53 @@ async def keys_get(
 async def keys_post(request: Request) -> Response:
     if not _auth_enabled() and not _loopback(BIND_HOST):
         # no session exists to bind a CSRF token to, and anyone can reach this page
-        return RedirectResponse(
-            "/settings/keys?error=" + quote("Key changes require authentication."),
-            status_code=303)
+        return _redirect_status("/settings/keys", "error", "Key changes require authentication.")
     if not _same_origin(request):
-        return RedirectResponse("/settings/keys?error=" + quote("Cross-site request blocked."),
-                                status_code=303)
-    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+        return _redirect_status("/settings/keys", "error", "Cross-site request blocked.")
+    form = await _str_form(request)
     submitted_csrf = form.get("csrf", "")
     expected_csrf = _csrf(request)
     if not expected_csrf and _auth_enabled() and _basic_ok(request.headers.get("authorization", "")):
         expected_csrf = _form_csrf(request)
     if not expected_csrf or not submitted_csrf or not hmac.compare_digest(submitted_csrf, expected_csrf):
-        return RedirectResponse("/settings/keys?error=" + quote("Bad or expired form token."),
-                                status_code=303)
+        return _redirect_status("/settings/keys", "error", "Bad or expired form token.")
     key = form.get("key", "")
     valid = {name for spec in SPECS for name in spec.env}
     if key not in valid:
-        return RedirectResponse("/settings/keys?error=" + quote("Unknown key name."),
-                                status_code=303)
+        return _redirect_status("/settings/keys", "error", "Unknown key name.")
     matching_specs = [s for s in SPECS if key in s.env]
     action = form.get("action", "save")
     try:
         if action == "test":
             spec = matching_specs[0] if matching_specs else None
             if not spec:
-                return RedirectResponse("/settings/keys?error=" + quote("Unknown engine."), status_code=303)
+                return _redirect_status("/settings/keys", "error", "Unknown engine.")
             res = await run_engine(CLIENT, spec, "trivet", 1, ENV, 8.0, QueryOpts(),
                                    mode="web", bypass_breaker=True)
             if res.ok:
                 msg = f"{spec.label}: OK ({res.ms}ms, {len(res.hits)} result{'s' if len(res.hits) != 1 else ''})"
-                return RedirectResponse("/settings/keys?tested=" + quote(msg), status_code=303)
-            return RedirectResponse(
-                "/settings/keys?error=" + quote(_format_key_test_error(spec.label, res.error)),
-                status_code=303)
+                return _redirect_status("/settings/keys", "tested", msg)
+            return _redirect_status("/settings/keys", "error", _format_key_test_error(spec.label, res.error))
         if action == "delete":
             secrets_store.delete(key)
             for s in matching_specs:
                 providers.breaker_reset(s.name)
             _reload_engines()
-            return RedirectResponse("/settings/keys?removed=" + quote(key),
-                                    status_code=303)
+            return _redirect_status("/settings/keys", "removed", key)
         value = form.get("value", "").strip()
         if not value:
             return RedirectResponse("/settings/keys", status_code=303)
         secrets_store.save(key, value)
     except secrets_store.NoSecret as exc:
-        return RedirectResponse("/settings/keys?error=" + quote(str(exc)), status_code=303)
+        return _redirect_status("/settings/keys", "error", str(exc))
     except ValueError as exc:
-        return RedirectResponse("/settings/keys?error=" + quote(str(exc)), status_code=303)
+        return _redirect_status("/settings/keys", "error", str(exc))
     except Exception as exc:  # noqa: BLE001 - SQLite errors should not 500
-        return RedirectResponse("/settings/keys?error=" + quote(f"Could not update key: {type(exc).__name__}"),
-                                status_code=303)
+        return _redirect_status("/settings/keys", "error", f"Could not update key: {type(exc).__name__}")
     for s in matching_specs:
         providers.breaker_reset(s.name)
     _reload_engines()
-    return RedirectResponse("/settings/keys?saved=" + quote(key), status_code=303)
+    return _redirect_status("/settings/keys", "saved", key)
 
 
 @app.get("/stats", response_class=HTMLResponse)
@@ -1651,17 +1654,16 @@ async def static_asset(name: str, request: Request) -> Response:
 @app.post("/domains/action")
 async def domain_action_post(request: Request) -> Response:
     """Inline one-click domain action from a search result menu."""
-    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    form = await _str_form(request)
     nxt = _safe_next(form.get("next", "/settings/domains"))
-    if not _form_csrf_ok(request, form.get("csrf", "")):
-        return RedirectResponse("/settings/domains?error=" + quote("Bad or expired form token."),
-                                status_code=303)
+    if err := _csrf_failure(request, form.get("csrf", ""), "/settings/domains"):
+        return err
     raw_domain = form.get("domain", "")
     action = form.get("action", "")
     try:
         domains.set_rule(raw_domain, action)
     except ValueError as exc:
-        return RedirectResponse("/settings/domains?error=" + quote(str(exc)), status_code=303)
+        return _redirect_status("/settings/domains", "error", str(exc))
     return RedirectResponse(nxt, status_code=303)
 
 
@@ -1684,36 +1686,33 @@ async def domains_get(
 
 @app.post("/settings/domains")
 async def domains_post(request: Request) -> Response:
-    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
-    if not _form_csrf_ok(request, form.get("csrf", "")):
-        return RedirectResponse("/settings/domains?error=" + quote("Bad or expired form token."),
-                                status_code=303)
+    form = await _str_form(request)
+    if err := _csrf_failure(request, form.get("csrf", ""), "/settings/domains"):
+        return err
     mode = form.get("mode", "save")
     try:
         if mode == "delete":
             d = domains.normalize_domain(form.get("domain", ""))
             domains.delete_rule(d)
-            return RedirectResponse("/settings/domains?saved=" + quote(f"Removed rule for {d}."),
-                                    status_code=303)
+            return _redirect_status("/settings/domains", "saved", f"Removed rule for {d}.")
         if mode == "import":
             raw = form.get("bulk", "")
             default_act = form.get("default_action", "block")
             added, skipped = domains.import_text(raw, default_action=default_act)
             if not added:
                 msg = "No valid domains found to import."
-                return RedirectResponse("/settings/domains?error=" + quote(msg), status_code=303)
+                return _redirect_status("/settings/domains", "error", msg)
             msg = f"Imported {added} domain rule{'s' if added != 1 else ''}"
             if skipped:
                 msg += f" ({skipped} skipped)"
-            return RedirectResponse("/settings/domains?saved=" + quote(msg + "."), status_code=303)
+            return _redirect_status("/settings/domains", "saved", msg + ".")
         d = domains.set_rule(form.get("domain", ""), form.get("action", "block"),
                              form.get("note", ""))
         act = form.get("action", "block").strip().lower()
         label = domains.ACTION_LABELS.get(act, act).lower()
-        return RedirectResponse("/settings/domains?saved=" + quote(f"Marked {d} as {label}."),
-                                status_code=303)
+        return _redirect_status("/settings/domains", "saved", f"Marked {d} as {label}.")
     except ValueError as exc:
-        return RedirectResponse("/settings/domains?error=" + quote(str(exc)), status_code=303)
+        return _redirect_status("/settings/domains", "error", str(exc))
 
 
 @app.get("/settings/domains/export")
@@ -1758,24 +1757,21 @@ async def capsules_get(
 
 @app.post("/settings/capsules")
 async def capsules_post(request: Request) -> Response:
-    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
-    if not _form_csrf_ok(request, form.get("csrf", "")):
-        return RedirectResponse("/settings/capsules?error=" + quote("Bad or expired form token."),
-                                status_code=303)
+    form = await _str_form(request)
+    if err := _csrf_failure(request, form.get("csrf", ""), "/settings/capsules"):
+        return err
     action = form.get("action", "save")
     try:
         if action == "delete":
             slug = form.get("slug", "")
             capsules.delete_custom(slug)
-            return RedirectResponse("/settings/capsules?saved=" + quote(f"Deleted capsule '{slug}'."),
-                                    status_code=303)
+            return _redirect_status("/settings/capsules", "saved", f"Deleted capsule '{slug}'.")
         if action == "toggle":
             slug = form.get("slug", "")
             enabled = form.get("enabled", "1") == "1"
             capsules.set_enabled(slug, enabled)
             state = "enabled" if enabled else "hidden"
-            return RedirectResponse("/settings/capsules?saved=" + quote(f"Capsule '{slug}' {state}."),
-                                    status_code=303)
+            return _redirect_status("/settings/capsules", "saved", f"Capsule '{slug}' {state}.")
         cap = capsules.save_custom(
             name=form.get("name", ""),
             slug=form.get("slug", ""),
@@ -1786,10 +1782,9 @@ async def capsules_post(request: Request) -> Response:
             time_range=form.get("time_range", ""),
             enabled=True,
         )
-        return RedirectResponse("/settings/capsules?saved=" + quote(f"Saved capsule '{cap.name}'."),
-                                status_code=303)
+        return _redirect_status("/settings/capsules", "saved", f"Saved capsule '{cap.name}'.")
     except ValueError as exc:
-        return RedirectResponse("/settings/capsules?error=" + quote(str(exc)), status_code=303)
+        return _redirect_status("/settings/capsules", "error", str(exc))
 
 
 @app.get("/settings/bangs", response_class=HTMLResponse)
@@ -1816,26 +1811,23 @@ async def bangs_get(
 
 @app.post("/settings/bangs")
 async def bangs_post(request: Request) -> Response:
-    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
-    if not _form_csrf_ok(request, form.get("csrf", "")):
-        return RedirectResponse("/settings/bangs?error=" + quote("Bad or expired form token."),
-                                status_code=303)
+    form = await _str_form(request)
+    if err := _csrf_failure(request, form.get("csrf", ""), "/settings/bangs"):
+        return err
     action = form.get("action", "save")
     try:
         if action == "delete":
             trig = bangs.normalize_trigger(form.get("trigger", ""))
             bangs.delete_custom(trig)
-            return RedirectResponse("/settings/bangs?saved=" + quote(f"Deleted bang !{trig}."),
-                                    status_code=303)
+            return _redirect_status("/settings/bangs", "saved", f"Deleted bang !{trig}.")
         saved = bangs.save_custom(
             form.get("trigger", ""),
             form.get("name", ""),
             form.get("template", ""),
         )
-        return RedirectResponse("/settings/bangs?saved=" + quote(f"Saved !{saved['trigger']} ({saved['name']})."),
-                                status_code=303)
+        return _redirect_status("/settings/bangs", "saved", f"Saved !{saved['trigger']} ({saved['name']}).")
     except ValueError as exc:
-        return RedirectResponse("/settings/bangs?error=" + quote(str(exc)), status_code=303)
+        return _redirect_status("/settings/bangs", "error", str(exc))
 
 
 @app.get("/api/answer")
@@ -1951,24 +1943,20 @@ async def debug_rank(
 
 @app.post("/debug/eval")
 async def debug_eval_post(request: Request) -> Response:
-    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    form = await _str_form(request)
     nxt = _safe_next(form.get("next", "/stats/feedback"))
-    sep = "&" if "?" in nxt else "?"
-    if not _form_csrf_ok(request, form.get("csrf", "")):
-        return RedirectResponse(f"{nxt}{sep}error=" + quote("Bad or expired form token."),
-                                status_code=303)
+    if err := _csrf_failure(request, form.get("csrf", ""), nxt):
+        return err
     action = form.get("action", "save")
     try:
         if action == "delete":
             feedback.delete_eval_query(form.get("query", ""))
-            return RedirectResponse(f"{nxt}{sep}saved=" + quote("Removed eval bookmark."),
-                                    status_code=303)
+            return _redirect_status(nxt, "saved", "Removed eval bookmark.")
         expected = [line.strip() for line in form.get("expected", "").splitlines() if line.strip()]
         feedback.save_eval_query(form.get("query", ""), expected, form.get("notes", ""))
-        return RedirectResponse(f"{nxt}{sep}saved=" + quote("Saved to eval set."),
-                                status_code=303)
+        return _redirect_status(nxt, "saved", "Saved to eval set.")
     except ValueError as exc:
-        return RedirectResponse(f"{nxt}{sep}error=" + quote(str(exc)), status_code=303)
+        return _redirect_status(nxt, "error", str(exc))
 
 
 @app.get("/debug/eval/export")
