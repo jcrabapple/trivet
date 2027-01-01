@@ -6569,3 +6569,91 @@ def test_sqlite_first_prefs_reconciliation_edge_cases(env, monkeypatch):
     assert post_r.cookies.get("tv_per") == "10"
     assert post_r.cookies.get("tv_prefs_ts") == repr(ts3)
 
+
+def test_shared_search_helpers_rate_limit_sizing_and_answer_stats(env, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("EXA_API_KEY", "exa-key")
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-key")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["exa"]]
+    client = TestClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    rate_calls: list[str] = []
+    search_calls: list[dict] = []
+    recorded_stats: list[tuple] = []
+
+    def fake_rate_ok(bucket: str, limit: int = app_mod.RATE_LIMIT) -> bool:
+        rate_calls.append(bucket)
+        return True
+
+    async def fake_search(query, engines, page, per, ss, time_range, **kwargs):
+        search_calls.append({
+            "query": query, "engines": engines, "page": page, "per": per,
+            "ss": ss, "time_range": time_range, **kwargs,
+        })
+        return {
+            "results": [], "merged": [], "ranked": [], "reps": {},
+            "user_rules": {}, "blocked_count": 0, "window": [],
+            "elapsed": 0.01, "fetch": per + 1, "cached_age": None,
+            "personalized": kwargs.get("personalized", True),
+        }
+
+    cached_age_holder = [None]
+
+    async def fake_answer(client_arg, engine, query, env_arg, use_cache=True):
+        return app_mod.answers.AnswerResult(
+            engine, "42", [], ms=120, cached_age=cached_age_holder[0], cost_usd=0.005,
+        )
+
+    def fake_record_call(engine, ms, ok, error, kind="search", cost_usd=None):
+        recorded_stats.append((engine, ms, ok, error, kind, cost_usd))
+
+    monkeypatch.setattr(app_mod, "_rate_ok", fake_rate_ok)
+    monkeypatch.setattr(app_mod, "search", fake_search)
+    monkeypatch.setattr(app_mod.answers, "get", fake_answer)
+    monkeypatch.setattr(app_mod.stats, "record_call", fake_record_call)
+
+    # 1. Empty queries, bang queries, and instant_only queries never call _rate_ok().
+    assert client.get("/search?q=", headers=headers).status_code == 200
+    assert client.get("/search?q=!quick", headers=headers).status_code == 200
+    assert client.get("/search?q=!g+python", headers=headers, follow_redirects=False).status_code == 302
+    assert client.get("/search?q=250+C+to+F", headers=headers).status_code == 200
+    assert client.get("/api/search?q=+++", headers=headers).status_code == 400
+    assert client.get("/api/search?q=!quick", headers=headers).status_code == 400
+    assert client.get("/api/search?q=!g+python", headers=headers).status_code == 200
+    assert client.get("/api/search?q=250+C+to+F", headers=headers).status_code == 200
+    assert rate_calls == []
+    assert search_calls == []
+
+    # 2. /search respects cookie per defaults and IMAGE_PER_CHOICES; /api/search uses limit sizing.
+    client.cookies.set("tv_per", "20")
+    assert client.get("/search?q=trivet", headers=headers).status_code == 200
+    assert search_calls[-1]["per"] == 20
+    assert client.get("/search?q=trivet&tab=images&per=48", headers=headers).status_code == 200
+    assert search_calls[-1]["per"] == 48
+    assert client.get("/search?q=trivet&tab=images&per=99", headers=headers).status_code == 200
+    assert search_calls[-1]["per"] == app_mod.IMAGE_PER_DEFAULT
+    assert client.get("/api/search?q=trivet", headers=headers).status_code == 200
+    assert search_calls[-1]["per"] == 10
+    assert client.get("/api/search?q=trivet&limit=35", headers=headers).status_code == 200
+    assert search_calls[-1]["per"] == 35
+    assert client.get("/api/search?q=trivet&tab=images", headers=headers).status_code == 200
+    assert search_calls[-1]["per"] == app_mod.IMAGE_PER_DEFAULT
+
+    # 3. Uncached synchronous quick answers record stats on both /search and /api/search; cached ones do not.
+    client.cookies.set("tv_answer", "1")
+    client.cookies.set("tv_answer_engine", "exa")
+    cached_age_holder[0] = None
+    assert client.get("/search?q=meaning&answer=1", headers=headers).status_code == 200
+    assert client.get("/api/search?q=meaning&include_answer=1", headers=headers).status_code == 200
+    assert len(recorded_stats) == 2
+    assert recorded_stats == [("exa", 120, True, "", "answer", 0.005)] * 2
+
+    cached_age_holder[0] = 5.0
+    assert client.get("/search?q=meaning&answer=1", headers=headers).status_code == 200
+    assert client.get("/api/search?q=meaning&include_answer=1", headers=headers).status_code == 200
+    assert len(recorded_stats) == 2
+
