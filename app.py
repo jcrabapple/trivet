@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Annotated, Any, Callable
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -1099,6 +1099,123 @@ async def index(request: Request) -> HTMLResponse:
                                     has_keys=_has_keyed_engine()))
 
 
+@dataclass(frozen=True)
+class _PreparedSearch:
+    q: str
+    quick_bang: bool
+    mode: str
+    img_size: str
+    personalized: bool
+    capsule: capsules.Capsule | None
+    pool: list
+    chosen: list[str]
+    ss: str
+    per: int
+    time_range: str
+    instant: instant.InstantAnswer | None
+    instant_only: bool
+
+
+def _prepare_search(
+    request: Request,
+    q: str,
+    *,
+    page: int,
+    time: str | None,
+    ss: str | None,
+    engines: str | None,
+    tab: str,
+    capsule: str,
+    size: str,
+    web: int,
+    personalized: int,
+    per: int | None = None,
+    limit: int | None = None,
+    use_cookie_per: bool = True,
+) -> _PreparedSearch:
+    q, quick_bang = _strip_quick_bang(q.strip())
+    mode = tab if tab in ("images", "news") else "web"
+    img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
+    personalized_on = personalized != 0
+    active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
+    pool = _pool_for(mode)
+    chosen = _pick_engines(request, engines, pool=pool)
+    eff_time = time if time is not None else (
+        active_capsule.time_range if active_capsule and active_capsule.time_range else None)
+    if use_cookie_per:
+        ss_cur, per_cur, time_range = _prefs(request, ss, per, eff_time)
+        if mode == "images":
+            per_cur = per if per in IMAGE_PER_CHOICES else IMAGE_PER_DEFAULT
+    else:
+        ss_cur, _, time_range = _prefs(request, ss, None, eff_time)
+        per_cur = limit or (IMAGE_PER_DEFAULT if mode == "images" else 10)
+    instant_ans = (instant.evaluate(q)
+                   if q and mode == "web" and page == 1 and not active_capsule else None)
+    instant_only = bool(instant_ans and instant_ans.skip_engines and not web)
+    return _PreparedSearch(
+        q=q,
+        quick_bang=quick_bang,
+        mode=mode,
+        img_size=img_size,
+        personalized=personalized_on,
+        capsule=active_capsule,
+        pool=pool,
+        chosen=chosen,
+        ss=ss_cur,
+        per=per_cur,
+        time_range=time_range,
+        instant=instant_ans,
+        instant_only=instant_only,
+    )
+
+
+async def _execute_search(
+    request: Request,
+    prep: _PreparedSearch,
+    *,
+    page: int,
+    nocache: int,
+    rank: str,
+    ans_engine: str = "",
+    sync_answer: bool = False,
+    auto_answer: bool = False,
+) -> tuple[dict[str, Any], answers.AnswerResult | None, bool]:
+    search_coro = search(
+        prep.q, prep.chosen, page, prep.per, prep.ss, prep.time_range,
+        use_cache=not nocache, ranker=rank,
+        deep_policy=_cookie(request, "deep", "auto"), mode=prep.mode,
+        capsule=prep.capsule,
+        use_affinity=_affinity_enabled(request),
+        img_size=prep.img_size,
+        bypass_breaker=bool(nocache),
+        personalized=prep.personalized,
+    )
+    quick_answer: answers.AnswerResult | None = None
+    answer_pending = False
+    if sync_answer and ans_engine:
+        # Explicit ?answer=1 / ?qa=1 (on-demand zero-JS link or bookmark) or API opt-in:
+        # web search hits SQLite cache in ~2ms while the answer provider generates synchronously.
+        data, quick_answer = await asyncio.gather(
+            search_coro,
+            answers.get(CLIENT, ans_engine, prep.q, ENV, use_cache=not nocache))
+        if quick_answer and quick_answer.cached_age is None:
+            stats.record_call(quick_answer.engine, quick_answer.ms, quick_answer.ok,
+                              quick_answer.error, kind="answer", cost_usd=quick_answer.cost_usd)
+    elif auto_answer and ans_engine:
+        # Auto ?-triggered or !quick answer: never block the web results page on a
+        # slow answer provider. Serve immediately if cached; otherwise render a
+        # non-blocking placeholder that loads via /api/answer (or ?answer=1 with JS off).
+        cached_ans = None if nocache else answers.peek_cached(ans_engine, prep.q)
+        data = await search_coro
+        if cached_ans is not None:
+            quick_answer = cached_ans
+        else:
+            answer_pending = True
+    else:
+        data = await search_coro
+    return data, quick_answer, answer_pending
+
+
 @app.get("/search", response_class=HTMLResponse)
 async def search_page(
     request: Request,
@@ -1118,116 +1235,80 @@ async def search_page(
     rank: Annotated[str, Query()] = "v1",
     personalized: Annotated[int, Query()] = 1,
 ) -> HTMLResponse:
-    q = q.strip()
-    q, quick_bang = _strip_quick_bang(q)
-    mode = tab if tab in ("images", "news") else "web"
-    img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
+    prep = _prepare_search(
+        request, q, page=page, time=time, ss=ss, engines=engines,
+        tab=tab, capsule=capsule, size=size, web=web,
+        personalized=personalized, per=per, use_cookie_per=True,
+    )
     theme = _cookie(request, "theme")
-    personalized_on = personalized != 0
-    active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
-    pool = _pool_for(mode)
-    chosen = _pick_engines(request, engines, pool=pool)
-    eff_time = time if time is not None else (
-        active_capsule.time_range if active_capsule and active_capsule.time_range else None)
-    ss_cur, per_cur, time_range = _prefs(request, ss, per, eff_time)
-    if mode == "images":
-        per_cur = per if per in IMAGE_PER_CHOICES else IMAGE_PER_DEFAULT
 
-    if not q:
+    if not prep.q:
         web_chosen = set(_pick_engines(request, None, pool=ENGINES))
         return HTMLResponse(render.home([s for s in ENGINES if s.name in web_chosen],
                                         ENGINES, theme,
                                         suggest=_suggest_enabled(request),
                                         has_keys=_has_keyed_engine()))
 
-    bang = bangs.resolve(q)
+    bang = bangs.resolve(prep.q)
     if bang:
         return RedirectResponse(bang["url"], status_code=302)
 
-    instant_ans = (instant.evaluate(q)
-                   if mode == "web" and page == 1 and not active_capsule else None)
-    instant_only = bool(instant_ans and instant_ans.skip_engines and not web)
-
-    if not instant_only and not _rate_ok(_session(request) or _client_ip(request)):
+    if not prep.instant_only and not _rate_ok(_session(request) or _client_ip(request)):
         return HTMLResponse(render.rate_limited(theme), status_code=429,
                             headers={"Retry-After": "60"})
 
     quick_answer = None
     answer_pending = False
-    can_answer = (mode == "web" and page == 1 and not instant_only
+    can_answer = (prep.mode == "web" and page == 1 and not prep.instant_only
                   and _answer_enabled(request))
-    auto_answer = can_answer and (quick_bang or _answer_wanted(request, q, mode, page))
+    auto_answer = can_answer and (prep.quick_bang or _answer_wanted(request, prep.q, prep.mode, page))
     explicit_answer = (answer == 1 or qa == 1) and can_answer
     ans_engine = _answer_engine(request) if can_answer else ""
 
-    if instant_only:
+    if prep.instant_only:
         data = {"results": [], "merged": [], "ranked": [], "reps": {},
                 "user_rules": {}, "blocked_count": 0, "window": [],
                 "elapsed": 0.0, "fetch": 0, "cached_age": None,
-                "personalized": personalized_on}
+                "personalized": prep.personalized}
     else:
-        search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
-                             use_cache=not nocache, ranker=rank,
-                             deep_policy=_cookie(request, "deep", "auto"), mode=mode,
-                             capsule=active_capsule,
-                             use_affinity=_affinity_enabled(request),
-                             img_size=img_size,
-                             bypass_breaker=bool(nocache),
-                             personalized=personalized_on)
-        if explicit_answer and ans_engine:
-            # Explicit ?answer=1 / ?qa=1 (on-demand zero-JS link or bookmark): web search hits
-            # SQLite cache in ~2ms while the answer provider generates synchronously.
-            data, quick_answer = await asyncio.gather(
-                search_coro,
-                answers.get(CLIENT, ans_engine, q, ENV, use_cache=not nocache))
-            if quick_answer and quick_answer.cached_age is None:
-                stats.record_call(quick_answer.engine, quick_answer.ms, quick_answer.ok,
-                                  quick_answer.error, kind="answer", cost_usd=quick_answer.cost_usd)
-        elif auto_answer and ans_engine:
-            # Auto ?-triggered or !quick answer: never block the web results page on a
-            # slow answer provider. Serve immediately if cached; otherwise render a
-            # non-blocking placeholder that loads via /api/answer (or ?answer=1 with JS off).
-            cached_ans = None if nocache else answers.peek_cached(ans_engine, q)
-            data = await search_coro
-            if cached_ans is not None:
-                quick_answer = cached_ans
-            else:
-                answer_pending = True
-        else:
-            data = await search_coro
+        data, quick_answer, answer_pending = await _execute_search(
+            request, prep, page=page, nocache=nocache, rank=rank,
+            ans_engine=ans_engine, sync_answer=explicit_answer,
+            auto_answer=auto_answer,
+        )
 
-    impression_id = feedback.new_impression_id() if (mode == "web" and not instant_only) else ""
-    if mode == "web" and not instant_only and data["window"]:
+    impression_id = feedback.new_impression_id() if (prep.mode == "web" and not prep.instant_only) else ""
+    if prep.mode == "web" and not prep.instant_only and data["window"]:
         # log what is actually shown: a click without an impression cannot be
         # evaluated later, and position bias lives in the impression
-        feedback.log_impression(impression_id, q, rank, chosen,
-                                data["ranked"][(page - 1) * per_cur: page * per_cur],
-                                start_position=(page - 1) * per_cur + 1)
+        feedback.log_impression(impression_id, prep.q, rank, prep.chosen,
+                                data["ranked"][(page - 1) * prep.per: page * prep.per],
+                                start_position=(page - 1) * prep.per + 1)
     visible_capsules = capsules.list_all(include_disabled=False)
-    if active_capsule and all(c.slug != active_capsule.slug for c in visible_capsules):
-        visible_capsules.append(active_capsule)
+    if prep.capsule and all(c.slug != prep.capsule.slug for c in visible_capsules):
+        visible_capsules.append(prep.capsule)
     current_path = request.url.path + (("?" + request.url.query) if request.url.query else "")
     return HTMLResponse(render.results_page(
-        q=q, hits=data["window"], page=page, per=per_cur,
+        q=prep.q, hits=data["window"], page=page, per=prep.per,
         total_unique=len(data["ranked"]), elapsed=data["elapsed"],
-        results=data["results"], engines_on=set(chosen), all_engines=pool,
-        time_range=time_range, ss=ss_cur, theme=theme,
+        results=data["results"], engines_on=set(prep.chosen), all_engines=prep.pool,
+        time_range=prep.time_range, ss=prep.ss, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
-        mode=mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
-        capsule=active_capsule, all_capsules=visible_capsules,
+        mode=prep.mode, suggest=_suggest_enabled(request), quick_answer=quick_answer,
+        capsule=prep.capsule, all_capsules=visible_capsules,
         user_rules=data.get("user_rules"), blocked_count=data.get("blocked_count", 0),
         csrf=_form_csrf(request), current_url=current_path,
         smallweb_size=smallweb.size(),
-        instant_answer=instant_ans, instant_only=instant_only,
+        instant_answer=prep.instant, instant_only=prep.instant_only,
         parsed_query=data.get("parsed_query"),
         answer_pending=answer_pending,
         answer_engine_name=ans_engine,
         answer_available=can_answer,
         nocache=bool(nocache),
-        img_size=img_size,
+        img_size=prep.img_size,
         web_override=bool(web),
-        personalized=personalized_on,
+        personalized=prep.personalized,
         auth_enabled=_auth_enabled()))
 
 
@@ -2126,24 +2207,22 @@ async def api_search(
     explain: Annotated[int, Query()] = 0,
     personalized: Annotated[int, Query()] = 1,
 ) -> JSONResponse:
-    q, quick_bang = _strip_quick_bang(q.strip())
-    if not q:
+    prep = _prepare_search(
+        request, q, page=page, time=time, ss=ss, engines=engines,
+        tab=tab, capsule=capsule, size=size, web=web,
+        personalized=personalized, limit=limit, use_cookie_per=False,
+    )
+    if not prep.q:
         return JSONResponse({"ok": False, "error": "empty query"}, status_code=400)
-    bang = bangs.resolve(q)
+    bang = bangs.resolve(prep.q)
     if bang:
-        return JSONResponse({"query": q, "bang": bang, "results": [],
+        return JSONResponse({"query": prep.q, "bang": bang, "results": [],
                              "took_ms": 0, "unique": 0, "raw": 0})
-    mode = tab if tab in ("images", "news") else "web"
-    img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
-    personalized_on = personalized != 0
-    active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
-    instant_ans = (instant.evaluate(q)
-                   if mode == "web" and page == 1 and not active_capsule else None)
-    if instant_ans and instant_ans.skip_engines and not web:
+    if prep.instant_only:
         return JSONResponse({
-            "query": q, "mode": mode, "capsule": None,
-            "instant": _instant_dict(instant_ans),
-            "personalized": personalized_on,
+            "query": prep.q, "mode": prep.mode, "capsule": None,
+            "instant": _instant_dict(prep.instant),
+            "personalized": prep.personalized,
             "blocked_count": 0, "took_ms": 0, "cached_age_s": None,
             "quick_answer": None, "unique": 0, "raw": 0, "consensus": {},
             "engines": [], "results": [], "ranker": "instant", "ranked_all": [],
@@ -2151,33 +2230,14 @@ async def api_search(
     if not _rate_ok(_session(request) or _client_ip(request)):
         return JSONResponse({"ok": False, "error": "rate limited"},
                             status_code=429, headers={"Retry-After": "60"})
-    pool = _pool_for(mode)
-    chosen = _pick_engines(request, engines, pool=pool)
-    per = limit or (IMAGE_PER_DEFAULT if mode == "images" else 10)
-    eff_time = time if time is not None else (
-        active_capsule.time_range if active_capsule and active_capsule.time_range else None)
-    ss_cur, _, time_range = _prefs(request, ss, None, eff_time)
-    search_coro = search(q, chosen, page, per, ss_cur, time_range,
-                         use_cache=not nocache, ranker=rank,
-                         deep_policy=_cookie(request, "deep", "auto"), mode=mode,
-                         capsule=active_capsule,
-                         use_affinity=_affinity_enabled(request),
-                         img_size=img_size,
-                         bypass_breaker=bool(nocache),
-                         personalized=personalized_on)
-    want_answer = (mode == "web" and page == 1 and not (instant_ans and instant_ans.skip_engines and not web)
+    want_answer = (prep.mode == "web" and page == 1
                    and _answer_enabled(request)
-                   and (include_answer == 1 or answer == 1 or quick_bang))
+                   and (include_answer == 1 or answer == 1 or prep.quick_bang))
     ans_eng = _answer_engine(request) if want_answer else ""
-    if ans_eng:
-        data, quick_answer = await asyncio.gather(
-            search_coro,
-            answers.get(CLIENT, ans_eng, q, ENV, use_cache=not nocache))
-        if quick_answer and quick_answer.cached_age is None:
-            stats.record_call(quick_answer.engine, quick_answer.ms, quick_answer.ok,
-                              quick_answer.error, kind="answer", cost_usd=quick_answer.cost_usd)
-    else:
-        data, quick_answer = await search_coro, None
+    data, quick_answer, _ = await _execute_search(
+        request, prep, page=page, nocache=nocache, rank=rank,
+        ans_engine=ans_eng, sync_answer=want_answer,
+    )
     rows = []
     for h in data["window"]:
         item: dict[str, Any] = {
@@ -2185,7 +2245,7 @@ async def api_search(
             "engines": h.engines, "agreement": h.agreement,
             "score": round(h.score, 5), "published": h.published,
         }
-        if mode == "images":
+        if prep.mode == "images":
             item.update({
                 "domain": h.domain,
                 "image_url": h.image_url,
@@ -2194,17 +2254,17 @@ async def api_search(
                 "width": h.width,
                 "height": h.height,
             })
-        elif mode == "news":
+        elif prep.mode == "news":
             item.update({
                 "domain": h.domain,
                 "source": h.source_name or h.domain,
             })
         rows.append(item)
     return JSONResponse({
-        "query": q,
-        "mode": mode,
-        "capsule": ({"slug": active_capsule.slug, "name": active_capsule.name}
-                    if active_capsule else None),
+        "query": prep.q,
+        "mode": prep.mode,
+        "capsule": ({"slug": prep.capsule.slug, "name": prep.capsule.name}
+                    if prep.capsule else None),
         "operators": (
             {"include_domains": list(data["parsed_query"].include_domains),
              "exclude_domains": list(data["parsed_query"].exclude_domains),
@@ -2214,7 +2274,7 @@ async def api_search(
              "before": data["parsed_query"].before or None}
             if data.get("parsed_query") and data["parsed_query"].has_operators else None
         ),
-        "instant": _instant_dict(instant_ans),
+        "instant": _instant_dict(prep.instant),
         "personalized": data.get("personalized", True),
         "blocked_count": data.get("blocked_count", 0),
         "took_ms": int(data["elapsed"] * 1000),
@@ -2234,7 +2294,7 @@ async def api_search(
                      **({"cooldown_s": round(r.cooldown_s, 1)} if r.cooldown_s else {})}
                     for r in data["results"]],
         "results": rows,
-        "ranker": f"rrf-{mode}" if mode in ("images", "news") else rank,
+        "ranker": f"rrf-{prep.mode}" if prep.mode in ("images", "news") else rank,
         "ranked_all": [
             {"rank": i, "title": r.hit.title, "url": r.hit.url,
              "score": round(r.score, 5),
