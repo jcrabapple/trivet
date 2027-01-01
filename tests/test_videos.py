@@ -480,3 +480,129 @@ def test_videos_tabs_search_params_and_shortcut_4(env):
 
     assert "e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4'" in render.APP_JS
     assert "article.vres" in render.APP_JS
+
+
+def test_videos_order_verbatim_cache_reuse_and_exports(env, monkeypatch):
+    import csv
+    import io
+    import xml.etree.ElementTree as ET
+
+    env.setenv("BRAVE_API_KEY", "b-key")
+    app_mod = _fresh_app()
+    providers = sys.modules["providers"]
+    calls: list[tuple[str, str]] = []
+
+    async def fake_run_engine(client, spec, query, limit, env_map, timeout, opts,
+                              mode="web", bypass_breaker=False):
+        calls.append((spec.name, mode))
+        return providers.EngineResult(
+            name="brave",
+            ok=True,
+            ms=45,
+            hits=[
+                providers.Hit(
+                    title="Rust async overview",
+                    url="https://zeta.example/v1",
+                    snippet="Overview of futures.",
+                    engine="brave",
+                    rank=1,
+                    thumb_url="https://imgs.search.brave.com/z1.jpg",
+                    duration="8:00",
+                    channel="Zeta",
+                    views=100,
+                    published="10 days ago",
+                ),
+                providers.Hit(
+                    title="Deep dive into rust async",
+                    url="https://alpha.example/v2",
+                    snippet="Exact match for rust async.",
+                    engine="brave",
+                    rank=2,
+                    thumb_url="https://imgs.search.brave.com/a2.jpg",
+                    duration="10:00",
+                    channel="Alpha",
+                    views=250,
+                    published="2 hours ago",
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run_engine)
+    client = _SyncASGIClient(app_mod.app)
+
+    # Cold request populates cache once.
+    r_base = client.get("/api/search?q=rust+async&tab=videos&duration=medium")
+    assert r_base.status_code == 200
+    assert len(calls) == 1
+    assert [x["url"] for x in r_base.json()["results"]] == [
+        "https://zeta.example/v1",
+        "https://alpha.example/v2",
+    ]
+
+    # Switching order and verbatim reuses cached candidates with zero extra upstream calls.
+    r_rec = client.get("/api/search?q=rust+async&tab=videos&duration=medium&order=recency")
+    assert r_rec.status_code == 200
+    assert r_rec.json()["order"] == "recency"
+    assert r_rec.json()["cached_age_s"] is not None
+    assert [x["url"] for x in r_rec.json()["results"]] == [
+        "https://alpha.example/v2",
+        "https://zeta.example/v1",
+    ]
+    assert len(calls) == 1
+
+    r_site = client.get("/api/search?q=rust+async&tab=videos&duration=medium&order=website")
+    assert r_site.status_code == 200
+    assert [x["url"] for x in r_site.json()["results"]] == [
+        "https://alpha.example/v2",
+        "https://zeta.example/v1",
+    ]
+    assert len(calls) == 1
+
+    r_verb = client.get("/api/search?q=rust+async&tab=videos&duration=medium&order=recency&verbatim=1")
+    assert r_verb.status_code == 200
+    assert r_verb.json()["verbatim"] is True
+    assert len(r_verb.json()["results"]) == 2
+    assert len(calls) == 1
+
+    # HTML SERP preserves tab=videos, duration, order, and verbatim across export links.
+    r_html = client.get("/search?q=rust+async&tab=videos&duration=medium&order=recency&verbatim=1")
+    assert r_html.status_code == 200
+    for fmt in ("rss", "csv", "json"):
+        m = re.search(rf'<a href="([^"]+)" title="Export as {fmt.upper()}">', r_html.text)
+        assert m is not None, f"Missing {fmt} export link"
+        href = m.group(1).replace("&amp;", "&")
+        qs = parse_qs(urlsplit(href).query)
+        assert qs["tab"] == ["videos"]
+        assert qs["duration"] == ["medium"]
+        assert qs["order"] == ["recency"]
+        assert qs["verbatim"] == ["1"]
+        assert qs["format"] == [fmt]
+
+    # format=rss, format=csv, and format=json all work for Videos mode from cache.
+    r_rss = client.get("/search?q=rust+async&tab=videos&duration=medium&order=recency&verbatim=1&format=rss")
+    assert r_rss.status_code == 200
+    assert r_rss.headers["content-type"].startswith("application/rss+xml")
+    rss_root = ET.fromstring(r_rss.text)
+    chan_link = rss_root.findtext("./channel/link") or ""
+    assert "tab=videos" in chan_link and "duration=medium" in chan_link
+    assert "order=recency" in chan_link and "verbatim=1" in chan_link
+    assert len(rss_root.findall("./channel/item")) == 2
+
+    r_csv = client.get("/search?q=rust+async&tab=videos&duration=medium&order=recency&verbatim=1&format=csv")
+    assert r_csv.status_code == 200
+    csv_rows = list(csv.reader(io.StringIO(r_csv.text)))
+    assert len(csv_rows) == 3
+
+    r_json = client.get("/search?q=rust+async&tab=videos&duration=medium&order=recency&verbatim=1&format=json")
+    assert r_json.status_code == 200
+    payload = r_json.json()
+    assert payload["mode"] == "videos"
+    assert payload["ranker"] == "rrf-videos"
+    assert payload["order"] == "recency"
+    assert payload["verbatim"] is True
+    assert payload["results"][0]["duration"] == "10:00"
+    assert payload["results"][0]["channel"] == "Alpha"
+    assert payload["results"][0]["views"] == 250
+    assert payload["results"][0]["proxy_thumb_url"].startswith("/img?")
+    assert len(calls) == 1
+

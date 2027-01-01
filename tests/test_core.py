@@ -6305,6 +6305,7 @@ def test_stats_summary_latest_health_and_monthly_edge_cases(env, monkeypatch):
         (fixed_ts - 600, "brave", 400, 0, "", None, "web"),
         # Earlier in same month, outside 24h window -> counted in monthly, excluded from 24h summary.
         (fixed_ts - 48 * 3600, "brave", 999, 0, None, -0.02, "images"),
+        (fixed_ts - 72 * 3600, "brave", 320, 1, None, None, "videos"),
         # valyu: positive reported cost on failed call (ok=0) overrides ok=0; zero cost on ok=1.
         (fixed_ts - 3000, "valyu", 800, 0, "HTTP 429", 0.0123, "web"),
         (fixed_ts - 2000, "valyu", 250, 1, None, 0.0, "answer"),
@@ -6362,19 +6363,19 @@ def test_stats_summary_latest_health_and_monthly_edge_cases(env, monkeypatch):
     # Verify monthly_summary() parity across all edge cases.
     monthly = st.monthly_summary(now=fixed_now)
     assert monthly["month"] == "January 2027"
-    assert monthly["total_calls"] == 10
+    assert monthly["total_calls"] == 11
     assert [r["engine"] for r in monthly["engines"]] == ["brave", "exa", "valyu"]
 
     by_m = {r["engine"]: r for r in monthly["engines"]}
-    # brave: 2 web + 1 mystery_kind(->web) = 3 web, 1 news, 1 suggest, 1 images.
-    # ok calls: web (0.005) + mystery_kind(->web, neg cost -> est 0.005) + suggest (0.0005) = 0.0105.
+    # brave: 2 web + 1 mystery_kind(->web) = 3 web, 1 news, 1 suggest, 1 images, 1 videos.
+    # ok calls: web (0.005) + mystery_kind(->web, neg cost -> est 0.005) + suggest (0.0005) + videos (0.005) = 0.0155.
     # negative cost_usd still marks reported_cost=True; quota=4 -> capped at 100.0%.
     assert by_m["brave"] == {
         "engine": "brave",
-        "calls": 6,
-        "ok_calls": 3,
-        "by_kind": {"web": 3, "news": 1, "images": 1, "videos": 0, "suggest": 1, "answer": 0},
-        "est_cost_usd": 0.0105,
+        "calls": 7,
+        "ok_calls": 4,
+        "by_kind": {"web": 3, "news": 1, "images": 1, "videos": 1, "suggest": 1, "answer": 0},
+        "est_cost_usd": 0.0155,
         "reported_cost": True,
         "quota": 4,
         "quota_pct": 100.0,
@@ -6401,7 +6402,7 @@ def test_stats_summary_latest_health_and_monthly_edge_cases(env, monkeypatch):
         "quota": None,
         "quota_pct": None,
     }
-    assert monthly["total_est_cost_usd"] == 0.0228
+    assert monthly["total_est_cost_usd"] == 0.0278
 
     # Verify sqlite3.Error fallbacks stay intact.
     def _boom():
@@ -6813,7 +6814,7 @@ def test_unified_keyboard_shortcuts_help_and_preferences(env, monkeypatch):
     assert kb_ref_match is not None
     kb_ref_html = kb_ref_match.group(0)
 
-    expected_keys = ("j", "↓", "k", "↑", "Enter", "Shift", "t", "o", "1", "2", "3", "q", "/", "?", "Esc")
+    expected_keys = ("j", "↓", "k", "↑", "Enter", "Shift", "t", "o", "1", "2", "3", "4", "q", "/", "?", "Esc")
     for key in expected_keys:
         assert f'<kbd class="kbd">{key}</kbd>' in rd.KB_HELP_HTML
         assert f'<kbd class="kbd">{key}</kbd>' in kb_ref_html
