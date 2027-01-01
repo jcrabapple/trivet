@@ -29,24 +29,40 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         )""")
 
 
-def load(user: str = "default") -> dict[str, str]:
+def load_with_timestamp(user: str = "default") -> tuple[dict[str, str], float | None]:
     u = (user or "default").strip() or "default"
     try:
         with db.open_db("user_prefs", _init_schema) as conn:
             rows = conn.execute(
-                "SELECT key, value FROM user_prefs WHERE user = ?", (u,)
+                "SELECT key, value, updated_at FROM user_prefs WHERE user = ?", (u,)
             ).fetchall()
     except sqlite3.Error:
-        return {}
-    return {k: v for k, v in rows if k in ALLOWED_KEYS}
+        return {}, None
+    prefs: dict[str, str] = {}
+    latest_ts: float | None = None
+    for k, v, updated_at in rows:
+        if k not in ALLOWED_KEYS:
+            continue
+        prefs[k] = v
+        try:
+            ts = float(updated_at)
+        except (TypeError, ValueError):
+            continue
+        if latest_ts is None or ts > latest_ts:
+            latest_ts = ts
+    return prefs, latest_ts
 
 
-def save(values: dict[str, str], user: str = "default") -> None:
+def load(user: str = "default") -> dict[str, str]:
+    return load_with_timestamp(user)[0]
+
+
+def save(values: dict[str, str], user: str = "default") -> float | None:
     u = (user or "default").strip() or "default"
     now = time.time()
     rows = [(u, k, str(v)[:MAX_VALUE_LEN], now) for k, v in values.items() if k in ALLOWED_KEYS]
     if not rows:
-        return
+        return None
     try:
         with db.open_db("user_prefs", _init_schema) as conn:
             conn.executemany(
@@ -55,4 +71,5 @@ def save(values: dict[str, str], user: str = "default") -> None:
                 rows,
             )
     except sqlite3.Error:
-        pass
+        return None
+    return now

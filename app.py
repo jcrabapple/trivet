@@ -14,9 +14,11 @@ import base64
 import binascii
 import hmac
 import json
+import math
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -58,6 +60,7 @@ IMAGE_PER_DEFAULT = 24
 IMAGE_PER_CHOICES = (10, 20, 24, 30, 48)
 ENGINE_TIMEOUT = 4.0   # cap so one slow engine cannot hold the page past ~4s
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365
+PREFS_TS_COOKIE = "tv_prefs_ts"
 
 # Populate unset TRIVET_* variables from ~/.config/trivet/trivet.env and .env
 # before reading credentials or secrets (no-op under pytest).
@@ -165,6 +168,14 @@ def _basic_ok(header: str) -> bool:
 
 
 @app.middleware("http")
+async def reconcile_prefs_cookies(request: Request, call_next):
+    """Refresh stale tv_* cookies when SQLite preferences supersede them."""
+    response = await call_next(request)
+    _reconcile_prefs_cookies(request, response)
+    return response
+
+
+@app.middleware("http")
 async def require_auth(request: Request, call_next):
     """Cookie session first, then Basic auth for scripts, then a redirect to /login.
 
@@ -221,16 +232,82 @@ async def security_headers(request: Request, call_next):
 
 
 # ------------------------------------------------------------------ helpers
-def _synced_prefs(request: Request) -> dict[str, str]:
+def _parse_prefs_ts(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def _synced_prefs(request: Request) -> tuple[dict[str, str], float | None]:
     cached = getattr(request.state, "_synced_prefs", None)
     if cached is None:
-        cached = prefs_store.load(AUTH_USER or "default")
+        try:
+            cached = prefs_store.load_with_timestamp(AUTH_USER or "default")
+        except sqlite3.Error:
+            cached = ({}, None)
         request.state._synced_prefs = cached
     return cached
 
 
+def _sqlite_supersedes_cookies(request: Request, sqlite_ts: float | None) -> bool:
+    if sqlite_ts is None:
+        return False
+    cookie_ts = _parse_prefs_ts(request.cookies.get(PREFS_TS_COOKIE))
+    return cookie_ts is None or sqlite_ts > cookie_ts
+
+
+def _has_local_pref_cookies(request: Request) -> bool:
+    if PREFS_TS_COOKIE in request.cookies:
+        return True
+    for k in prefs_store.ALLOWED_KEYS:
+        if f"tv_{k}" in request.cookies or f"ms_{k}" in request.cookies:
+            return True
+    return False
+
+
+def _set_prefs_cookies(resp: Response, request: Request, vals: dict[str, str],
+                       ts: float | None) -> None:
+    secure_cookie = _is_https(request)
+    for k, v in vals.items():
+        resp.set_cookie(f"tv_{k}", v, max_age=COOKIE_MAX_AGE,
+                        httponly=True, samesite="lax", secure=secure_cookie, path="/")
+        resp.delete_cookie(f"ms_{k}", path="/")
+    if ts is not None:
+        resp.set_cookie(PREFS_TS_COOKIE, repr(ts), max_age=COOKIE_MAX_AGE,
+                        httponly=True, samesite="lax", secure=secure_cookie, path="/")
+
+
+def _reconcile_prefs_cookies(request: Request, response: Response) -> None:
+    if getattr(request.state, "_prefs_applied", False):
+        return
+    path = request.url.path
+    if path in PUBLIC_PATHS or path.startswith("/static/"):
+        return
+    cached = getattr(request.state, "_synced_prefs", None)
+    if cached is None:
+        return
+    synced, sqlite_ts = cached
+    if not synced or not _sqlite_supersedes_cookies(request, sqlite_ts):
+        return
+    if not _has_local_pref_cookies(request):
+        return
+    _set_prefs_cookies(response, request, synced, sqlite_ts)
+
+
 def _cookie(request: Request, name: str, default: str = "") -> str:
-    """tv_* cookie -> legacy ms_* cookie -> server-side synced SQLite pref -> default."""
+    """Resolve preferences SQLite-first when newer than tv_prefs_ts, else tv_* -> ms_* -> SQLite -> default."""
+    synced, sqlite_ts = _synced_prefs(request)
+    if _sqlite_supersedes_cookies(request, sqlite_ts) and name in synced:
+        synced_val = synced[name]
+        if synced_val != "" or name == "theme":
+            return synced_val
+        return default
     val = request.cookies.get(f"tv_{name}")
     if val is not None:
         if val != "" or name == "theme":
@@ -238,10 +315,10 @@ def _cookie(request: Request, name: str, default: str = "") -> str:
     legacy = request.cookies.get(f"ms_{name}")
     if legacy is not None and legacy != "":
         return legacy
-    synced = _synced_prefs(request).get(name)
-    if synced is not None:
-        if synced != "" or name == "theme":
-            return synced
+    synced_val = synced.get(name)
+    if synced_val is not None:
+        if synced_val != "" or name == "theme":
+            return synced_val
     return default
 
 
@@ -1024,12 +1101,9 @@ def _validate_restored_prefs(decoded: dict[str, Any], request: Request) -> dict[
 
 
 def _apply_prefs(resp: Response, request: Request, vals: dict[str, str]) -> None:
-    prefs_store.save(vals, user=AUTH_USER or "default")
-    secure_cookie = _is_https(request)
-    for k, v in vals.items():
-        resp.set_cookie(f"tv_{k}", v, max_age=COOKIE_MAX_AGE,
-                        httponly=True, samesite="lax", secure=secure_cookie, path="/")
-        resp.delete_cookie(f"ms_{k}", path="/")
+    saved_ts = prefs_store.save(vals, user=AUTH_USER or "default")
+    request.state._prefs_applied = True
+    _set_prefs_cookies(resp, request, vals, saved_ts)
 
 
 @app.get("/login", response_class=HTMLResponse)
