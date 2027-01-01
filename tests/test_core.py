@@ -6837,3 +6837,200 @@ def test_unified_keyboard_shortcuts_help_and_preferences(env, monkeypatch):
     assert "Switch tabs" in rd.KB_HELP_HTML and "switch tabs" in kb_ref_html
     assert "Quick answer" in rd.KB_HELP_HTML and "quick answer" in kb_ref_html
 
+
+def test_settings_list_helper_semantic_markup_and_item_scoped_labels():
+    from dataclasses import replace
+    from html.parser import HTMLParser
+    from types import SimpleNamespace
+    import render as rd
+    from providers import BY_NAME
+
+    class _DOMCollector(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.controls: list[dict] = []
+            self.headings: list[tuple[str, str, str]] = []
+            self.uls: list[dict] = []
+            self.li_count = 0
+            self._cur_ctrl: dict | None = None
+            self._cur_heading: list | None = None
+
+        def handle_starttag(self, tag, attrs):
+            attr_d = dict(attrs)
+            if tag == "ul":
+                self.uls.append(attr_d)
+            elif tag == "li":
+                self.li_count += 1
+            elif tag in ("button", "a"):
+                self._cur_ctrl = {"tag": tag, "attrs": attr_d, "text": ""}
+            elif tag in ("h1", "h2", "h3", "h4"):
+                self._cur_heading = [tag, attr_d.get("class", ""), ""]
+
+        def handle_data(self, data):
+            if self._cur_ctrl is not None:
+                self._cur_ctrl["text"] += data
+            if self._cur_heading is not None:
+                self._cur_heading[2] += data
+
+        def handle_endtag(self, tag):
+            if self._cur_ctrl is not None and tag == self._cur_ctrl["tag"]:
+                self._cur_ctrl["text"] = self._cur_ctrl["text"].strip()
+                self.controls.append(self._cur_ctrl)
+                self._cur_ctrl = None
+            if self._cur_heading is not None and tag == self._cur_heading[0]:
+                self.headings.append((
+                    self._cur_heading[0],
+                    self._cur_heading[1],
+                    self._cur_heading[2].strip(),
+                ))
+                self._cur_heading = None
+
+    def _parse(html_text: str) -> _DOMCollector:
+        parser = _DOMCollector()
+        parser.feed(html_text)
+        return parser
+
+    # 1. Shared CSS resets list bullets/margins/padding and styles row headings.
+    assert ".slist{list-style:none;margin:0;padding:0}" in rd.CSS
+    assert ".srow-title{" in rd.CSS
+
+    # 2. Direct helper behavior: empty state, semantic ul/li, and HTML escaping.
+    assert rd._settings_list([], "dlist", empty_text="Nothing <here>") == (
+        '<p class="empty">Nothing &lt;here&gt;</p>'
+    )
+    assert rd._settings_list([], "keys") == ""
+    non_empty_list = rd._settings_list(["<span>A</span>", "<span>B</span>"], "dlist")
+    assert non_empty_list == (
+        '<ul class="slist dlist" role="list"><li><span>A</span></li><li><span>B</span></li></ul>'
+    )
+
+    tricky = 'A "quoted" & <tag> \'item\''
+    btn_html = rd._settings_action_button("Delete", tricky, context="capsule", cls="kdel")
+    assert 'aria-label="Delete capsule A &quot;quoted&quot; &amp; &lt;tag&gt; &#x27;item&#x27;"' in btn_html
+    link_html = rd._settings_action_link("Edit", tricky, "/settings/capsules?edit=a&b=1", context="capsule")
+    assert 'aria-label="Edit capsule A &quot;quoted&quot; &amp; &lt;tag&gt; &#x27;item&#x27;"' in link_html
+    assert 'href="/settings/capsules?edit=a&amp;b=1"' in link_html
+
+    # 3. keys_page: ul/li, h2 row headings, Save/Test/Remove item-scoped aria-labels.
+    brave = BY_NAME["brave"]
+    tricky_spec = replace(BY_NAME["exa"], label='Exa "Pro" & <Search>')
+    keys_status = {
+        brave.env[0]: {"stored": True, "source": "saved", "readable": True, "last4": "1234"},
+        tricky_spec.env[0]: {"stored": True, "source": "saved", "readable": True, "last4": "5678"},
+    }
+    keys_html = rd.keys_page([brave, tricky_spec], keys_status, True, "tok")
+    keys_dom = _parse(keys_html)
+    assert any("keys" in u.get("class", "").split() and u.get("role") == "list" for u in keys_dom.uls)
+    assert keys_dom.li_count == 2
+    assert ("h2", "srow-title", brave.label) in keys_dom.headings
+    assert ("h2", "srow-title", tricky_spec.label) in keys_dom.headings
+    key_btn_labels = {
+        c["attrs"].get("aria-label")
+        for c in keys_dom.controls
+        if c["tag"] == "button" and c["text"] in ("Save", "Test", "Remove")
+    }
+    assert key_btn_labels == {
+        f"Save API key for {brave.label}",
+        f"Test API key for {brave.label}",
+        f"Remove API key for {brave.label}",
+        f"Save API key for {tricky_spec.label}",
+        f"Test API key for {tricky_spec.label}",
+        f"Remove API key for {tricky_spec.label}",
+    }
+    for c in keys_dom.controls:
+        if c["tag"] == "button" and c["text"] in ("Save", "Test", "Remove"):
+            assert c["attrs"]["aria-label"].startswith(c["text"])
+    assert 'aria-label="Save API key for Exa &quot;Pro&quot; &amp; &lt;Search&gt;"' in keys_html
+
+    # 4. domains_page: empty state has p.empty without ul; non-empty has ul/li, h2, Update/Remove labels.
+    empty_dom_html = rd.domains_page([], "tok")
+    assert '<p class="empty">' in empty_dom_html
+    assert "<ul" not in empty_dom_html
+
+    dom_rules = [
+        {"domain": "example.com", "action": "raise", "note": "Good"},
+        {"domain": "spam.test", "action": "block", "note": ""},
+    ]
+    dom_html = rd.domains_page(dom_rules, "tok")
+    dom_dom = _parse(dom_html)
+    assert any("dlist" in u.get("class", "").split() and u.get("role") == "list" for u in dom_dom.uls)
+    assert dom_dom.li_count == 2
+    assert ("h2", "srow-title", "example.com") in dom_dom.headings
+    assert ("h2", "srow-title", "spam.test") in dom_dom.headings
+    dom_btn_labels = {
+        c["attrs"].get("aria-label")
+        for c in dom_dom.controls
+        if c["tag"] == "button" and c["text"] in ("Update", "Remove")
+    }
+    assert dom_btn_labels == {
+        "Update rule for example.com",
+        "Remove rule for example.com",
+        "Update rule for spam.test",
+        "Remove rule for spam.test",
+    }
+
+    # 5. capsules_page: empty custom list renders p.empty without extra ul; non-empty has h3 under h2.sect.
+    builtin_cap = SimpleNamespace(
+        slug="indie", name="Indie Web", description="Small web", builtin=True,
+        enabled=True, kind="indie", include_domains=[], exclude_domains=[],
+        keywords="", time_range="any",
+    )
+    custom_cap = SimpleNamespace(
+        slug="py-docs", name='Python "Docs" & <Ref>', description="Official docs", builtin=False,
+        enabled=False, kind="custom", include_domains=["docs.python.org"], exclude_domains=[],
+        keywords="", time_range="any",
+    )
+    empty_custom_caps = rd.capsules_page([builtin_cap], None, "tok")
+    assert '<p class="empty">' in empty_custom_caps
+    assert len(_parse(empty_custom_caps).uls) == 1
+
+    caps_html = rd.capsules_page([builtin_cap, custom_cap], None, "tok")
+    caps_dom = _parse(caps_html)
+    assert len(caps_dom.uls) == 2
+    assert all("clist" in u.get("class", "").split() and u.get("role") == "list" for u in caps_dom.uls)
+    assert caps_dom.li_count == 2
+    assert ("h3", "srow-title", "Indie Web") in caps_dom.headings
+    assert ("h3", "srow-title", custom_cap.name) in caps_dom.headings
+    cap_action_labels = {
+        (c["tag"], c["text"], c["attrs"].get("aria-label"))
+        for c in caps_dom.controls
+        if c["text"] in ("Hide", "Show", "Edit", "Delete")
+    }
+    assert cap_action_labels == {
+        ("button", "Hide", "Hide capsule Indie Web"),
+        ("button", "Show", f"Show capsule {custom_cap.name}"),
+        ("a", "Edit", f"Edit capsule {custom_cap.name}"),
+        ("button", "Delete", f"Delete capsule {custom_cap.name}"),
+    }
+    assert 'aria-label="Edit capsule Python &quot;Docs&quot; &amp; &lt;Ref&gt;"' in caps_html
+
+    # 6. bangs_page: empty state has p.empty without ul; non-empty has h3 under h2.sect and Edit/Delete labels.
+    empty_bangs_html = rd.bangs_page([], 100, None, "tok")
+    assert '<p class="empty">' in empty_bangs_html
+    assert "<ul" not in empty_bangs_html
+
+    custom_bangs = [
+        {"trigger": "gh", "name": "GitHub", "template": "https://github.com/search?q=%s"},
+        {"trigger": "q&a", "name": 'Q&A "Site"', "template": "https://qa.example/?q=%s"},
+    ]
+    bangs_html = rd.bangs_page(custom_bangs, 100, None, "tok")
+    bangs_dom = _parse(bangs_html)
+    assert len(bangs_dom.uls) == 1
+    assert "blist" in bangs_dom.uls[0].get("class", "").split()
+    assert bangs_dom.uls[0].get("role") == "list"
+    assert bangs_dom.li_count == 2
+    assert ("h3", "srow-title", "GitHub") in bangs_dom.headings
+    assert ("h3", "srow-title", 'Q&A "Site"') in bangs_dom.headings
+    bang_action_labels = {
+        (c["tag"], c["text"], c["attrs"].get("aria-label"))
+        for c in bangs_dom.controls
+        if c["text"] in ("Edit", "Delete")
+    }
+    assert bang_action_labels == {
+        ("a", "Edit", "Edit bang !gh"),
+        ("button", "Delete", "Delete bang !gh"),
+        ("a", "Edit", "Edit bang !q&a"),
+        ("button", "Delete", "Delete bang !q&a"),
+    }
+    assert 'aria-label="Edit bang !q&amp;a"' in bangs_html
+
