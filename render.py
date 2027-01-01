@@ -29,7 +29,7 @@ TIME_LABELS = (("any", "Any time"), ("day", "Past day"), ("week", "Past week"),
 
 CSS = """
 :root{
-  --bg:#fff; --fg:#1b1d21; --muted:#6b7280; --line:#e3e6ea; --field:#fff;
+  --bg:#fff; --fg:#1b1d21; --muted:#59606d; --line:#e3e6ea; --field:#fff;
   --card:#f8f9fb; --link:#1a4fd6; --visited:#6b3fb5; --chip:#f3f5f8;
   --accent:#1a4fd6; --accent-fg:#fff; --warn:#b45309; --danger:#b42318; --ok:#127a4b;
   --focus-ring:var(--accent); --focus-width:2px; --focus-offset:2px;
@@ -50,7 +50,7 @@ html[data-theme="dark"]{
 html,body{margin:0;background:var(--bg);color:var(--fg)}
 body{font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   -webkit-font-smoothing:antialiased}
-a{color:var(--link);text-decoration:none}
+a{color:var(--link);text-decoration:underline;text-underline-offset:2px}
 a:hover{text-decoration:underline}
 a:visited{color:var(--visited)}
 a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,
@@ -110,7 +110,7 @@ form.search .suggestion.active{box-shadow:inset 2px 0 0 var(--accent)}
 .stabs a{color:var(--muted);text-decoration:none}
 .stabs a:hover{color:var(--fg)}
 .brand{font-size:20px;font-weight:600;letter-spacing:-.02em;color:var(--fg);display:inline-flex;align-items:center;gap:7px;
-  font-family:ui-monospace,SFMono-Regular,Cascadia Mono,Roboto Mono,Liberation Mono,DejaVu Sans Mono,monospace}
+  font-family:ui-monospace,SFMono-Regular,Cascadia Mono,Roboto Mono,Liberation Mono,DejaVu Sans Mono,monospace;text-decoration:none}
 .brand .mk{width:1.05em;height:1.05em;fill:var(--accent);flex:0 0 auto}
 .brand:hover{text-decoration:none}
 .brand span{color:var(--accent)}
@@ -120,7 +120,7 @@ header.top.has-tabs{padding-bottom:0}
 header.top .inner{display:flex;gap:18px;align-items:center}
 header.top form.search{flex:1}
 header.top .nav{display:flex;gap:14px;font-size:13px;color:var(--muted);white-space:nowrap}
-header.top .nav a{color:var(--muted)}
+header.top .nav a{color:var(--muted);text-decoration:none}
 header.top .nav a:hover{color:var(--fg);text-decoration:none}
 header.top .nav a.on{color:var(--accent);font-weight:600}
 .tabs{display:flex;gap:22px;margin-top:10px;font-size:13.5px}
@@ -194,12 +194,13 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .tgrid .skip{color:var(--muted)}
 .tnote{grid-column:1 / -1;color:var(--muted);font-size:11px;margin-top:4px}
 .diaglinks{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px}
-.diaglinks a{color:var(--muted)}
-.diaglinks a:hover{color:var(--fg)}
+.diaglinks a{color:var(--muted);text-decoration:none}
+.diaglinks a:hover,.diaglinks a:focus-visible{color:var(--fg);text-decoration:underline}
 /* compact dropdown filters: Capsule, Time, and Engines */
 .filters{position:relative;display:flex;gap:7px;align-items:center;
   flex-wrap:wrap;margin:10px 0 0;padding-bottom:10px;
   border-bottom:1px solid var(--line);font-size:13px}
+.filters a{text-decoration:none}
 .fdd{position:relative;flex:0 0 auto}
 .fdd summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:6px;
   min-height:30px;padding:4px 10px 4px 11px;border-radius:16px;
@@ -237,7 +238,7 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .fdd-foot button{background:var(--accent);color:var(--accent-fg);border:0;border-radius:7px;
   padding:6px 12px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}
 .fdd-foot a{padding:4px 6px;font-size:12px;color:var(--muted)}
-.fdd-foot a:hover{color:var(--fg);background:transparent}
+.fdd-foot a:hover,.fdd-foot a:focus-visible{color:var(--fg);background:transparent;text-decoration:underline}
 article.res{padding:17px 0 18px;border-bottom:1px solid var(--line);transition:background .1s,box-shadow .1s}
 article.res:last-of-type{border-bottom:0}
 article.res.kb-active{position:relative;z-index:1;background:color-mix(in srgb,var(--accent) 7%,transparent);
@@ -336,6 +337,7 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
 .qcite{font-size:11px;font-weight:700;line-height:0;margin-left:2px;white-space:nowrap}
 .qcluster{white-space:nowrap}
 .qcite a{text-decoration:none;padding:0 1px;color:var(--link)}
+.qcite a:hover,.qcite a:focus-visible{text-decoration:underline}
 .qerror{font-size:13px;color:var(--muted);margin:0}
 .qsources{margin-top:11px;border-top:1px solid var(--line);padding-top:8px;font-size:12px}
 .qsources summary{cursor:pointer;color:var(--muted);min-height:28px;padding:4px 0;font-weight:500;
@@ -391,7 +393,8 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
   text-decoration-color:color-mix(in srgb,var(--muted) 45%,transparent);text-underline-offset:2px}
 .status .blk:hover{color:var(--fg)}
 article.res h2{margin:0 0 5px;font-size:20px;font-weight:600;line-height:1.28;letter-spacing:-.005em}
-article.res h2 a{color:var(--link)}
+article.res h2 a{color:var(--link);text-decoration:none}
+article.res h2 a:hover,article.res h2 a:focus-visible{text-decoration:underline}
 article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1.55;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .prov{color:var(--muted);font-size:11.5px;margin-top:5px}
@@ -412,7 +415,7 @@ article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1
 figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,var(--accent) 8%,transparent);
   box-shadow:0 0 0 2px var(--accent);margin:-5px;padding:5px;border-radius:12px}
 .ithumb{position:relative;display:block;aspect-ratio:4/3;border-radius:10px;
-  overflow:hidden;background:var(--chip);border:1px solid var(--line)}
+  overflow:hidden;background:var(--chip);border:1px solid var(--line);text-decoration:none}
 .ithumb img{width:100%;height:100%;object-fit:cover;display:block;
   transition:transform .16s ease}
 .ithumb:hover img{transform:scale(1.02)}
@@ -421,8 +424,8 @@ figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,v
   font-variant-numeric:tabular-nums;pointer-events:none}
 .icap{min-width:0;display:flex;flex-direction:column;gap:2px}
 .ititle{font-size:13px;font-weight:500;line-height:1.35;color:var(--fg);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ititle:hover{color:var(--link)}
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-decoration:none}
+.ititle:hover,.ititle:focus-visible{color:var(--link);text-decoration:underline}
 .imeta{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);min-width:0;position:relative}
 .imeta .dom{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
 .imeta .dact summary{width:20px;height:20px;font-size:12px}
@@ -433,6 +436,8 @@ figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,v
 .pages{display:flex;gap:10px;justify-content:space-between;align-items:center;
   margin:26px 0 12px;font-size:14px}
 .pages a,.pages span{padding:8px 14px;border-radius:8px;border:1px solid var(--line)}
+.pages a{text-decoration:none}
+.pages a:hover,.pages a:focus-visible{text-decoration:underline}
 .pages .cur{background:var(--chip);font-weight:600;border-color:transparent}
 .pages .nums{display:flex;gap:6px;flex:1;justify-content:center;border:0;padding:0}
 .pages .pos{display:none;flex:1;text-align:center;color:var(--muted);border:0;padding:0}
@@ -469,7 +474,8 @@ figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,v
   color:var(--accent-fg);font-weight:600}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
   color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
-footer a{color:var(--muted)}
+footer a{color:var(--muted);text-decoration:none}
+footer a:hover,footer a:focus-visible{text-decoration:underline}
 
 /* ---------------- phone layout ---------------- */
 @media (max-width: 640px){
@@ -2969,7 +2975,7 @@ html[data-theme="dark"] .tablewrap{
 .timings{font-size:11.5px;color:var(--muted);margin:-2px 0 12px;font-variant-numeric:tabular-nums}
 .timings b{color:var(--fg);font-weight:600}
 .timings .fail{color:var(--danger)}
-.timings .skip{color:var(--muted);opacity:.85}
+.timings .skip{color:var(--muted)}
 .report{margin:0 0 12px;font-size:11.5px}
 .report a{color:var(--muted)}
 .report a:hover{color:var(--fg)}
@@ -3497,7 +3503,7 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
   font-size:12.5px;color:var(--muted);line-height:1.5}
 .reco b{color:var(--fg)}
 .reco a{font-weight:500}
-.reco .caveat{display:block;margin-top:4px;opacity:.85;font-size:11.5px}
+.reco .caveat{display:block;margin-top:4px;font-size:11.5px}
 /* tie the callout to the rows it talks about */
 .prefs label.is-rec{background:color-mix(in srgb, var(--accent) 5%, transparent);
   border-radius:7px;padding-left:6px;margin-left:-6px}
@@ -3954,7 +3960,7 @@ def capsules_page(all_capsules: list, editing, csrf: str, message: str = "",
 .clist{display:flex;flex-direction:column;gap:10px}
 .ccard{border:1px solid var(--line);border-radius:10px;padding:11px 13px;
   display:flex;flex-direction:column;gap:6px}
-.ccard.is-off{opacity:.65}
+.ccard.is-off{border-style:dashed;background:var(--card)}
 .chead{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 .cstate{font-size:11px;color:var(--muted);margin-left:8px}
 .cdesc{margin:0;font-size:13px;color:var(--fg);opacity:.88}
