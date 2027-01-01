@@ -4771,6 +4771,281 @@ def test_domain_stats_incremental_replace_click_and_prune_parity(env):
     assert "expired.example" not in domains_after_prune
 
 
+def _legacy_position_report(conn, fb, include_test: bool = False):
+    flt = "" if include_test else "WHERE i.is_test = 0"
+    q = f"""
+        SELECT i.position,
+               COUNT(*) AS impressions,
+               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+        FROM impressions i
+        LEFT JOIN clicks c
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+        {flt}
+        GROUP BY i.position ORDER BY i.position
+    """
+    return [{"position": p, "impressions": n, "clicks": c,
+             "ctr": (c / n) if n else 0.0,
+             "exam": round(fb.examination_probability(p), 3)}
+            for p, n, c in conn.execute(q)]
+
+
+def _legacy_totals(conn, include_test: bool = False):
+    flt = "" if include_test else "WHERE is_test = 0"
+    impressions = conn.execute(f"SELECT COUNT(*) FROM impressions {flt}").fetchone()[0]
+    clicks = conn.execute(f"SELECT COUNT(*) FROM clicks {flt}").fetchone()[0]
+    sessions = conn.execute(f"SELECT COUNT(DISTINCT impression_id) FROM impressions {flt}").fetchone()[0]
+    return {"impressions": impressions, "clicks": clicks, "pages": sessions}
+
+
+def _legacy_zero_click_queries(conn, limit: int = 20, include_test: bool = False):
+    flt = "" if include_test else "WHERE i.is_test = 0"
+    q = f"""
+        SELECT i.query,
+               COUNT(DISTINCT i.impression_id) AS pages,
+               MAX(i.ts) AS last_ts,
+               SUM(CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END) AS clicks
+        FROM impressions i
+        LEFT JOIN clicks c
+          ON c.impression_id = i.impression_id AND c.position = i.position AND c.is_test = i.is_test
+        {flt}
+        GROUP BY i.query
+        HAVING clicks = 0
+        ORDER BY last_ts DESC
+        LIMIT ?
+    """
+    rows = conn.execute(q, (max(1, min(100, limit)),)).fetchall()
+    return [{"query": qry, "pages": int(pages), "last_ts": float(ts)}
+            for qry, pages, ts, _ in rows]
+
+
+def _assert_feedback_report_parity(fb, limit: int = 20):
+    _assert_domain_parity(fb)
+    with fb._conn() as conn:
+        for include_test in (False, True):
+            assert fb.position_report(include_test=include_test) == _legacy_position_report(
+                conn, fb, include_test=include_test
+            )
+            assert fb.totals(include_test=include_test) == _legacy_totals(
+                conn, include_test=include_test
+            )
+            got_zc = fb.zero_click_queries(limit=limit, include_test=include_test)
+            exp_zc = _legacy_zero_click_queries(conn, limit=limit, include_test=include_test)
+            assert [r["last_ts"] for r in got_zc] == [r["last_ts"] for r in exp_zc]
+            assert sorted(got_zc, key=lambda r: (-r["last_ts"], r["query"])) == sorted(
+                exp_zc, key=lambda r: (-r["last_ts"], r["query"])
+            )
+
+
+def test_feedback_report_rollups_backfill_on_upgrade(env):
+    import sqlite3
+    import time
+
+    db_mod = _fresh("db")
+    db_path = db_mod.db_path()
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE impressions (
+            impression_id TEXT NOT NULL, ts REAL NOT NULL, query TEXT NOT NULL,
+            ranker TEXT NOT NULL, engines TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, domain TEXT NOT NULL, score REAL NOT NULL,
+            features TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (impression_id, position)
+        )""")
+    conn.execute("""
+        CREATE TABLE clicks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+            impression_id TEXT NOT NULL, position INTEGER NOT NULL,
+            url TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (impression_id, position)
+        )""")
+    now = time.time()
+    for i in range(4):
+        ts = now - (10 - i)
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", ts, "clicked query", "v1", "brave", 1, "https://a.example/1", "a.example", 0.5, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"leg{i}", ts, "clicked query", "v1", "brave", 2, "https://b.example/2", "b.example", 0.4, "{}", 0),
+        )
+        conn.execute(
+            "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+            (ts, f"leg{i}", 2, "https://b.example/2", 0),
+        )
+    # Zero-click queries (prod and test) + mismatched is_test click + cross-is_test impression_id.
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("zc_prod_1", now - 5, "zero prod", "v1", "brave", 1, "https://a.example/z", "a.example", 0.5, "{}", 0),
+    )
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("zc_prod_2", now - 2, "zero prod", "v1", "brave", 3, "https://c.example/z", "c.example", 0.3, "{}", 0),
+    )
+    conn.execute(
+        "INSERT INTO clicks (ts, impression_id, position, url, is_test) VALUES (?,?,?,?,?)",
+        (now - 2, "zc_prod_1", 1, "https://a.example/z", 1),  # mismatched is_test click
+    )
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("cross_imp", now - 1, "cross query", "v1", "brave", 1, "https://a.example/c1", "a.example", 0.5, "{}", 0),
+    )
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("cross_imp", now - 1, "cross query", "v1", "brave", 2, "https://b.example/c2", "b.example", 0.4, "{}", 1),
+    )
+    conn.execute(
+        "INSERT INTO impressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("test_only", now, "test zero", "v1", "brave", 1, "https://t.example/1", "t.example", 0.5, "{}", 1),
+    )
+    conn.commit()
+    conn.close()
+
+    db_mod.reset_init_cache()
+    fb = _fresh("feedback")
+    _assert_feedback_report_parity(fb)
+    # Verify cross-is_test impression_id is not double-counted in totals(include_test=True).
+    assert fb.totals(include_test=True)["pages"] == 8
+    assert fb.totals(include_test=False)["pages"] == 7
+
+    # Also verify clicks-only database backfills feedback_totals cleanly.
+    with fb._conn() as conn:
+        conn.execute("DELETE FROM impressions")
+        conn.execute("DELETE FROM domain_stats")
+        conn.execute("DELETE FROM position_stats")
+        conn.execute("DELETE FROM feedback_totals")
+        conn.execute("DELETE FROM query_stats")
+    db_mod.reset_init_cache()
+    fb = _fresh("feedback")
+    _assert_feedback_report_parity(fb)
+    assert fb.totals(include_test=False)["clicks"] == 4
+    assert fb.totals(include_test=True)["clicks"] == 5
+
+
+def test_feedback_report_rollups_incremental_replace_click_and_prune_parity(env):
+    import time
+
+    fb = _fresh("feedback")
+    rk = _fresh("ranking")
+    mg = _fresh("merge")
+
+    def mk_ranked(domain: str, path: str = "/p"):
+        h = mg.MergedHit(title=domain, url=f"https://{domain}{path}",
+                         snippet="docs", engines=["brave"], best_rank=1, score=0.5)
+        return rk.Ranked(hit=h, score=0.5, features=rk.Features())
+
+    # 1. Normal inserts + clicks + duplicate click + mismatched is_test click.
+    for i in range(4):
+        iid = f"rinc{i}"
+        fb.log_impression(iid, "clicked q", "v1", ["brave"], [mk_ranked("cold.example"), mk_ranked("hot.example")])
+        assert fb.log_click(iid, 2, "https://hot.example/p") is True
+        assert fb.log_click(iid, 2, "https://hot.example/p") is False  # duplicate
+    fb.log_impression("rzc1", "zero q", "v1", ["brave"], [mk_ranked("cold.example")])
+    # Mismatched is_test click: counts in totals(include_test=True), not position/query/domain reports.
+    assert fb.log_click("rzc1", 1, "https://cold.example/p", is_test=True) is True
+    fb.log_impression("rtest1", "test q", "v1", ["brave"], [mk_ranked("hot.example"), mk_ranked("test.example")], is_test=True)
+    assert fb.log_click("rtest1", 1, "https://hot.example/p", is_test=True) is True
+    _assert_feedback_report_parity(fb)
+
+    # 2. INSERT OR REPLACE collisions + cross-is_test impression_id reuse:
+    fb.log_impression("rrep1", "old query", "v1", ["brave"], [mk_ranked("ephemeral.example"), mk_ranked("keep.example")])
+    assert fb.log_click("rrep1", 2, "https://keep.example/p") is True
+    _assert_feedback_report_parity(fb)
+
+    # Replace both positions with a different query and domains.
+    fb.log_impression("rrep1", "new query", "v1", ["brave"], [mk_ranked("moved1.example"), mk_ranked("moved2.example")])
+    _assert_feedback_report_parity(fb)
+
+    # Partial replacement: replace only position 2 with is_test=True so rrep1 spans is_test=0 and is_test=1.
+    fb.log_impression("rrep1", "new query", "v1", ["brave"], [mk_ranked("moved2.example")], start_position=2, is_test=True)
+    _assert_feedback_report_parity(fb)
+
+    # Append position 3 to rrep1 with is_test=False.
+    fb.log_impression("rrep1", "new query", "v1", ["brave"], [mk_ranked("moved3.example")], start_position=3, is_test=False)
+    _assert_feedback_report_parity(fb)
+
+    # Replace all positions of rrep1 moving it entirely to is_test=True.
+    fb.log_impression(
+        "rrep1", "final query", "v1", ["brave"],
+        [mk_ranked("moved1.example"), mk_ranked("moved2.example"), mk_ranked("moved3.example")],
+        is_test=True,
+    )
+    _assert_feedback_report_parity(fb)
+
+    # 3. _prune() reconciliation:
+    #    - Newest impression for a query expires while an older impression remains (last_ts rollback).
+    #    - Expired impression with expired click (full query & position expiration).
+    #    - Fresh impression with expired click (query becomes zero-click again).
+    fb.log_impression("q_older", "rolling ts", "v1", ["brave"], [mk_ranked("hot.example")])
+    fb.log_impression("q_newer", "rolling ts", "v1", ["brave"], [mk_ranked("hot.example")])
+    fb.log_impression("old_pos9", "expiring q", "v1", ["brave"], [mk_ranked("expired.example")], start_position=9)
+    assert fb.log_click("old_pos9", 9, "https://expired.example/p") is True
+    fb.log_impression("fresh_imp_exp_click", "reborn zero", "v1", ["brave"], [mk_ranked("hot.example")])
+    assert fb.log_click("fresh_imp_exp_click", 1, "https://hot.example/p") is True
+    _assert_feedback_report_parity(fb)
+
+    now = time.time()
+    old_ts = now - (fb.RETENTION_DAYS + 5) * 86400
+    older_fresh_ts = now - 3600
+    with fb._conn() as conn:
+        conn.execute("UPDATE impressions SET ts = ? WHERE impression_id = 'q_older'", (older_fresh_ts,))
+        conn.execute("UPDATE impressions SET ts = ? WHERE impression_id = 'q_newer'", (old_ts,))
+        conn.execute("UPDATE impressions SET ts = ? WHERE impression_id = 'old_pos9'", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'old_pos9'", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'fresh_imp_exp_click'", (old_ts,))
+        conn.execute("UPDATE clicks SET ts = ? WHERE impression_id = 'rzc1'", (old_ts,))
+        fb._prune(conn)
+
+    _assert_feedback_report_parity(fb)
+    zc_queries = {r["query"]: r for r in fb.zero_click_queries(limit=50)}
+    assert "reborn zero" in zc_queries
+    assert "expiring q" not in zc_queries
+    assert zc_queries["rolling ts"]["last_ts"] == older_fresh_ts
+    assert all(r["position"] != 9 for r in fb.position_report(include_test=True))
+
+
+def test_feedback_report_rollups_query_plans(env):
+    fb = _fresh("feedback")
+    with fb._conn() as conn:
+        pos_prod = " ".join(
+            row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT position, impressions, clicks "
+                "FROM position_stats WHERE is_test = 0 AND impressions > 0 ORDER BY position"
+            )
+        )
+        pos_all = " ".join(
+            row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT position, SUM(impressions), SUM(clicks) "
+                "FROM position_stats GROUP BY position HAVING SUM(impressions) > 0 ORDER BY position"
+            )
+        )
+        tot_plan = " ".join(
+            row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT impressions, clicks, pages "
+                "FROM feedback_totals WHERE is_test = ?",
+                (0,),
+            )
+        )
+        zc_plan = " ".join(
+            row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT query, pages, last_ts "
+                "FROM query_stats WHERE is_test = ? AND clicks = 0 AND pages > 0 "
+                "ORDER BY last_ts DESC LIMIT ?",
+                (0, 20),
+            )
+        )
+    for plan in (pos_prod, pos_all, tot_plan, zc_plan):
+        assert "SCAN impressions" not in plan
+        assert "SEARCH impressions" not in plan
+        assert "SCAN clicks" not in plan
+        assert "SEARCH clicks" not in plan
+    assert "position_stats" in pos_prod
+    assert "position_stats" in pos_all
+    assert "feedback_totals" in tot_plan
+    assert "idx_query_stats_zero_click" in zc_plan
+    assert "TEMP B-TREE" not in zc_plan.upper()
+
+
 def test_stats_feedback_queries_domain_report_once(env, monkeypatch):
     fb = _fresh("feedback")
     rk = _fresh("ranking")
