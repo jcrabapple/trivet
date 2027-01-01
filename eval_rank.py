@@ -13,19 +13,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import math
 import pathlib
 
 from dataclasses import asdict
 
 import app as ms
+import eval_metrics
 import merge
 import ranking
 import reputation
 
 HERE = pathlib.Path(__file__).parent
 QUERIES = json.loads((HERE / "eval/queries.json").read_text())
-K = 10
 
 
 def _iter_queries(snapshot: list | None):
@@ -50,7 +49,7 @@ async def save_snapshot(path: str, engine_set: str = "default") -> None:
               else [s.name for s in ms.ENGINES])
     rows = []
     for spec in QUERIES:
-        data = await ms.search(spec["q"], chosen, 1, K,
+        data = await ms.search(spec["q"], chosen, 1, eval_metrics.K,
                                "moderate", "any", use_cache=True, ranker="rrf")
         rows.append({"q": spec["q"], "expect": spec["expect"],
                      "note": spec.get("note", ""),
@@ -58,25 +57,6 @@ async def save_snapshot(path: str, engine_set: str = "default") -> None:
                      "reps": {k: asdict(v) for k, v in data["reps"].items()}})
     pathlib.Path(path).write_text(json.dumps(rows, indent=1))
     print(f"snapshot written: {path} ({sum(len(r['merged']) for r in rows)} candidates)")
-
-
-def is_relevant(url: str, spec: dict) -> int:
-    low = url.lower()
-    return 1 if any(pat.lower() in low for pat in spec["expect"]) else 0
-
-
-def ndcg(gains: list[int], k: int = K) -> float:
-    dcg = sum(g / math.log2(i + 2) for i, g in enumerate(gains[:k]))
-    ideal_gains = sorted(gains, reverse=True)[:k]
-    idcg = sum(g / math.log2(i + 2) for i, g in enumerate(ideal_gains))
-    return dcg / idcg if idcg else 0.0
-
-
-def mrr(gains: list[int]) -> float:
-    for i, g in enumerate(gains, start=1):
-        if g:
-            return 1.0 / i
-    return 0.0
 
 
 async def evaluate(ranker: str, verbose: bool, snapshot: list | None = None,
@@ -90,19 +70,20 @@ async def evaluate(ranker: str, verbose: bool, snapshot: list | None = None,
             ordered = (ranking.rank(frozen, spec["q"], reputation=reps)
                        if ranker != "rrf" else sorted(
                            frozen, key=lambda h: (-h.score, h.best_rank)))
-            urls = [r.hit.url if hasattr(r, "hit") else r.url for r in ordered][:K]
+            urls = [r.hit.url if hasattr(r, "hit") else r.url for r in ordered][:eval_metrics.K]
         else:
-            data = await ms.search(spec["q"], chosen, 1, K,
+            data = await ms.search(spec["q"], chosen, 1, eval_metrics.K,
                                    "moderate", "any", use_cache=True, ranker=ranker)
             urls = [h.url for h in data["window"]]
-        gains = [is_relevant(u, spec) for u in urls]
+        gains = eval_metrics.gains_for(urls, spec["expect"])
         if not any(gains):
             misses.append(spec["q"])
-        ndcgs.append(ndcg(gains))
-        mrrs.append(mrr(gains))
+        score = eval_metrics.ndcg(gains)
+        ndcgs.append(score)
+        mrrs.append(eval_metrics.mrr(gains))
         if verbose:
             first = next((i for i, g in enumerate(gains, start=1) if g), None)
-            print(f"  {spec['q'][:44]:<46} first relevant #{first or '-'}  ndcg={ndcg(gains):.2f}")
+            print(f"  {spec['q'][:44]:<46} first relevant #{first or '-'}  ndcg={score:.2f}")
     return {"n": len(QUERIES), "ndcg": sum(ndcgs) / len(ndcgs),
             "mrr": sum(mrrs) / len(mrrs), "misses": misses}
 

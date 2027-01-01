@@ -11,15 +11,14 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
-import math
 import pathlib
 
 import app as ms
+import eval_metrics
 import ranking
 
 HERE = pathlib.Path(__file__).parent
 QUERIES = json.loads((HERE / "eval/queries.json").read_text())
-K = 10
 
 GRID = {
     "rrf": [0.25, 0.30, 0.40],
@@ -29,24 +28,10 @@ GRID = {
 }
 
 
-def relevant(url: str, spec: dict) -> int:
-    low = url.lower()
-    return 1 if any(p.lower() in low for p in spec["expect"]) else 0
-
-
-def scores_for(gains: list[int]) -> tuple[float, float]:
-    dcg = sum(g / math.log2(i + 2) for i, g in enumerate(gains[:K]))
-    ideal = sorted(gains, reverse=True)[:K]
-    idcg = sum(g / math.log2(i + 2) for i, g in enumerate(ideal))
-    ndcg = dcg / idcg if idcg else 0.0
-    mrr = next((1.0 / i for i, g in enumerate(gains, 1) if g), 0.0)
-    return ndcg, mrr
-
-
 async def gather() -> list[tuple[dict, list]]:
     out = []
     for spec in QUERIES:
-        data = await ms.search(spec["q"], [s.name for s in ms.ENGINES], 1, K,
+        data = await ms.search(spec["q"], [s.name for s in ms.ENGINES], 1, eval_metrics.K,
                                "moderate", "any", use_cache=True, ranker="rrf")
         out.append((spec, data["merged"]))
     return out
@@ -56,10 +41,9 @@ def evaluate(candidates, cfg) -> tuple[float, float]:
     ndcgs, mrrs = [], []
     for spec, merged in candidates:
         ordered = ranking.rank(merged, spec["q"], config=cfg)
-        gains = [relevant(r.hit.url, spec) for r in ordered[:K]]
-        n, m = scores_for(gains)
-        ndcgs.append(n)
-        mrrs.append(m)
+        gains = eval_metrics.gains_for([r.hit.url for r in ordered], spec["expect"])
+        ndcgs.append(eval_metrics.ndcg(gains))
+        mrrs.append(eval_metrics.mrr(gains))
     return sum(ndcgs) / len(ndcgs), sum(mrrs) / len(mrrs)
 
 
