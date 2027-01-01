@@ -195,6 +195,10 @@ async def require_auth(request: Request, call_next):
         auth.record_failure(ip)
     if path == "/api/suggest" and auth.verify_suggest_token(request.query_params.get("token", "")):
         return await call_next(request)
+    if (path == "/search" and request.method == "GET"
+            and request.query_params.get("format", "").strip().lower() == "rss"
+            and auth.verify_feed_token(request.query_params.get("token", ""))):
+        return await call_next(request)
     if path.startswith("/api/"):
         return JSONResponse({"ok": False, "error": "auth required"}, status_code=401)
     nxt = quote(path + (("?" + request.url.query) if request.url.query else ""))
@@ -1099,6 +1103,68 @@ async def index(request: Request) -> HTMLResponse:
                                     has_keys=_has_keyed_engine()))
 
 
+SEARCH_FORMATS = ("html", "rss", "csv", "json")
+
+
+def _rss_channel_link(
+    request: Request, q: str, engines_on: set[str], time_range: str, ss: str, per: int,
+    mode: str, *, capsule: str = "", img_size: str = "",
+    web_override: bool = False, personalized: bool = True,
+) -> str:
+    path = render._search_url(
+        q, engines_on, time_range, ss, per, mode, page=None,
+        capsule=capsule, img_size=img_size,
+        web_override=web_override, personalized=personalized,
+    ) if q else "/search"
+    base, _ = _base_url(request)
+    return f"{base}{path}" if base else path
+
+
+def _export_response(
+    fmt: str,
+    request: Request,
+    *,
+    q: str,
+    data: dict[str, Any],
+    mode: str,
+    rank: str,
+    active_capsule,
+    instant_ans,
+    engines_on: set[str],
+    time_range: str,
+    ss: str,
+    per: int,
+    img_size: str,
+    web_override: bool,
+    personalized: bool,
+    bang: dict | None = None,
+) -> Response:
+    if fmt == "rss":
+        cap_slug = getattr(active_capsule, "slug", "") if (active_capsule and mode == "web") else ""
+        chan_link = _rss_channel_link(
+            request, q, engines_on, time_range, ss, per, mode,
+            capsule=cap_slug, img_size=img_size,
+            web_override=web_override, personalized=personalized,
+        )
+        return Response(
+            render.search_rss_xml(q, data["window"], link=chan_link, mode=mode),
+            media_type="application/rss+xml; charset=utf-8",
+        )
+    if fmt == "csv":
+        return Response(
+            render.search_csv(data["window"]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="trivet-results.csv"'},
+        )
+    if bang:
+        return JSONResponse({"query": q, "bang": bang, "results": [],
+                             "took_ms": 0, "unique": 0, "raw": 0})
+    return JSONResponse(_search_json_payload(
+        q=q, mode=mode, active_capsule=active_capsule, instant_ans=instant_ans,
+        data=data, quick_answer=None, rank=rank, explain=0,
+    ))
+
+
 @app.get("/search", response_class=HTMLResponse)
 async def search_page(
     request: Request,
@@ -1117,7 +1183,15 @@ async def search_page(
     nocache: Annotated[int, Query()] = 0,
     rank: Annotated[str, Query()] = "v1",
     personalized: Annotated[int, Query()] = 1,
-) -> HTMLResponse:
+    format: Annotated[str, Query()] = "html",
+) -> Response:
+    fmt = (format or "html").strip().lower()
+    if fmt not in SEARCH_FORMATS:
+        return Response(
+            f"unsupported format: {format} (expected html, rss, csv, or json)",
+            status_code=400,
+            media_type="text/plain",
+        )
     q = q.strip()
     q, quick_bang = _strip_quick_bang(q)
     mode = tab if tab in ("images", "news") else "web"
@@ -1133,7 +1207,20 @@ async def search_page(
     if mode == "images":
         per_cur = per if per in IMAGE_PER_CHOICES else IMAGE_PER_DEFAULT
 
+    empty_data = {"results": [], "merged": [], "ranked": [], "reps": {},
+                  "user_rules": {}, "blocked_count": 0, "window": [],
+                  "elapsed": 0.0, "fetch": 0, "cached_age": None,
+                  "personalized": personalized_on}
+
     if not q:
+        if fmt != "html":
+            return _export_response(
+                fmt, request, q="", data=empty_data, mode=mode, rank=rank,
+                active_capsule=active_capsule, instant_ans=None,
+                engines_on=set(chosen), time_range=time_range, ss=ss_cur,
+                per=per_cur, img_size=img_size, web_override=bool(web),
+                personalized=personalized_on,
+            )
         web_chosen = set(_pick_engines(request, None, pool=ENGINES))
         return HTMLResponse(render.home([s for s in ENGINES if s.name in web_chosen],
                                         ENGINES, theme,
@@ -1142,6 +1229,14 @@ async def search_page(
 
     bang = bangs.resolve(q)
     if bang:
+        if fmt != "html":
+            return _export_response(
+                fmt, request, q=q, data=empty_data, mode=mode, rank=rank,
+                active_capsule=active_capsule, instant_ans=None,
+                engines_on=set(chosen), time_range=time_range, ss=ss_cur,
+                per=per_cur, img_size=img_size, web_override=bool(web),
+                personalized=personalized_on, bang=bang,
+            )
         return RedirectResponse(bang["url"], status_code=302)
 
     instant_ans = (instant.evaluate(q)
@@ -1149,22 +1244,25 @@ async def search_page(
     instant_only = bool(instant_ans and instant_ans.skip_engines and not web)
 
     if not instant_only and not _rate_ok(_session(request) or _client_ip(request)):
+        if fmt == "json":
+            return JSONResponse({"ok": False, "error": "rate limited"},
+                                status_code=429, headers={"Retry-After": "60"})
+        if fmt != "html":
+            return Response("rate limited", status_code=429,
+                            media_type="text/plain", headers={"Retry-After": "60"})
         return HTMLResponse(render.rate_limited(theme), status_code=429,
                             headers={"Retry-After": "60"})
 
     quick_answer = None
     answer_pending = False
-    can_answer = (mode == "web" and page == 1 and not instant_only
+    can_answer = (fmt == "html" and mode == "web" and page == 1 and not instant_only
                   and _answer_enabled(request))
     auto_answer = can_answer and (quick_bang or _answer_wanted(request, q, mode, page))
     explicit_answer = (answer == 1 or qa == 1) and can_answer
     ans_engine = _answer_engine(request) if can_answer else ""
 
     if instant_only:
-        data = {"results": [], "merged": [], "ranked": [], "reps": {},
-                "user_rules": {}, "blocked_count": 0, "window": [],
-                "elapsed": 0.0, "fetch": 0, "cached_age": None,
-                "personalized": personalized_on}
+        data = empty_data
     else:
         search_coro = search(q, chosen, page, per_cur, ss_cur, time_range,
                              use_cache=not nocache, ranker=rank,
@@ -1196,6 +1294,16 @@ async def search_page(
         else:
             data = await search_coro
 
+    if fmt != "html":
+        return _export_response(
+            fmt, request, q=q, data=data, mode=mode,
+            rank=("instant" if instant_only else rank),
+            active_capsule=active_capsule, instant_ans=instant_ans,
+            engines_on=set(chosen), time_range=time_range, ss=ss_cur,
+            per=per_cur, img_size=img_size, web_override=bool(web),
+            personalized=personalized_on,
+        )
+
     impression_id = feedback.new_impression_id() if (mode == "web" and not instant_only) else ""
     if mode == "web" and not instant_only and data["window"]:
         # log what is actually shown: a click without an impression cannot be
@@ -1207,6 +1315,11 @@ async def search_page(
     if active_capsule and all(c.slug != active_capsule.slug for c in visible_capsules):
         visible_capsules.append(active_capsule)
     current_path = request.url.path + (("?" + request.url.query) if request.url.query else "")
+    rss_token = (
+        auth.feed_token()
+        if (_auth_enabled() and _is_authenticated_request(request))
+        else ""
+    )
     return HTMLResponse(render.results_page(
         q=q, hits=data["window"], page=page, per=per_cur,
         total_unique=len(data["ranked"]), elapsed=data["elapsed"],
@@ -1228,7 +1341,8 @@ async def search_page(
         img_size=img_size,
         web_override=bool(web),
         personalized=personalized_on,
-        auth_enabled=_auth_enabled()))
+        auth_enabled=_auth_enabled(),
+        feed_token=rss_token))
 
 
 @app.get("/img")
@@ -2106,6 +2220,87 @@ def _instant_dict(ans: instant.InstantAnswer | None) -> dict[str, Any] | None:
     }
 
 
+def _search_result_rows(hits: list, mode: str) -> list[dict[str, Any]]:
+    rows = []
+    for h in hits:
+        item: dict[str, Any] = {
+            "title": h.title, "url": h.url, "snippet": h.snippet,
+            "engines": h.engines, "agreement": h.agreement,
+            "score": round(h.score, 5), "published": h.published,
+        }
+        if mode == "images":
+            item.update({
+                "domain": h.domain,
+                "image_url": h.image_url,
+                "thumb_url": h.thumb_url,
+                "proxy_thumb_url": thumb_proxy.proxy_path(h.thumb_url or h.image_url),
+                "width": h.width,
+                "height": h.height,
+            })
+        elif mode == "news":
+            item.update({
+                "domain": h.domain,
+                "source": h.source_name or h.domain,
+            })
+        rows.append(item)
+    return rows
+
+
+def _search_json_payload(
+    *,
+    q: str,
+    mode: str,
+    active_capsule,
+    instant_ans,
+    data: dict[str, Any],
+    quick_answer,
+    rank: str,
+    explain: int = 0,
+) -> dict[str, Any]:
+    rows = _search_result_rows(data["window"], mode)
+    return {
+        "query": q,
+        "mode": mode,
+        "capsule": ({"slug": active_capsule.slug, "name": active_capsule.name}
+                    if active_capsule else None),
+        "operators": (
+            {"include_domains": list(data["parsed_query"].include_domains),
+             "exclude_domains": list(data["parsed_query"].exclude_domains),
+             "exact_phrases": list(data["parsed_query"].exact_phrases),
+             "exclude_terms": list(data["parsed_query"].exclude_terms),
+             "after": data["parsed_query"].after or None,
+             "before": data["parsed_query"].before or None}
+            if data.get("parsed_query") and data["parsed_query"].has_operators else None
+        ),
+        "instant": _instant_dict(instant_ans),
+        "personalized": data.get("personalized", True),
+        "blocked_count": data.get("blocked_count", 0),
+        "took_ms": int(data["elapsed"] * 1000),
+        "cached_age_s": round(data["cached_age"], 1) if data["cached_age"] is not None else None,
+        "quick_answer": ({
+            "engine": quick_answer.engine, "answer": quick_answer.text,
+            "citations": _sanitize_citations(quick_answer.citations),
+            "ms": quick_answer.ms, "cached_age_s": quick_answer.cached_age,
+            "error": quick_answer.error or None,
+        } if quick_answer else None),
+        "unique": len(data["ranked"]),
+        "raw": sum(len(r.hits) for r in data["results"] if r.ok),
+        "consensus": engine_consensus(data["results"]),
+        "engines": [{"name": r.name, "ok": r.ok, "count": len(r.hits), "ms": r.ms,
+                     "error": r.error, "cost_usd": r.cost_usd,
+                     "skipped": r.skipped,
+                     **({"cooldown_s": round(r.cooldown_s, 1)} if r.cooldown_s else {})}
+                    for r in data["results"]],
+        "results": rows,
+        "ranker": f"rrf-{mode}" if mode in ("images", "news") else rank,
+        "ranked_all": [
+            {"rank": i, "title": r.hit.title, "url": r.hit.url,
+             "score": round(r.score, 5),
+             **({"features": r.features.as_dict()} if explain and r.features else {})}
+            for i, r in enumerate(data["ranked"], start=1)],
+    }
+
+
 @app.get("/api/search")
 async def api_search(
     request: Request,
@@ -2178,69 +2373,10 @@ async def api_search(
                               quick_answer.error, kind="answer", cost_usd=quick_answer.cost_usd)
     else:
         data, quick_answer = await search_coro, None
-    rows = []
-    for h in data["window"]:
-        item: dict[str, Any] = {
-            "title": h.title, "url": h.url, "snippet": h.snippet,
-            "engines": h.engines, "agreement": h.agreement,
-            "score": round(h.score, 5), "published": h.published,
-        }
-        if mode == "images":
-            item.update({
-                "domain": h.domain,
-                "image_url": h.image_url,
-                "thumb_url": h.thumb_url,
-                "proxy_thumb_url": thumb_proxy.proxy_path(h.thumb_url or h.image_url),
-                "width": h.width,
-                "height": h.height,
-            })
-        elif mode == "news":
-            item.update({
-                "domain": h.domain,
-                "source": h.source_name or h.domain,
-            })
-        rows.append(item)
-    return JSONResponse({
-        "query": q,
-        "mode": mode,
-        "capsule": ({"slug": active_capsule.slug, "name": active_capsule.name}
-                    if active_capsule else None),
-        "operators": (
-            {"include_domains": list(data["parsed_query"].include_domains),
-             "exclude_domains": list(data["parsed_query"].exclude_domains),
-             "exact_phrases": list(data["parsed_query"].exact_phrases),
-             "exclude_terms": list(data["parsed_query"].exclude_terms),
-             "after": data["parsed_query"].after or None,
-             "before": data["parsed_query"].before or None}
-            if data.get("parsed_query") and data["parsed_query"].has_operators else None
-        ),
-        "instant": _instant_dict(instant_ans),
-        "personalized": data.get("personalized", True),
-        "blocked_count": data.get("blocked_count", 0),
-        "took_ms": int(data["elapsed"] * 1000),
-        "cached_age_s": round(data["cached_age"], 1) if data["cached_age"] is not None else None,
-        "quick_answer": ({
-            "engine": quick_answer.engine, "answer": quick_answer.text,
-            "citations": _sanitize_citations(quick_answer.citations),
-            "ms": quick_answer.ms, "cached_age_s": quick_answer.cached_age,
-            "error": quick_answer.error or None,
-        } if quick_answer else None),
-        "unique": len(data["ranked"]),
-        "raw": sum(len(r.hits) for r in data["results"] if r.ok),
-        "consensus": engine_consensus(data["results"]),
-        "engines": [{"name": r.name, "ok": r.ok, "count": len(r.hits), "ms": r.ms,
-                     "error": r.error, "cost_usd": r.cost_usd,
-                     "skipped": r.skipped,
-                     **({"cooldown_s": round(r.cooldown_s, 1)} if r.cooldown_s else {})}
-                    for r in data["results"]],
-        "results": rows,
-        "ranker": f"rrf-{mode}" if mode in ("images", "news") else rank,
-        "ranked_all": [
-            {"rank": i, "title": r.hit.title, "url": r.hit.url,
-             "score": round(r.score, 5),
-             **({"features": r.features.as_dict()} if explain and r.features else {})}
-            for i, r in enumerate(data["ranked"], start=1)],
-    })
+    return JSONResponse(_search_json_payload(
+        q=q, mode=mode, active_capsule=active_capsule, instant_ans=instant_ans,
+        data=data, quick_answer=quick_answer, rank=rank, explain=explain,
+    ))
 
 
 def cli(query: str, page: int, per: int, time_range: str) -> None:

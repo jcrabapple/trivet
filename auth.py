@@ -169,6 +169,26 @@ def verify_suggest_token(token: str) -> bool:
     return bool(expected) and hmac.compare_digest(token, expected)
 
 
+def feed_token() -> str:
+    """Scoped, revocable HMAC token for RSS feed polling on protected instances."""
+    secret = session_secret()
+    if not secret:
+        return ""
+    try:
+        epoch = str(int(os.environ.get("TRIVET_SESSION_EPOCH", "0") or 0))
+    except ValueError:
+        epoch = "0"
+    key = b"trivet-feed-v1:" + secret.encode()
+    return hmac.new(key, f"rss:{epoch}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def verify_feed_token(token: str) -> bool:
+    if not token:
+        return False
+    expected = feed_token()
+    return bool(expected) and hmac.compare_digest(token, expected)
+
+
 # ---------------------------------------------------------- login throttling
 _failures: dict[str, list[float]] = {}
 MAX_TRACKED_IPS = 4096
