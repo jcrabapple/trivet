@@ -418,6 +418,60 @@ def _local_csrf_enabled() -> bool:
     return not _auth_enabled() and _loopback(BIND_HOST)
 
 
+_DOMAIN_FLASH_COOKIE = "tv_dflash"
+_DOMAIN_FLASH_TTL = 60
+
+
+def _domain_flash_key() -> bytes:
+    sec = auth.session_secret()
+    return (b"trivet-domain-flash-v1:" + sec.encode()) if sec else (b"trivet-domain-flash-v1:" + _LOCAL_CSRF_SECRET)
+
+
+def _encode_domain_flash(payload: dict[str, Any]) -> str:
+    body = dict(payload)
+    body["exp"] = int(time.time()) + _DOMAIN_FLASH_TTL
+    raw = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    blob = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(_domain_flash_key(), raw, "sha256").hexdigest()[:32]
+    return f"{blob}.{sig}"
+
+
+def _decode_domain_flash(cookie_val: str) -> dict[str, Any] | None:
+    if not cookie_val or "." not in cookie_val or len(cookie_val) > 2048:
+        return None
+    blob, _, sig = cookie_val.rpartition(".")
+    if not blob or not sig:
+        return None
+    try:
+        padded = blob + "=" * (-len(blob) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (ValueError, TypeError, binascii.Error):
+        return None
+    expected = hmac.new(_domain_flash_key(), raw, "sha256").hexdigest()[:32]
+    if not hmac.compare_digest(expected, sig):
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    exp = data.get("exp")
+    if not isinstance(exp, (int, float)) or exp < time.time():
+        return None
+    dom = data.get("d")
+    act = data.get("a")
+    if not isinstance(dom, str) or not dom or not isinstance(act, str):
+        return None
+    return {
+        "domain": dom,
+        "action": act,
+        "prev_action": str(data.get("pa", "") or ""),
+        "prev_note": str(data.get("pn", "") or "")[:160],
+        "undo": bool(data.get("u", False)),
+    }
+
+
 def _sign_local_csrf(nonce: str) -> str:
     sec = auth.session_secret()
     key = (b"trivet-local-csrf:" + sec.encode()) if sec else _LOCAL_CSRF_SECRET
@@ -1206,8 +1260,10 @@ async def search_page(
     visible_capsules = capsules.list_all(include_disabled=False)
     if active_capsule and all(c.slug != active_capsule.slug for c in visible_capsules):
         visible_capsules.append(active_capsule)
+    raw_flash = request.cookies.get(_DOMAIN_FLASH_COOKIE, "")
+    domain_flash = _decode_domain_flash(raw_flash) if raw_flash else None
     current_path = request.url.path + (("?" + request.url.query) if request.url.query else "")
-    return HTMLResponse(render.results_page(
+    resp = HTMLResponse(render.results_page(
         q=q, hits=data["window"], page=page, per=per_cur,
         total_unique=len(data["ranked"]), elapsed=data["elapsed"],
         results=data["results"], engines_on=set(chosen), all_engines=pool,
@@ -1228,7 +1284,11 @@ async def search_page(
         img_size=img_size,
         web_override=bool(web),
         personalized=personalized_on,
-        auth_enabled=_auth_enabled()))
+        auth_enabled=_auth_enabled(),
+        domain_flash=domain_flash))
+    if raw_flash:
+        resp.delete_cookie(_DOMAIN_FLASH_COOKIE, path="/")
+    return resp
 
 
 @app.get("/img")
@@ -1657,12 +1717,51 @@ async def domain_action_post(request: Request) -> Response:
         return RedirectResponse("/settings/domains?error=" + quote("Bad or expired form token."),
                                 status_code=303)
     raw_domain = form.get("domain", "")
+    matched_domain = form.get("matched_domain", "")
     action = form.get("action", "")
+    act_low = action.strip().lower()
+    is_clear = act_low in ("", "normal", "clear", "reset", "delete", "remove")
+    is_undo = form.get("undo") == "1"
+
+    target_raw = raw_domain
+    if is_clear and matched_domain:
+        norm_child = domains.normalize_domain(raw_domain, allow_paths=False)
+        norm_parent = domains.normalize_domain(matched_domain, allow_paths=False)
+        if norm_parent and (
+            not norm_child
+            or norm_child == norm_parent
+            or norm_child.endswith("." + norm_parent)
+        ):
+            target_raw = norm_parent
+
+    prev = domains.get_rule(target_raw)
+    prev_action = prev["action"] if prev else ""
+    prev_note = prev["note"] if prev else ""
+    note_to_save = form["note"] if "note" in form else prev_note
+
     try:
-        domains.set_rule(raw_domain, action)
+        saved_domain = domains.set_rule(target_raw, action, note_to_save)
     except ValueError as exc:
         return RedirectResponse("/settings/domains?error=" + quote(str(exc)), status_code=303)
-    return RedirectResponse(nxt, status_code=303)
+
+    resp = RedirectResponse(nxt, status_code=303)
+    flash_token = _encode_domain_flash({
+        "d": saved_domain,
+        "a": "normal" if is_clear else act_low,
+        "pa": prev_action,
+        "pn": prev_note,
+        "u": is_undo,
+    })
+    resp.set_cookie(
+        _DOMAIN_FLASH_COOKIE,
+        flash_token,
+        max_age=_DOMAIN_FLASH_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https(request),
+        path="/",
+    )
+    return resp
 
 
 @app.get("/settings/domains", response_class=HTMLResponse)

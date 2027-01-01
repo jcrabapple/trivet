@@ -51,17 +51,18 @@ def _conn():
     return db.open_db("domain_rules", _init_schema)
 
 
-def normalize_domain(raw: str, *, allow_paths: bool = True) -> str:
-    """Extract and validate a lowercase domain from a host, URL, or uBlacklist rule."""
+def _parse_domain(raw: str, *, allow_paths: bool = True) -> tuple[str, str]:
+    """Parse and validate a lowercase domain, returning (host, failure_reason)."""
     text = (raw or "").strip().lower()
     if not text or len(text) > 512:
-        return ""
+        return "", "invalid"
     if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in text):
-        return ""
+        return "", "invalid"
     # Skip regex rules, exceptions, and comment lines from uBlacklist files.
     if text.startswith(("/", "@", "#", "!")):
-        return ""
+        return "", "invalid"
     had_wildcard = False
+    has_path = False
     # Handle uBlacklist match patterns such as *://*.example.com/*
     text = _UBLACKLIST_PREFIX.sub("https://", text)
     if "://" in text:
@@ -69,27 +70,27 @@ def normalize_domain(raw: str, *, allow_paths: bool = True) -> str:
             parts = urlsplit(text)
             _ = parts.port
         except ValueError:
-            return ""
+            return "", "invalid"
         if parts.scheme not in ("http", "https"):
-            return ""
+            return "", "invalid"
         if parts.username or parts.password or "@" in (parts.netloc or ""):
-            return ""
-        if not allow_paths and parts.path not in ("", "/", "/*"):
-            return ""
+            return "", "invalid"
+        if parts.path not in ("", "/", "/*"):
+            has_path = True
         host = (parts.netloc or "").split(":")[0]
     else:
         if "@" in text.split("/")[0].split("?")[0].split("#")[0]:
-            return ""
-        if not allow_paths and "/" in text:
+            return "", "invalid"
+        if "/" in text:
             _, _, rest = text.partition("/")
             if rest not in ("", "*"):
-                return ""
+                has_path = True
         host_port = text.split("/")[0].split("?")[0].split("#")[0]
         if ":" in host_port:
             try:
                 _ = urlsplit(f"https://{host_port}").port
             except ValueError:
-                return ""
+                return "", "invalid"
             host = host_port.split(":")[0]
         else:
             host = host_port
@@ -100,12 +101,20 @@ def normalize_domain(raw: str, *, allow_paths: bool = True) -> str:
         host = host[2:]
     host = hosts.strip_www(host, preserve_two_label=True)
     if not host or len(host) > 253 or not _HOST_RE.match(host):
-        return ""
+        return "", "invalid"
     labels = host.split(".")
     if len(labels[-1]) < 2 or labels[-1].isdigit():
-        return ""
+        return "", "invalid"
+    if not allow_paths and has_path:
+        return "", "path"
     if not allow_paths and had_wildcard and host in _WILDCARD_FORBIDDEN_ROOTS:
-        return ""
+        return "", "forbidden_wildcard"
+    return host, ""
+
+
+def normalize_domain(raw: str, *, allow_paths: bool = True) -> str:
+    """Extract and validate a lowercase domain from a host, URL, or uBlacklist rule."""
+    host, _ = _parse_domain(raw, allow_paths=allow_paths)
     return host
 
 
@@ -152,10 +161,38 @@ def list_rules() -> list[dict[str, Any]]:
     return out
 
 
+def get_rule(raw_domain: str) -> dict[str, Any] | None:
+    """Return the exact saved rule dict for a domain, or None if not set."""
+    domain = normalize_domain(raw_domain, allow_paths=False)
+    if not domain:
+        return None
+    try:
+        with _conn() as conn:
+            row = conn.execute(
+                "SELECT domain, action, note, updated_at FROM domain_rules WHERE domain = ?",
+                (domain,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or row[1] not in VALID_ACTIONS:
+        return None
+    return {"domain": row[0], "action": row[1], "note": row[2], "updated_at": row[3]}
+
+
 def set_rule(raw_domain: str, action: str, note: str = "") -> str:
     """Save or clear a domain rule. Returns the normalized domain."""
-    domain = normalize_domain(raw_domain)
+    domain, reason = _parse_domain(raw_domain, allow_paths=False)
     if not domain:
+        if reason == "path":
+            raise ValueError(
+                "Domain rules apply to whole domains only, not URL paths. "
+                "Enter a domain or specific subdomain (for example, example.com or spammer.github.io)."
+            )
+        if reason == "forbidden_wildcard":
+            raise ValueError(
+                "Wildcard rules cannot target shared multi-tenant roots. "
+                "Enter a specific subdomain instead (for example, spammer.github.io)."
+            )
         raise ValueError("Enter a valid domain name (for example, example.com).")
     act = (action or "").strip().lower()
     if act in ("", "normal", "clear", "reset", "delete", "remove"):
@@ -232,13 +269,13 @@ def import_text(raw: str, default_action: str = "block") -> tuple[int, int]:
         if isinstance(data, list):
             for item in data[:MAX_IMPORT]:
                 if isinstance(item, str):
-                    d = normalize_domain(item)
+                    d = normalize_domain(item, allow_paths=False)
                     if d:
                         pairs.append((d, act_default, ""))
                     else:
                         skipped += 1
                 elif isinstance(item, dict):
-                    d = normalize_domain(str(item.get("domain", "")))
+                    d = normalize_domain(str(item.get("domain", "")), allow_paths=False)
                     a = str(item.get("action", act_default)).lower()
                     n = str(item.get("note", ""))[:160]
                     if d and a in VALID_ACTIONS:
@@ -253,7 +290,7 @@ def import_text(raw: str, default_action: str = "block") -> tuple[int, int]:
                     if not isinstance(item, dict):
                         skipped += 1
                         continue
-                    d = normalize_domain(str(item.get("domain", "")))
+                    d = normalize_domain(str(item.get("domain", "")), allow_paths=False)
                     a = str(item.get("action", act_default)).lower()
                     n = str(item.get("note", ""))[:160]
                     if d and a in VALID_ACTIONS:
@@ -265,7 +302,7 @@ def import_text(raw: str, default_action: str = "block") -> tuple[int, int]:
                     vals = data.get(key)
                     if isinstance(vals, list):
                         for item in vals[:MAX_IMPORT]:
-                            d = normalize_domain(str(item))
+                            d = normalize_domain(str(item), allow_paths=False)
                             if d:
                                 pairs.append((d, key, ""))
                             else:

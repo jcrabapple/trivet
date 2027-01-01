@@ -5588,3 +5588,258 @@ def test_static_hashed_assets_caching_csp_and_layout(env, monkeypatch):
         assert "<style>" in html_out and "</style>" in html_out
         assert marker in html_out
         assert rd.CSS not in html_out
+
+
+def test_domain_wildcard_and_path_validation_in_set_rule_and_json_import(env):
+    import json
+    import pytest
+
+    doms = _fresh("domains")
+
+    # Path-scoped wildcard on multi-tenant root is rejected with whole-domain guidance.
+    with pytest.raises(ValueError) as exc_path_wc:
+        doms.set_rule("*://*.github.io/spam/*", "block")
+    assert "whole domains" in str(exc_path_wc.value).lower()
+    assert "spammer.github.io" in str(exc_path_wc.value)
+    assert doms.rules_map() == {}
+
+    # Plain URL path is rejected.
+    with pytest.raises(ValueError) as exc_path:
+        doms.set_rule("https://example.com/spam/page", "block")
+    assert "whole domains" in str(exc_path.value).lower()
+    assert doms.rules_map() == {}
+
+    # Wildcard on multi-tenant root without path is rejected.
+    with pytest.raises(ValueError) as exc_root:
+        doms.set_rule("*://*.github.io/*", "block")
+    assert "multi-tenant" in str(exc_root.value).lower()
+    assert doms.rules_map() == {}
+
+    # Specific subdomain on multi-tenant host is allowed.
+    assert doms.set_rule("spammer.github.io", "block", "known spam") == "spammer.github.io"
+    assert doms.get_rule("spammer.github.io")["note"] == "known spam"
+
+    # All JSON import shapes enforce allow_paths=False and forbidden wildcard root checks.
+    payloads = [
+        json.dumps(["*://*.github.io/spam/*", "*://*.vercel.app/*", "good1.example"]),
+        json.dumps([
+            {"domain": "*://*.github.io/spam/*", "action": "block"},
+            {"domain": "good2.example", "action": "raise", "note": "ok"},
+        ]),
+        json.dumps({
+            "version": 1,
+            "rules": [
+                {"domain": "example.com/only-path", "action": "block"},
+                {"domain": "*.pages.dev", "action": "block"},
+                {"domain": "good3.example", "action": "pin"},
+            ],
+        }),
+        json.dumps({
+            "block": ["*://*.github.io/spam/*", "good4.example"],
+        }),
+    ]
+    for raw in payloads:
+        added, skipped = doms.import_text(raw)
+        assert added == 1
+        assert skipped >= 1
+
+    rmap = doms.rules_map()
+    assert "github.io" not in rmap
+    assert "vercel.app" not in rmap
+    assert "pages.dev" not in rmap
+    assert "example.com" not in rmap
+    for ok_dom in ("good1.example", "good2.example", "good3.example", "good4.example"):
+        assert ok_dom in rmap
+
+
+def test_inherited_domain_rule_clear_override_and_flash_undo_banner(env, monkeypatch):
+    import hmac
+    from providers import BY_NAME, EngineResult, Hit
+
+    doms = _fresh("domains")
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "b"}
+
+    async def fake_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        return EngineResult("brave", ok=True, ms=15, hits=[
+            Hit("Python Docs", "https://docs.example.com/guide", "python docs", "brave", 1),
+        ])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    client = _SyncASGIClient(app_mod.app)
+
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    assert sess_cookie
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    # Seed parent rule with a note; subdomain result inherits it.
+    doms.set_rule("example.com", "raise", "trusted docs")
+    r_search = client.get("/search?q=python&engines=brave")
+    assert r_search.status_code == 200
+    assert "Rule inherited from example.com" in r_search.text
+    assert 'name="matched_domain" value="example.com"' in r_search.text
+    assert "Clear inherited rule (example.com)" in r_search.text
+
+    # Clicking Normal on the subdomain menu targets matched_domain and clears example.com.
+    search_url = "/search?q=python&engines=brave"
+    r_clear = client.post(
+        "/domains/action",
+        data={
+            "csrf": csrf,
+            "domain": "docs.example.com",
+            "matched_domain": "example.com",
+            "action": "normal",
+            "next": search_url,
+        },
+        follow_redirects=False,
+    )
+    assert r_clear.status_code == 303
+    assert r_clear.headers["location"] == search_url  # clean URL, no query params added
+    assert doms.match_rule("docs.example.com", doms.rules_map()) is None
+    flash_val = r_clear.cookies.get(app_mod._DOMAIN_FLASH_COOKIE)
+    assert flash_val
+    set_cookie_hdr = "\n".join(r_clear.headers.get_list("set-cookie"))
+    assert "httponly" in set_cookie_hdr.lower()
+
+    # Follow redirect: banner renders once with Undo + Manage domains, then cookie is cleared.
+    client.cookies.set(app_mod._DOMAIN_FLASH_COOKIE, flash_val)
+    r_after = client.get(search_url)
+    assert r_after.status_code == 200
+    assert 'class="dbanner" role="status"' in r_after.text
+    assert "Cleared rule for <b>example.com</b>." in r_after.text
+    assert 'name="undo" value="1"' in r_after.text
+    assert 'name="action" value="raise"' in r_after.text
+    assert 'name="note" value="trusted docs"' in r_after.text
+    assert "Manage domains →" in r_after.text
+
+    # Reloading without the flash cookie does not show the banner again.
+    client.cookies.pop(app_mod._DOMAIN_FLASH_COOKIE, None)
+    r_reload = client.get(search_url)
+    assert 'class="dbanner"' not in r_reload.text
+
+    # Undo rejects bad CSRF.
+    r_bad_undo = client.post(
+        "/domains/action",
+        data={
+            "csrf": "forged",
+            "domain": "example.com",
+            "action": "raise",
+            "note": "trusted docs",
+            "undo": "1",
+            "next": search_url,
+        },
+        follow_redirects=False,
+    )
+    assert r_bad_undo.status_code == 303 and "error=" in r_bad_undo.headers["location"]
+    assert doms.get_rule("example.com") is None
+
+    # Valid Undo restores exact prior action and note.
+    r_undo = client.post(
+        "/domains/action",
+        data={
+            "csrf": csrf,
+            "domain": "example.com",
+            "action": "raise",
+            "note": "trusted docs",
+            "undo": "1",
+            "next": search_url,
+        },
+        follow_redirects=False,
+    )
+    assert r_undo.status_code == 303
+    restored = doms.get_rule("example.com")
+    assert restored is not None
+    assert restored["action"] == "raise"
+    assert restored["note"] == "trusted docs"
+
+    # Setting a non-clear tier on docs.example.com creates a subdomain override without touching example.com.
+    r_override = client.post(
+        "/domains/action",
+        data={
+            "csrf": csrf,
+            "domain": "docs.example.com",
+            "matched_domain": "example.com",
+            "action": "pin",
+            "next": search_url,
+        },
+        follow_redirects=False,
+    )
+    assert r_override.status_code == 303
+    assert doms.get_rule("docs.example.com")["action"] == "pin"
+    assert doms.get_rule("example.com")["action"] == "raise"
+
+    # Undoing a brand-new override deletes it.
+    r_undo_new = client.post(
+        "/domains/action",
+        data={
+            "csrf": csrf,
+            "domain": "docs.example.com",
+            "action": "normal",
+            "note": "",
+            "undo": "1",
+            "next": search_url,
+        },
+        follow_redirects=False,
+    )
+    assert r_undo_new.status_code == 303
+    assert doms.get_rule("docs.example.com") is None
+    assert doms.get_rule("example.com")["action"] == "raise"
+
+
+def test_domains_page_placeholder_helper_inline_notes_and_remove_confirm(env):
+    import hmac
+
+    doms = _fresh("domains")
+    app_mod = _fresh("app")
+    client = _SyncASGIClient(app_mod.app)
+
+    login = client.post("/login", data={"password": "hunter2", "next": "/"}, follow_redirects=False)
+    sess_cookie = login.cookies.get(app_mod.auth.COOKIE_NAME)
+    client.cookies.set(app_mod.auth.COOKIE_NAME, sess_cookie)
+    csrf = hmac.new(sess_cookie.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
+
+    doms.set_rule("example.com", "raise", "initial note")
+    page = client.get("/settings/domains")
+    assert page.status_code == 200
+    assert 'placeholder="example.com or sub.github.io"' in page.text
+    assert "Rules apply to whole domains" in page.text
+    assert 'type="text" name="note" value="initial note" maxlength="160"' in page.text
+    assert 'data-confirm="Remove rule for example.com?"' in page.text
+
+    # Updating row note persists the updated note.
+    upd = client.post(
+        "/settings/domains",
+        data={
+            "csrf": csrf,
+            "mode": "save",
+            "domain": "example.com",
+            "action": "pin",
+            "note": "updated inline note",
+        },
+        follow_redirects=False,
+    )
+    assert upd.status_code == 303
+    rule = doms.get_rule("example.com")
+    assert rule["action"] == "pin"
+    assert rule["note"] == "updated inline note"
+
+    # Submitting a path wildcard on /settings/domains returns a clear validation error.
+    bad = client.post(
+        "/settings/domains",
+        data={
+            "csrf": csrf,
+            "mode": "save",
+            "domain": "*://*.github.io/spam/*",
+            "action": "block",
+            "note": "",
+        },
+        follow_redirects=False,
+    )
+    assert bad.status_code == 303
+    assert "error=" in bad.headers["location"]
+    assert doms.get_rule("github.io") is None
+

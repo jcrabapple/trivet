@@ -362,8 +362,9 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
   letter-spacing:.06em;user-select:none}
 .dact summary::-webkit-details-marker{display:none}
 .dact summary:hover,.dact[open] summary{background:var(--chip);color:var(--fg)}
-.dmenu{position:absolute;right:0;top:calc(100% + 4px);z-index:40;min-width:248px;
-  background:var(--field);border:1px solid var(--line);border-radius:10px;padding:8px;
+.dmenu{position:absolute;right:0;top:calc(100% + 4px);z-index:40;min-width:320px;
+  max-width:calc(100vw - 24px);
+  background:var(--field);border:1px solid var(--line);border-radius:10px;padding:10px;
   box-shadow:0 10px 28px rgba(0,0,0,.18);display:flex;flex-direction:column;gap:4px}
 .dmenu-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
   font-size:11.5px;color:var(--fg);font-weight:600;padding:2px 4px 5px;
@@ -371,15 +372,19 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
 .dmenu-rep{font-size:10.5px;font-weight:500;color:var(--ok)}
 .dmenu-rep.bad{color:var(--danger)}
 .dmenu-meta{font-size:11px;color:var(--muted);padding:0 4px 4px;line-height:1.4}
-.dmenu-tiers{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:3px;margin:2px 0}
+.dmenu-tiers{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;margin:2px 0}
 .dmenu form{margin:0}
 .dmenu .dmenu-tiers button{display:flex;align-items:center;justify-content:center;
-  padding:5px 2px;border:1px solid var(--line);border-radius:6px;font-size:11px;
-  color:var(--fg);background:var(--chip)}
+  padding:5px 6px;white-space:nowrap;border:1px solid var(--line);border-radius:6px;
+  font-size:11px;color:var(--fg);background:var(--chip)}
 .dmenu .dmenu-tiers button:hover{border-color:var(--accent);text-decoration:none}
 .dmenu .dmenu-tiers button.is-on{background:var(--accent);border-color:var(--accent);
   color:var(--accent-fg);font-weight:600}
 .dmenu .dmenu-tiers button.danger.is-on{background:var(--danger);border-color:var(--danger);color:#fff}
+.dmenu .dmenu-clear{display:flex;align-items:center;justify-content:center;text-align:center;
+  margin-top:4px;padding:6px 10px;border:1px solid var(--line);border-radius:6px;
+  background:var(--chip);font-size:11.5px;font-weight:500;color:var(--fg)}
+.dmenu .dmenu-clear:hover{border-color:var(--accent);background:var(--chip)}
 .dmenu button,.dmenu a{display:flex;align-items:center;justify-content:space-between;width:100%;
   text-align:left;background:transparent;border:0;border-radius:7px;padding:6px 8px;
   font:inherit;font-size:12.5px;color:var(--fg);cursor:pointer;text-decoration:none}
@@ -387,6 +392,17 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
 .dmenu button.is-on{color:var(--accent);font-weight:600}
 .dmenu button.danger{color:var(--danger)}
 .dmenu .dsep{height:1px;background:var(--line);margin:4px 2px}
+.dbanner{display:flex;align-items:center;justify-content:space-between;gap:10px 14px;flex-wrap:wrap;
+  margin:10px 0 4px;padding:8px 12px;border-left:3px solid var(--accent);border-radius:0 8px 8px 0;
+  background:color-mix(in srgb,var(--accent) 8%,transparent);font-size:12.5px;color:var(--fg)}
+.dbanner-msg{min-width:0;line-height:1.4}
+.dbanner-acts{display:flex;align-items:center;gap:10px;flex-shrink:0}
+.dbanner-undo{margin:0}
+.dbanner-undo button{border:1px solid var(--line);background:var(--field);color:var(--fg);
+  border-radius:6px;padding:4px 10px;font:inherit;font-size:12px;font-weight:500;cursor:pointer}
+.dbanner-undo button:hover{border-color:var(--accent);background:var(--chip)}
+.dbanner-link{color:var(--link);font-weight:500;white-space:nowrap;text-decoration:none}
+.dbanner-link:hover{text-decoration:underline;text-underline-offset:2px}
 .status .blk{color:var(--muted);text-decoration:underline;
   text-decoration-color:color-mix(in srgb,var(--muted) 45%,transparent);text-underline-offset:2px}
 .status .blk:hover{color:var(--fg)}
@@ -1820,7 +1836,8 @@ def _domain_menu(domain: str, user_rule: str = "", csrf: str = "",
     if rep is not None and getattr(rep, "flagged", False) and (rep.detail or rep.source):
         meta_bits.append(f'Reputation: {escape(rep.detail or rep.source)}')
     meta_bits.append("Small Web: Independent site" if is_small else "Small Web: No")
-    if matched_domain and matched_domain != domain:
+    inherited = bool(matched_domain and matched_domain != domain)
+    if inherited:
         meta_bits.append(f'Rule inherited from {escape(matched_domain)}')
     parts.append(f'<div class="dmenu-meta">{" · ".join(meta_bits)}</div>')
     if csrf:
@@ -1836,10 +1853,15 @@ def _domain_menu(domain: str, user_rule: str = "", csrf: str = "",
             return (f'<button type="submit" name="action" value="{act}"{cls} '
                     f'aria-pressed="{pressed}">{label}</button>')
 
+        matched_input = (
+            f'<input type="hidden" name="matched_domain" value="{escape(matched_domain)}">'
+            if inherited else ""
+        )
         parts.append(
             f'<form method="post" action="/domains/action">'
             f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
             f'<input type="hidden" name="domain" value="{escape(domain)}">'
+            f'{matched_input}'
             f'<input type="hidden" name="next" value="{escape(next_url or "/settings/domains")}">'
             f'<div class="dmenu-tiers" role="group" aria-label="Domain ranking tier">'
             f'{_btn("block", "Block", "danger")}'
@@ -1849,6 +1871,16 @@ def _domain_menu(domain: str, user_rule: str = "", csrf: str = "",
             f'{_btn("pin", "Pin")}'
             f'</div></form>'
         )
+        if inherited:
+            parts.append(
+                f'<form method="post" action="/domains/action" class="dmenu-clear-form">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
+                f'<input type="hidden" name="domain" value="{escape(matched_domain)}">'
+                f'<input type="hidden" name="action" value="normal">'
+                f'<input type="hidden" name="next" value="{escape(next_url or "/settings/domains")}">'
+                f'<button type="submit" class="dmenu-clear">'
+                f'Clear inherited rule ({escape(matched_domain)})</button></form>'
+            )
     if more_site_url or exclude_site_url or page_url:
         if csrf:
             parts.append('<div class="dsep"></div>')
@@ -2288,7 +2320,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  img_size: str = "",
                  web_override: bool = False,
                  personalized: bool = True,
-                 auth_enabled: bool = False) -> str:
+                 auth_enabled: bool = False,
+                 domain_flash: dict | None = None) -> str:
     by_name = {s.name: s for s in all_engines}
     cap_slug = getattr(capsule, "slug", "") if (capsule and mode == "web") else ""
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
@@ -2581,6 +2614,44 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         if (mode == "images" and hits) else ""
     )
     top_err = f'<div class="errbox" role="alert">{escape(error)}</div>' if error else ""
+    domain_banner_html = ""
+    if domain_flash and domain_flash.get("domain"):
+        f_dom = str(domain_flash["domain"])
+        f_act = str(domain_flash.get("action") or "")
+        f_prev_act = str(domain_flash.get("prev_action") or "")
+        f_prev_note = str(domain_flash.get("prev_note") or "")
+        f_is_undo = bool(domain_flash.get("undo"))
+        if f_act in domains.VALID_ACTIONS:
+            lbl = domains.ACTION_LABELS.get(f_act, f_act).lower()
+            if f_is_undo:
+                f_msg = f'Restored <b>{escape(f_dom)}</b> as {escape(lbl)}.'
+            else:
+                f_msg = f'Marked <b>{escape(f_dom)}</b> as {escape(lbl)}.'
+        else:
+            if f_is_undo:
+                f_msg = f'Removed rule for <b>{escape(f_dom)}</b>.'
+            else:
+                f_msg = f'Cleared rule for <b>{escape(f_dom)}</b>.'
+        undo_form = ""
+        if csrf and not f_is_undo:
+            undo_act = f_prev_act if f_prev_act in domains.VALID_ACTIONS else "normal"
+            undo_form = (
+                f'<form method="post" action="/domains/action" class="dbanner-undo">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf)}">'
+                f'<input type="hidden" name="domain" value="{escape(f_dom)}">'
+                f'<input type="hidden" name="action" value="{escape(undo_act)}">'
+                f'<input type="hidden" name="note" value="{escape(f_prev_note)}">'
+                f'<input type="hidden" name="undo" value="1">'
+                f'<input type="hidden" name="next" value="{escape(next_url)}">'
+                f'<button type="submit">Undo</button></form>'
+            )
+        domain_banner_html = (
+            f'<div class="dbanner" role="status">'
+            f'<span class="dbanner-msg">{f_msg}</span>'
+            f'<div class="dbanner-acts">{undo_form}'
+            f'<a class="dbanner-link" href="/settings/domains">Manage domains →</a>'
+            f'</div></div>'
+        )
 
     header = f"""<header class="top has-tabs"><div class="wrap inner">
   {_BRAND}
@@ -2595,6 +2666,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized))}
   {ops_html}
 {status_html}
+  {domain_banner_html}
   {fail_box}
   {instant_html}
   <div id="qa-slot" aria-live="polite">{qa_slot_inner}</div>
@@ -3618,14 +3690,14 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
       <div class="dinfo">
         <b>{escape(dom)}</b>
         <span class="dtag" data-act="{escape(act)}">{escape(domains.ACTION_LABELS.get(act, act))}</span>
-        {f'<span class="dnote">{escape(note)}</span>' if note else ''}
       </div>
       <div class="dcontrols">
         <form method="post" action="/settings/domains" class="dinline">
           <input type="hidden" name="csrf" value="{escape(csrf)}">
           <input type="hidden" name="mode" value="save">
           <input type="hidden" name="domain" value="{escape(dom)}">
-          <input type="hidden" name="note" value="{escape(note)}">
+          <input type="text" name="note" value="{escape(note)}" maxlength="160"
+                 placeholder="Note" aria-label="Note for {escape(dom)}" class="dnote-in">
           <select name="action" aria-label="Action for {escape(dom)}">{opts}</select>
           <button type="submit">Update</button>
         </form>
@@ -3633,7 +3705,7 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
           <input type="hidden" name="csrf" value="{escape(csrf)}">
           <input type="hidden" name="mode" value="delete">
           <input type="hidden" name="domain" value="{escape(dom)}">
-          <button type="submit" class="kdel">Remove</button>
+          <button type="submit" class="kdel" data-confirm="Remove rule for {escape(dom)}?">Remove</button>
         </form>
       </div>
     </div>"""
@@ -3656,12 +3728,13 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
   <form class="dadd" method="post" action="/settings/domains">
     <input type="hidden" name="csrf" value="{escape(csrf)}">
     <input type="hidden" name="mode" value="save">
-    <input type="text" name="domain" placeholder="example.com or *://*.example.com/*"
+    <input type="text" name="domain" placeholder="example.com or sub.github.io"
            aria-label="Domain name" required>
     <select name="action" aria-label="Rule action">{action_opts}</select>
-    <input type="text" name="note" placeholder="Optional note" aria-label="Optional note">
+    <input type="text" name="note" maxlength="160" placeholder="Optional note" aria-label="Optional note">
     <button type="submit" class="primary">Add rule</button>
   </form>
+  <p class="dadd-hint">Rules apply to whole domains and their subdomains, not URL paths. For shared hosts, enter a specific subdomain (for example, <code>spammer.github.io</code>).</p>
   <div class="dlist">{rule_rows}</div>
   <details class="io">
     <summary>Import &amp; export (JSON or uBlacklist)</summary>
@@ -3690,10 +3763,13 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
 </div>"""
 
     extra = """
-.dadd{display:grid;grid-template-columns:1.4fr .8fr 1fr auto;gap:8px;margin:14px 0 18px;align-items:center}
-.dadd input,.dadd select,.dinline select,.impform textarea,.impform select{
+.dadd{display:grid;grid-template-columns:1.4fr .8fr 1fr auto;gap:8px;margin:14px 0 6px;align-items:center}
+.dadd-hint{color:var(--muted);font-size:12px;margin:0 0 16px;line-height:1.45}
+.dadd-hint code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:11.5px;color:var(--fg)}
+.dadd input,.dadd select,.dinline input,.dinline select,.impform textarea,.impform select{
   border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--fg);
   padding:7px 9px;font:inherit;font-size:13px;min-width:0}
+.dnote-in{width:170px}
 .dadd button,.dcontrols button,.impform button{border:1px solid var(--line);background:var(--chip);
   color:var(--fg);border-radius:7px;padding:7px 11px;font:inherit;font-size:12.5px;cursor:pointer}
 .dadd button.primary,.impform button.primary{background:var(--accent);border-color:var(--accent);
@@ -3707,8 +3783,8 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
 .dtag[data-act="pin"],.dtag[data-act="raise"]{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
 .dtag[data-act="lower"]{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
 .dnote{font-size:12px;color:var(--muted)}
-.dcontrols{display:flex;gap:6px;align-items:center}
-.dinline{display:flex;gap:6px;align-items:center;margin:0}
+.dcontrols{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.dinline{display:flex;gap:6px;align-items:center;margin:0;flex-wrap:wrap}
 .kdel{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 40%,transparent)}
 .empty{color:var(--muted);font-size:13px;padding:10px 0}
 .io{margin-top:20px;border:1px solid var(--line);border-radius:10px;padding:10px 13px}
@@ -3726,7 +3802,8 @@ def domains_page(rules: list[dict], csrf: str, message: str = "", error: str = "
   background:color-mix(in srgb,var(--accent) 8%,transparent);font-size:12.5px}
 @media (max-width:640px){
   .dadd{grid-template-columns:1fr}
-  .dadd input,.dadd select,.dinline select,.impform select{font-size:16px}
+  .dadd input,.dadd select,.dinline input,.dinline select,.impform select{font-size:16px}
+  .dnote-in{flex:1 1 160px;width:auto}
   .dadd button,.impform button{width:100%;padding:12px}
 }
 """
