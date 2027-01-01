@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import httpx  # noqa: E402
 
+import eval_metrics  # noqa: E402
 import merge as merge_mod  # noqa: E402
 import providers  # noqa: E402
 import ranking  # noqa: E402
@@ -31,7 +32,6 @@ ROOT = Path(__file__).resolve().parent
 SNAPSHOT = ROOT / "combo-snapshot.json"
 ENGINES = ("keenable", "exa", "brave", "tavily", "serper", "linkup", "firecrawl",
            "parallel", "perplexity")
-K = 10
 FETCH_LIMIT = 20
 
 
@@ -97,22 +97,14 @@ def _results(row: dict, names: tuple[str, ...]) -> list:
     return out
 
 
-def _ndcg(urls: list[str], expect: list[str], k: int = K) -> float:
-    gains = [1 if any(e in u for e in expect) else 0 for u in urls[:k]]
-    if not gains or not any(gains):
-        return 0.0
-    dcg = sum(g / __import__("math").log2(i + 2) for i, g in enumerate(gains))
-    idcg = sum(1 / __import__("math").log2(i + 2) for i in range(min(len(gains), sum(gains))))
-    return dcg / idcg
-
-
 def evaluate(rows: list[dict], names: tuple[str, ...]) -> dict:
     scores, lat, ok_ratio = [], [], []
     for row in rows:
         results = _results(row, names)
         merged = merge_mod.merge(results, collapse_syndicated=False)
         ranked = ranking.rank(merged, row["q"])
-        scores.append(_ndcg([r.hit.url for r in ranked], row["expect"]))
+        gains = eval_metrics.gains_for([r.hit.url for r in ranked], row["expect"])
+        scores.append(eval_metrics.ndcg(gains))
         lat.append(max(r.ms for r in results) if results else 0)
         ok_ratio.append(sum(1 for r in results if r.ok) / len(results))
     return {"ndcg": statistics.mean(scores), "p_max_ms": int(statistics.mean(lat)),
