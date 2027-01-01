@@ -3375,16 +3375,21 @@ def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypat
     assert "Portrait Photo" in r_port.text
     assert "Wide Photo" not in r_port.text
 
-    # 4. Synced SQLite preferences: saved on client A (POST + CSRF), inherited by fresh cookie-less client B.
+    # 4. Synced SQLite preferences: saved on client A (POST + CSRF), inherited by fresh cookie-less client B,
+    #    and converged on returning browsers via SQLite-first timestamp cookie reconciliation.
     import hmac
+    import sqlite3
     csrf = hmac.new(sess.encode(), b"trivet-csrf", "sha256").hexdigest()[:24]
     save_r = client.post("/preferences",
                          data={"csrf": csrf, "engines": "brave", "theme": "dark", "per": "20", "affinity": "1"},
                          follow_redirects=False)
     assert save_r.status_code == 303
-    saved = ps.load(user="admin")
+    saved, saved_ts = ps.load_with_timestamp(user="admin")
     assert saved["theme"] == "dark" and saved["per"] == "20" and saved["affinity"] == "1"
+    assert saved_ts is not None
+    assert save_r.cookies.get("tv_prefs_ts") == repr(saved_ts)
 
+    # Fresh cookie-less client B inherits all synced SQLite preferences.
     client_b = _SyncASGIClient(app_mod.app)
     client_b.cookies.set(app_mod.auth.COOKIE_NAME, sess)
     prefs_b = client_b.get("/preferences")
@@ -3393,10 +3398,66 @@ def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypat
     assert 'value="20" selected' in prefs_b.text
     assert 'name="affinity" value="1" checked' in prefs_b.text
 
-    # Explicit browser cookie still overrides synced default.
+    # Stale local cookie without tv_prefs_ts is superseded by SQLite and refreshed on response.
     client_b.cookies.set("tv_theme", "light")
     prefs_b2 = client_b.get("/preferences")
-    assert 'data-theme="light"' in prefs_b2.text
+    assert prefs_b2.status_code == 200
+    assert 'data-theme="dark"' in prefs_b2.text
+    assert prefs_b2.cookies.get("tv_theme") == "dark"
+    assert prefs_b2.cookies.get("tv_prefs_ts") == repr(saved_ts)
+
+    # Subsequent request from client B has matching tv_prefs_ts so no repeated cookie refresh occurs.
+    prefs_b3 = client_b.get("/preferences")
+    assert prefs_b3.status_code == 200
+    assert 'data-theme="dark"' in prefs_b3.text
+    assert "set-cookie" not in prefs_b3.headers
+
+    # Device B saves newer preferences; returning Device A (with older tv_* and tv_prefs_ts) converges automatically.
+    save_b = client_b.post("/preferences",
+                           data={"csrf": csrf, "engines": "brave", "theme": "light", "per": "30", "affinity": ""},
+                           follow_redirects=False)
+    assert save_b.status_code == 303
+    _, saved_ts_b = ps.load_with_timestamp(user="admin")
+    assert saved_ts_b is not None and saved_ts_b > saved_ts
+    assert save_b.cookies.get("tv_prefs_ts") == repr(saved_ts_b)
+
+    prefs_a = client.get("/preferences")
+    assert prefs_a.status_code == 200
+    assert 'data-theme="light"' in prefs_a.text
+    assert 'value="30" selected' in prefs_a.text
+    assert 'name="affinity" value="1" checked' not in prefs_a.text
+    assert prefs_a.cookies.get("tv_theme") == "light"
+    assert prefs_a.cookies.get("tv_per") == "30"
+    assert prefs_a.cookies.get("tv_prefs_ts") == repr(saved_ts_b)
+
+    # Subsequent request from Device A does not trigger repeated reconciliation.
+    prefs_a2 = client.get("/preferences")
+    assert prefs_a2.status_code == 200
+    assert 'data-theme="light"' in prefs_a2.text
+    assert "set-cookie" not in prefs_a2.headers
+
+    # Fallback to tv_* and legacy ms_* cookies when SQLite is empty or encounters sqlite3.Error.
+    def _empty_load(user: str = "default"):
+        return {}, None
+
+    monkeypatch.setattr(app_mod.prefs_store, "load_with_timestamp", _empty_load)
+    client_fallback = _SyncASGIClient(app_mod.app)
+    client_fallback.cookies.set(app_mod.auth.COOKIE_NAME, sess)
+    client_fallback.cookies.set("tv_theme", "dark")
+    client_fallback.cookies.set("ms_per", "20")
+    prefs_fb = client_fallback.get("/preferences")
+    assert prefs_fb.status_code == 200
+    assert 'data-theme="dark"' in prefs_fb.text
+    assert 'value="20" selected' in prefs_fb.text
+
+    def _broken_load(user: str = "default"):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(app_mod.prefs_store, "load_with_timestamp", _broken_load)
+    prefs_err = client_fallback.get("/preferences")
+    assert prefs_err.status_code == 200
+    assert 'data-theme="dark"' in prefs_err.text
+    assert 'value="20" selected' in prefs_err.text
 
 
 # ------------------------------------------- code & UX review regression suite
@@ -6415,4 +6476,96 @@ def test_stats_covering_indexes_query_plan_and_upgrade(tmp_path, monkeypatch):
     assert "TEMP B-TREE" not in summary_plan
     assert "COVERING INDEX idx_eng_monthly_cov" in monthly_plan
     assert "TEMP B-TREE" not in monthly_plan
+
+
+def test_sqlite_first_prefs_reconciliation_edge_cases(env, monkeypatch):
+    import base64
+    import re
+
+    ps = _fresh("prefs_store")
+    app_mod = _fresh("app")
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"], app_mod.BY_NAME["exa"]]
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # 1. prefs_store.save returns the exact updated_at timestamp stored in SQLite.
+    ts1 = ps.save({"theme": "dark", "per": "20"}, user="admin")
+    assert ts1 is not None
+    loaded_map, loaded_ts = ps.load_with_timestamp("admin")
+    assert loaded_map == {"theme": "dark", "per": "20"}
+    assert loaded_ts == ts1
+    assert ps.load("admin") == {"theme": "dark", "per": "20"}
+
+    # 2. _synced_prefs caches map + timestamp on request.state (single SQLite read per request).
+    calls = 0
+    real_load = app_mod.prefs_store.load_with_timestamp
+
+    def counting_load(user: str = "default"):
+        nonlocal calls
+        calls += 1
+        return real_load(user)
+
+    monkeypatch.setattr(app_mod.prefs_store, "load_with_timestamp", counting_load)
+
+    client_a = _SyncASGIClient(app_mod.app)
+    client_a.cookies.set("tv_theme", "light")
+    client_a.cookies.set("ms_ss", "strict")
+    client_a.cookies.set("tv_prefs_ts", "not-a-float")
+    resp = client_a.get("/preferences", headers=hdrs)
+    assert resp.status_code == 200
+    assert calls == 1
+    # SQLite wins for keys it holds (theme=dark, per=20), while missing key (ss) falls back to legacy ms_ss.
+    assert 'data-theme="dark"' in resp.text
+    assert 'value="20" selected' in resp.text
+    assert '<option value="strict" selected>' in resp.text
+    # Reconciled cookies preserve security attributes and max-age.
+    set_cookies = resp.headers.get_list("set-cookie")
+    ts_hdr = [h for h in set_cookies if h.startswith("tv_prefs_ts=")]
+    assert len(ts_hdr) == 1
+    assert f"Max-Age={app_mod.COOKIE_MAX_AGE}" in ts_hdr[0]
+    assert "HttpOnly" in ts_hdr[0]
+    assert "SameSite=lax" in ts_hdr[0]
+
+    # 3. Non-finite tv_prefs_ts (inf / nan) cannot block SQLite convergence.
+    for bad_ts in ("inf", "-inf", "nan"):
+        client_bad = _SyncASGIClient(app_mod.app)
+        client_bad.cookies.set("tv_theme", "light")
+        client_bad.cookies.set("tv_prefs_ts", bad_ts)
+        r_bad = client_bad.get("/preferences", headers=hdrs)
+        assert r_bad.status_code == 200
+        assert 'data-theme="dark"' in r_bad.text
+        assert r_bad.cookies.get("tv_prefs_ts") == repr(ts1)
+
+    # 4. Resetting theme to Auto ("") on another device overrides stale tv_theme="dark".
+    ts2 = ps.save({"theme": "", "per": "30"}, user="admin")
+    assert ts2 is not None and ts2 > ts1
+    r_auto = client_a.get("/preferences", headers=hdrs)
+    assert r_auto.status_code == 200
+    assert '<html lang="en">' in r_auto.text
+    assert 'data-theme=' not in r_auto.text
+    assert 'value="30" selected' in r_auto.text
+    assert r_auto.cookies.get("tv_theme").strip('"') == ""
+    assert r_auto.cookies.get("tv_prefs_ts") == repr(ts2)
+
+    # 5. POST /preferences from a browser with stale cookies writes the newly submitted values,
+    #    not the older SQLite values cached earlier in the same request.
+    client_stale = _SyncASGIClient(app_mod.app)
+    client_stale.cookies.set("tv_theme", "dark")
+    client_stale.cookies.set("tv_prefs_ts", repr(ts1))
+    page = client_stale.get("/preferences", headers=hdrs)
+    csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+    # Re-inject stale cookies before POST to simulate submitting an open tab after another device saved.
+    client_stale.cookies.set("tv_theme", "dark")
+    client_stale.cookies.set("tv_prefs_ts", repr(ts1))
+    post_r = client_stale.post(
+        "/preferences",
+        data={"csrf": csrf, "engines": "brave", "theme": "light", "per": "10"},
+        headers=hdrs,
+        follow_redirects=False,
+    )
+    assert post_r.status_code == 303
+    _, ts3 = ps.load_with_timestamp("admin")
+    assert ts3 is not None and ts3 > ts2
+    assert post_r.cookies.get("tv_theme") == "light"
+    assert post_r.cookies.get("tv_per") == "10"
+    assert post_r.cookies.get("tv_prefs_ts") == repr(ts3)
 
