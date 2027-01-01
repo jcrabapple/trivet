@@ -6164,3 +6164,231 @@ def test_static_hashed_assets_caching_csp_and_layout(env, monkeypatch):
         assert "<style>" in html_out and "</style>" in html_out
         assert marker in html_out
         assert rd.CSS not in html_out
+
+
+def test_stats_summary_latest_health_and_monthly_edge_cases(env, monkeypatch):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("TRIVET_QUOTAS", '{"brave": 4, "valyu": 10}')
+    st = _fresh("stats")
+    fixed_now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)
+    fixed_ts = fixed_now.timestamp()
+    monkeypatch.setattr(st.time, "time", lambda: fixed_ts)
+
+    # Empty windows return empty results cleanly.
+    assert st.summary(24) == []
+    assert st.latest_health(24) == {}
+    empty_monthly = st.monthly_summary(now=fixed_now)
+    assert empty_monthly == {
+        "month": "January 2027",
+        "total_calls": 0,
+        "total_est_cost_usd": 0.0,
+        "engines": [],
+    }
+
+    # Direct _percentile helper remains intact for direct callers.
+    assert st._percentile([], 50) == 0
+    assert st._percentile([400, 100, 300, 200], 50) == 300
+    assert st._percentile([400, 100, 300, 200], 95) == 400
+
+    # Seed rows covering:
+    # - prior-month row (excluded from monthly_summary and 24h summary)
+    # - unknown kind folded into "web"
+    # - negative cost_usd (sets reported_cost=True, falls back to estimate when ok=1, 0.0 when ok=0)
+    # - positive cost_usd on ok=0 (overrides ok=0 in cost estimation)
+    # - failed calls with non-empty error followed by failed calls with None / "" error
+    # - all-failed engine (p50/p95/mean/max == 0, success == 0.0)
+    prev_month_ts = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+    rows = [
+        # Older than current month and 24h window -> excluded from both.
+        (prev_month_ts, "brave", 50, 1, None, None, "web"),
+        # brave: 5 rows in Jan 2027, 4 in 24h window (3 ok, 2 fails; later fail has empty/None error).
+        (fixed_ts - 7200, "brave", 300, 1, None, None, "web"),
+        (fixed_ts - 3600, "brave", 100, 1, None, -0.05, "mystery_kind"),
+        (fixed_ts - 1800, "brave", 500, 0, "HTTP 502", None, "news"),
+        (fixed_ts - 900, "brave", 200, 1, None, None, "suggest"),
+        (fixed_ts - 600, "brave", 400, 0, "", None, "web"),
+        # Earlier in same month, outside 24h window -> counted in monthly, excluded from 24h summary.
+        (fixed_ts - 48 * 3600, "brave", 999, 0, None, -0.02, "images"),
+        # valyu: positive reported cost on failed call (ok=0) overrides ok=0; zero cost on ok=1.
+        (fixed_ts - 3000, "valyu", 800, 0, "HTTP 429", 0.0123, "web"),
+        (fixed_ts - 2000, "valyu", 250, 1, None, 0.0, "answer"),
+        # exa: all failed in 24h window, second failure has None error -> preserves first error.
+        (fixed_ts - 1500, "exa", 600, 0, "timeout", None, "web"),
+        (fixed_ts - 1000, "exa", 700, 0, None, None, "web"),
+    ]
+    with st._conn() as conn:
+        conn.executemany(
+            "INSERT INTO engine_timings (ts, engine, ms, ok, error, cost_usd, kind) "
+            "VALUES (?,?,?,?,?,?,?)",
+            rows,
+        )
+
+    # Verify summary(24) and latest_health(24).
+    summ = st.summary(24)
+    assert [r["engine"] for r in summ] == ["brave", "exa", "valyu"]
+    assert st.latest_health(24) == {r["engine"]: r for r in summ}
+
+    by_sum = {r["engine"]: r for r in summ}
+    assert by_sum["brave"] == {
+        "engine": "brave",
+        "samples": 5,
+        "fails": 2,
+        "last_error": "HTTP 502",
+        "p50": 200,
+        "p95": 300,
+        "mean": 200,
+        "max": 300,
+        "success": 60.0,
+    }
+    assert by_sum["valyu"] == {
+        "engine": "valyu",
+        "samples": 2,
+        "fails": 1,
+        "last_error": "HTTP 429",
+        "p50": 250,
+        "p95": 250,
+        "mean": 250,
+        "max": 250,
+        "success": 50.0,
+    }
+    assert by_sum["exa"] == {
+        "engine": "exa",
+        "samples": 2,
+        "fails": 2,
+        "last_error": "timeout",
+        "p50": 0,
+        "p95": 0,
+        "mean": 0,
+        "max": 0,
+        "success": 0.0,
+    }
+
+    # Verify monthly_summary() parity across all edge cases.
+    monthly = st.monthly_summary(now=fixed_now)
+    assert monthly["month"] == "January 2027"
+    assert monthly["total_calls"] == 10
+    assert [r["engine"] for r in monthly["engines"]] == ["brave", "exa", "valyu"]
+
+    by_m = {r["engine"]: r for r in monthly["engines"]}
+    # brave: 2 web + 1 mystery_kind(->web) = 3 web, 1 news, 1 suggest, 1 images.
+    # ok calls: web (0.005) + mystery_kind(->web, neg cost -> est 0.005) + suggest (0.0005) = 0.0105.
+    # negative cost_usd still marks reported_cost=True; quota=4 -> capped at 100.0%.
+    assert by_m["brave"] == {
+        "engine": "brave",
+        "calls": 6,
+        "ok_calls": 3,
+        "by_kind": {"web": 3, "news": 1, "images": 1, "suggest": 1, "answer": 0},
+        "est_cost_usd": 0.0105,
+        "reported_cost": True,
+        "quota": 4,
+        "quota_pct": 100.0,
+    }
+    # valyu: ok=0 with reported cost 0.0123 still counts 0.0123; ok=1 with 0.0 counts 0.0.
+    assert by_m["valyu"] == {
+        "engine": "valyu",
+        "calls": 2,
+        "ok_calls": 1,
+        "by_kind": {"web": 1, "news": 0, "images": 0, "suggest": 0, "answer": 1},
+        "est_cost_usd": 0.0123,
+        "reported_cost": True,
+        "quota": 10,
+        "quota_pct": 20.0,
+    }
+    # exa: 2 failed calls with None cost -> 0.0 cost, reported_cost=False, no quota.
+    assert by_m["exa"] == {
+        "engine": "exa",
+        "calls": 2,
+        "ok_calls": 0,
+        "by_kind": {"web": 2, "news": 0, "images": 0, "suggest": 0, "answer": 0},
+        "est_cost_usd": 0.0,
+        "reported_cost": False,
+        "quota": None,
+        "quota_pct": None,
+    }
+    assert monthly["total_est_cost_usd"] == 0.0228
+
+    # Verify sqlite3.Error fallbacks stay intact.
+    def _boom():
+        raise sqlite3.OperationalError("simulated failure")
+
+    monkeypatch.setattr(st, "_conn", _boom)
+    assert st.summary(24) == []
+    assert st.monthly_summary(now=fixed_now) == {
+        "month": "January 2027",
+        "total_calls": 0,
+        "total_est_cost_usd": 0.0,
+        "engines": [],
+    }
+
+
+def test_stats_covering_indexes_query_plan_and_upgrade(tmp_path, monkeypatch):
+    import sqlite3
+
+    # Start with a pre-existing legacy DB that only has idx_eng_ts.
+    db_file = tmp_path / "legacy_stats.db"
+    raw = sqlite3.connect(str(db_file))
+    raw.execute("""
+        CREATE TABLE engine_timings (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts       REAL NOT NULL,
+            engine   TEXT NOT NULL,
+            ms       INTEGER NOT NULL,
+            ok       INTEGER NOT NULL,
+            error    TEXT,
+            cost_usd REAL,
+            kind     TEXT NOT NULL DEFAULT 'web'
+        )
+    """)
+    raw.execute("CREATE INDEX idx_eng_ts ON engine_timings(ts)")
+    raw.executemany(
+        "INSERT INTO engine_timings (ts, engine, ms, ok, error, cost_usd, kind) VALUES (?,?,?,?,?,?,?)",
+        [(1_800_000_000.0 + i, "brave" if i % 2 == 0 else "exa", 100 + i, 1, None, None, "web")
+         for i in range(50)],
+    )
+    raw.commit()
+    raw.close()
+
+    monkeypatch.setenv("TRIVET_DB", str(db_file))
+    db_mod = _fresh("db")
+    db_mod.reset_init_cache()
+    st = _fresh("stats")
+
+    # Opening through stats._conn() upgrades existing DB with both covering indexes.
+    with st._conn() as conn:
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(engine_timings)").fetchall()}
+        assert {"idx_eng_ts", "idx_eng_monthly_cov", "idx_eng_summary_cov"}.issubset(indexes)
+
+        summary_plan = " ".join(
+            r[3] for r in conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT engine, ms, ok, error FROM engine_timings WHERE ts >= ? ORDER BY ts ASC, id ASC",
+                (1_800_000_000.0,),
+            ).fetchall()
+        )
+        monthly_plan = " ".join(
+            r[3] for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT
+                    engine,
+                    ok,
+                    kind,
+                    COUNT(*),
+                    SUM(CASE WHEN cost_usd IS NOT NULL AND cost_usd >= 0 THEN cost_usd ELSE 0.0 END),
+                    SUM(CASE WHEN cost_usd IS NOT NULL AND cost_usd >= 0 THEN 1 ELSE 0 END),
+                    MAX(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END)
+                FROM engine_timings
+                WHERE ts >= ?
+                GROUP BY engine, ok, kind
+                """,
+                (1_800_000_000.0,),
+            ).fetchall()
+        )
+
+    assert "COVERING INDEX idx_eng_summary_cov" in summary_plan
+    assert "TEMP B-TREE" not in summary_plan
+    assert "COVERING INDEX idx_eng_monthly_cov" in monthly_plan
+    assert "TEMP B-TREE" not in monthly_plan
+
