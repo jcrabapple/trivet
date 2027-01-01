@@ -3282,6 +3282,30 @@ def test_feedback_dashboard_affinity_and_eval_bookmarks(env, monkeypatch):
     assert del_ev.status_code == 303
     assert fb.list_eval_queries() == []
 
+    # next path with existing query string appends &error= / &saved= instead of a second ?
+    bad_qs = client.post("/debug/eval", data={
+        "csrf": "bad", "query": "foo", "expected": "foo.com", "next": "/stats/feedback?hours=168",
+    }, follow_redirects=False)
+    assert bad_qs.status_code == 303
+    assert bad_qs.headers["location"].startswith("/stats/feedback?hours=168&error=")
+    assert bad_qs.headers["location"].count("?") == 1
+
+    ok_qs = client.post("/debug/eval", data={
+        "csrf": csrf, "action": "save", "query": "qs test", "expected": "example.com",
+        "next": "/stats/feedback?hours=168",
+    }, follow_redirects=False)
+    assert ok_qs.status_code == 303
+    assert ok_qs.headers["location"].startswith("/stats/feedback?hours=168&saved=")
+    assert ok_qs.headers["location"].count("?") == 1
+
+    del_qs = client.post("/debug/eval", data={
+        "csrf": csrf, "action": "delete", "query": "qs test", "next": "/stats/feedback?hours=168",
+    }, follow_redirects=False)
+    assert del_qs.status_code == 303
+    assert del_qs.headers["location"].startswith("/stats/feedback?hours=168&saved=")
+    assert del_qs.headers["location"].count("?") == 1
+    assert fb.list_eval_queries() == []
+
 
 # ----------- option 9: snippet highlight, wayback, image size/lightbox, synced prefs
 def test_reading_polish_highlight_wayback_images_and_synced_prefs(env, monkeypatch):
