@@ -414,8 +414,8 @@ article.res p{margin:0;color:var(--fg);opacity:.9;font-size:14.5px;line-height:1
 .ires{margin:0;min-width:0;display:flex;flex-direction:column;gap:6px;border-radius:10px;transition:background .1s,box-shadow .1s}
 figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,var(--accent) 8%,transparent);
   box-shadow:0 0 0 2px var(--accent);margin:-5px;padding:5px;border-radius:12px}
-.ithumb{position:relative;display:block;aspect-ratio:4/3;border-radius:10px;
-  overflow:hidden;background:var(--chip);border:1px solid var(--line);text-decoration:none}
+.ithumb{position:relative;display:block;width:100%;padding:0;aspect-ratio:4/3;border-radius:10px;
+  overflow:hidden;background:var(--chip);border:1px solid var(--line);cursor:pointer;font:inherit;color:inherit;text-align:left;text-decoration:none}
 .ithumb img{width:100%;height:100%;object-fit:cover;display:block;
   transition:transform .16s ease}
 .ithumb:hover img{transform:scale(1.02)}
@@ -423,7 +423,8 @@ figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,v
   background:rgba(15,17,21,.72);color:#f3f5f8;font-size:10.5px;line-height:1.45;
   font-variant-numeric:tabular-nums;pointer-events:none}
 .icap{min-width:0;display:flex;flex-direction:column;gap:2px}
-.ititle{font-size:13px;font-weight:500;line-height:1.35;color:var(--fg);
+.ititle{display:block;width:100%;padding:0;border:0;background:transparent;font:inherit;
+  font-size:13px;font-weight:500;line-height:1.35;color:var(--fg);text-align:left;cursor:pointer;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-decoration:none}
 .ititle:hover,.ititle:focus-visible{color:var(--link);text-decoration:underline}
 .imeta{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);min-width:0;position:relative}
@@ -896,6 +897,19 @@ addEventListener('keydown', e => {
     const cur = kbCardLink(card);
     if (!cur) return;
     if (interactive && active !== cur) return;
+    if (!cur.href) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        cur.click();
+      } else {
+        const thumb = card && card.querySelector('.ithumb[data-page-url]');
+        if (thumb && thumb.dataset.pageUrl) {
+          e.preventDefault();
+          window.open(thumb.dataset.pageUrl, '_blank', 'noopener');
+        }
+      }
+      return;
+    }
     e.preventDefault();
     sendClick(cur);
     if (e.key === 't' || e.key === 'o' || e.shiftKey || cur.target === '_blank') {
@@ -923,14 +937,13 @@ addEventListener('keydown', e => {
         flagEl=dlg.querySelector('.ipflag'), noteEl=dlg.querySelector('.ipnote'),
         pageA=dlg.querySelector('.ippage'), fullA=dlg.querySelector('.ipfull'),
         prevBtn=dlg.querySelector('.ipprev'), nextBtn=dlg.querySelector('.ipnext');
-  const getTiles=()=>[...document.querySelectorAll('.igrid a.ithumb[data-thumb]')];
+  const getTiles=()=>[...document.querySelectorAll('.igrid .ithumb[data-thumb]')];
   let curIdx=-1, lastTrigger=null, loadToken=0, touchX=null;
   const showTile=(idx)=>{
     const tiles=getTiles();
     if(!tiles.length) return;
     curIdx=(idx+tiles.length)%tiles.length;
     const a=tiles[curIdx];
-    lastTrigger=a;
     const tok=++loadToken;
     const thumb=a.dataset.thumb||a.dataset.previewSrc||'';
     const preview=a.dataset.preview||thumb;
@@ -943,7 +956,15 @@ addEventListener('keydown', e => {
       pre.onerror=()=>{ if(tok===loadToken&&noteEl) noteEl.hidden=false; };
       pre.src=preview;
     }
-    title.textContent=a.dataset.title||'';
+    const titleText=(a.dataset.title||'').trim();
+    title.textContent=titleText?(a.dataset.title||''):'';
+    if(titleText){
+      dlg.setAttribute('aria-labelledby','ipreview-title');
+      dlg.removeAttribute('aria-label');
+    }else{
+      dlg.removeAttribute('aria-labelledby');
+      dlg.setAttribute('aria-label','Image preview');
+    }
     meta.textContent=[a.dataset.domain,a.dataset.dim].filter(Boolean).join(' · ');
     if(provEl){
       const eng=a.dataset.engines||'';
@@ -963,23 +984,24 @@ addEventListener('keydown', e => {
         delete flagEl.dataset.cat;
       }
     }
-    pageA.href=a.dataset.pageUrl||a.href;
-    fullA.href=a.dataset.fullUrl||a.href;
+    pageA.href=a.dataset.pageUrl||'#';
+    fullA.href=a.dataset.fullUrl||'#';
     const multi=tiles.length>1;
     if(prevBtn) prevBtn.disabled=!multi;
     if(nextBtn) nextBtn.disabled=!multi;
     if(!dlg.open) dlg.showModal();
   };
   document.addEventListener('click',e=>{
-    const a=e.target.closest&&e.target.closest('.igrid a.ithumb[data-thumb], .igrid a.ititle');
-    if(!a||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0) return;
-    const fig=a.closest('.ires');
-    const thumb=fig&&fig.querySelector('a.ithumb[data-thumb]');
+    const trigger=e.target.closest&&e.target.closest('.igrid .ithumb[data-thumb], .igrid .ititle');
+    if(!trigger||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0) return;
+    const fig=trigger.closest('.ires');
+    const thumb=fig&&fig.querySelector('.ithumb[data-thumb]');
     if(!thumb) return;
     const tiles=getTiles();
     const idx=tiles.indexOf(thumb);
     if(idx<0) return;
     e.preventDefault();
+    lastTrigger=trigger;
     showTile(idx);
   });
   if(prevBtn) prevBtn.addEventListener('click',()=>showTile(curIdx-1));
@@ -998,7 +1020,7 @@ addEventListener('keydown', e => {
     if(Math.abs(dx)>50) showTile(curIdx+(dx<0?1:-1));
   },{passive:true});
   dlg.addEventListener('click',e=>{if(e.target===dlg) dlg.close();});
-  dlg.addEventListener('close',()=>{ if(lastTrigger&&lastTrigger.focus) lastTrigger.focus(); });
+  dlg.addEventListener('close',()=>{ if(lastTrigger&&lastTrigger.isConnected&&lastTrigger.focus) lastTrigger.focus(); });
   const closeBtn=dlg.querySelector('.ipclose');
   if(closeBtn) closeBtn.addEventListener('click',()=>dlg.close());
 })();
@@ -1976,7 +1998,6 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
     dim = f'<span class="idim">{dim_txt}</span>' if dim_txt else ""
     page_href = _safe_href(hit.url)
     full_href = _safe_href(hit.image_url or hit.url)
-    target = ' target="_blank"' if new_tab else ""
     prov_attr = f' title="{escape(prov)}"' if prov else ""
     flag_attrs = ""
     if rep is not None and getattr(rep, "flagged", False):
@@ -1990,7 +2011,7 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
                         exclude_site_url=exclude_site_url, page_url=hit.url,
                         rep=rep, is_small=is_small, matched_domain=matched_domain)
     return f"""<figure class="ires"{prov_attr}>
-  <a class="ithumb" href="{escape(page_href)}" rel="noopener"{target}
+  <button type="button" class="ithumb" aria-haspopup="dialog"
      data-thumb="{escape(src)}" data-preview="{escape(preview_src)}"
      data-preview-src="{escape(preview_src)}" data-page-url="{escape(page_href)}"
      data-full-url="{escape(full_href)}" data-title="{escape(hit.title)}"
@@ -1998,9 +2019,9 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
      data-engines="{escape(eng_txt)}"{flag_attrs}>
     <img src="{escape(src)}" alt="{escape(hit.title)}" loading="lazy" decoding="async">
     {dim}
-  </a>
+  </button>
   <figcaption class="icap">
-    <a class="ititle" href="{escape(page_href)}" rel="noopener"{target}>{escape(hit.title)}</a>
+    <button type="button" class="ititle" aria-haspopup="dialog">{escape(hit.title)}</button>
     <div class="imeta">
       <span class="dom">{escape(hit.domain)}</span>{_smallweb_badge(is_small)}{_user_rule_badge(user_rule)}{_flag(rep)}{agree}
       <a class="ifull" href="{escape(full_href)}" target="_blank" rel="noopener"
@@ -2605,8 +2626,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 
     link_target = ' target="_blank"' if new_tab else ""
     img_dialog = (
-        '<dialog id="ipreview" class="ipreview">'
-        '<div class="iphead"><span class="iptitle"></span>'
+        '<dialog id="ipreview" class="ipreview" aria-labelledby="ipreview-title">'
+        '<div class="iphead"><span id="ipreview-title" class="iptitle"></span>'
         '<button type="button" class="ipnav ipprev" aria-label="Previous image">←</button>'
         '<button type="button" class="ipnav ipnext" aria-label="Next image">→</button>'
         '<button type="button" class="ipclose">Close</button></div>'
