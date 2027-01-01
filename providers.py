@@ -302,6 +302,9 @@ class Hit:
     width: int = 0
     height: int = 0
     source_name: str = ""
+    duration: str = ""
+    channel: str = ""
+    views: int | None = None
 
 
 @dataclass
@@ -427,6 +430,91 @@ def fmt_news_age(raw: str | None, now: float | None = None) -> str:
     return dt.strftime("%d %b %Y")
 
 
+def fmt_video_age(raw: str | None, now: float | None = None) -> str:
+    """Human-friendly relative age label for video cards."""
+    if not raw:
+        return ""
+    hrs = parse_age_hours(raw, now=now)
+    if hrs is None:
+        return str(raw).strip()
+    if hrs < 1 / 60:
+        return "just now"
+    if hrs < 1.0:
+        m = max(1, round(hrs * 60))
+        return f"{m}m ago"
+    if hrs < 48.0:
+        h = max(1, round(hrs))
+        return f"{h}h ago"
+    days = round(hrs / 24.0)
+    if days < 30:
+        return f"{max(2, days)} days ago"
+    months = round(hrs / 730.0)
+    if months < 12:
+        m = max(1, months)
+        return "1 month ago" if m == 1 else f"{m} months ago"
+    years = max(1, round(hrs / 8760.0))
+    return "1 year ago" if years == 1 else f"{years} years ago"
+
+
+_ISO_DUR_RE = re.compile(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", re.IGNORECASE)
+_CLOCK_DUR_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})$")
+_WORD_DUR_RE = re.compile(
+    r"^(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?$",
+    re.IGNORECASE,
+)
+
+
+def parse_duration_seconds(raw: Any) -> int | None:
+    """Parse MM:SS, H:MM:SS, ISO 8601 (PT14M28S), or integer seconds into seconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        secs = int(raw)
+        return secs if secs >= 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    m = _CLOCK_DUR_RE.match(text)
+    if m:
+        h = int(m.group(1) or 0)
+        mins = int(m.group(2))
+        secs = int(m.group(3))
+        return h * 3600 + mins * 60 + secs
+    m = _ISO_DUR_RE.match(text)
+    if m and any(m.groups()):
+        return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+    m = _WORD_DUR_RE.match(text)
+    if m and any(m.groups()):
+        return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+    return None
+
+
+def _format_duration(raw: Any) -> str:
+    """Normalize a duration into a compact clock string (e.g. 14:28 or 1:02:15)."""
+    secs = parse_duration_seconds(raw)
+    if secs is None:
+        return _clean(raw, 24) if raw else ""
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def _parse_views(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        n = int(raw)
+        return n if n >= 0 else None
+    s = str(raw).strip().replace(",", "").replace("_", "")
+    if s.isdigit():
+        return int(s)
+    return None
+
+
 def _strip_leading_title(snippet: str, title: str) -> str:
     """Drop a repeated headline from the front of markdown-derived news snippets."""
     if not snippet or not title:
@@ -514,6 +602,34 @@ def _image_hit(rank: int, engine: str, *, title: Any, page_url: Any,
         thumb_url=thumb,
         width=_pos_int(width),
         height=_pos_int(height),
+    )
+
+
+def _video_hit(rank: int, engine: str, *, title: Any, url: Any,
+               snippet: Any = "", thumb_url: Any = None,
+               published: Any = None, duration: Any = "",
+               channel: Any = "", views: Any = None,
+               source_name: Any = "") -> Hit | None:
+    page = str(url or "").strip()
+    if not page.lower().startswith(_ALLOWED_SCHEMES):
+        return None
+    thumb = str(thumb_url or "").strip()
+    if not thumb.lower().startswith(_ALLOWED_SCHEMES):
+        thumb = ""
+    clean_title = _clean(title or page, 200)
+    clean_snip = _strip_leading_title(_clean(snippet), clean_title) if snippet else ""
+    return Hit(
+        title=clean_title,
+        url=page,
+        snippet=clean_snip,
+        engine=engine,
+        rank=rank,
+        published=str(published).strip() if published else None,
+        thumb_url=thumb,
+        source_name=_clean(source_name, 80) if source_name else "",
+        duration=_format_duration(duration),
+        channel=_clean(channel, 80) if channel else "",
+        views=_parse_views(views),
     )
 
 
@@ -899,6 +1015,65 @@ async def firecrawl_news(client, query, limit, key, opts: QueryOpts):
     ), None
 
 
+# ------------------------------------------------------------ video adapters
+async def brave_videos(client, query, limit, key, opts: QueryOpts):
+    params: dict[str, Any] = {"q": _scoped_query(query, opts), "count": min(limit, 50)}
+    freshness = _BRAVE_FRESHNESS.get(opts.time_range)
+    if freshness:
+        params["freshness"] = freshness
+    if opts.safesearch in ("off", "moderate", "strict"):
+        params["safesearch"] = opts.safesearch
+    r = await client.get("https://api.search.brave.com/res/v1/videos/search",
+                         headers={"X-Subscription-Token": key, "Accept": "application/json"},
+                         params=params)
+    r.raise_for_status()
+    out: list[Hit] = []
+    for it in r.json().get("results") or []:
+        if not isinstance(it, dict):
+            continue
+        vid = it.get("video") if isinstance(it.get("video"), dict) else {}
+        thumb = it.get("thumbnail") if isinstance(it.get("thumbnail"), dict) else {}
+        profile = it.get("profile") if isinstance(it.get("profile"), dict) else {}
+        h = _video_hit(
+            len(out) + 1, "brave",
+            title=it.get("title"),
+            url=it.get("url"),
+            snippet=it.get("description") or it.get("snippet") or "",
+            thumb_url=thumb.get("src") or thumb.get("original"),
+            published=it.get("page_age") or it.get("age"),
+            duration=vid.get("duration") or it.get("duration"),
+            channel=vid.get("creator") or vid.get("author") or it.get("creator") or "",
+            views=vid.get("views") if "views" in vid else it.get("views"),
+            source_name=vid.get("publisher") or profile.get("name") or "",
+        )
+        if h:
+            out.append(h)
+    return out, None
+
+
+async def serper_videos(client, query, limit, key, opts: QueryOpts):
+    payload = await _serper_post(client, "videos", query, min(limit, 50), key, opts)
+    out: list[Hit] = []
+    for it in payload.get("videos") or []:
+        if not isinstance(it, dict):
+            continue
+        h = _video_hit(
+            len(out) + 1, "serper",
+            title=it.get("title"),
+            url=it.get("link") or it.get("url"),
+            snippet=it.get("snippet") or "",
+            thumb_url=it.get("imageUrl") or it.get("thumbnailUrl"),
+            published=it.get("date"),
+            duration=it.get("duration"),
+            channel=it.get("channel") or "",
+            views=it.get("views"),
+            source_name=it.get("source") or "",
+        )
+        if h:
+            out.append(h)
+    return out, None
+
+
 @dataclass(frozen=True)
 class Spec:
     name: str
@@ -913,6 +1088,7 @@ class Spec:
     key_optional: bool = False   # endpoint answers without a key (unmetered today)
     image_fn: Callable | None = None
     news_fn: Callable | None = None
+    video_fn: Callable | None = None
 
 
 SPECS: tuple[Spec, ...] = (
@@ -924,7 +1100,8 @@ SPECS: tuple[Spec, ...] = (
     # or a retyped query returns HTTP 429 and silently drops the engine.
     Spec("brave", "Brave", ("BRAVE_API_KEY",), brave, "fast",
          "independent crawl, own ranking", time_range=True, safesearch=True,
-         min_interval=1.1, image_fn=brave_images, news_fn=brave_news),
+         min_interval=1.1, image_fn=brave_images, news_fn=brave_news,
+         video_fn=brave_videos),
     Spec("valyu", "Valyu", ("VALYU_API_KEY",), valyu, "deep",
          "full page content, reports cost"),
     Spec("tavily", "Tavily", ("TAVILY_API_KEY",), tavily, "fast",
@@ -933,7 +1110,7 @@ SPECS: tuple[Spec, ...] = (
          "EU-hosted", time_range=True),
     Spec("serper", "Google (Serper)", ("SERPER_API_KEY",), serper, "fast",
          "Google SERP reseller", time_range=True, safesearch=True,
-         image_fn=serper_images, news_fn=serper_news),
+         image_fn=serper_images, news_fn=serper_news, video_fn=serper_videos),
     # /v2/search answers without a key as of 2026-11-09 (measured ~0.9-1.4s, 5/5 queries);
     # a key raises the quota if they start metering it again
     Spec("firecrawl", "Firecrawl", ("FIRECRAWL_API_KEY",), firecrawl, "fast",
@@ -1083,6 +1260,8 @@ async def run_engine(client: httpx.AsyncClient, spec: Spec, query: str, limit: i
         fn = spec.image_fn
     elif mode == "news":
         fn = spec.news_fn
+    elif mode == "videos":
+        fn = spec.video_fn
     else:
         fn = spec.fn
     if fn is None:

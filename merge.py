@@ -94,6 +94,9 @@ class MergedHit:
     width: int = 0
     height: int = 0
     source_name: str = ""
+    duration: str = ""
+    channel: str = ""
+    views: int | None = None
 
     @property
     def agreement(self) -> int:
@@ -137,7 +140,9 @@ def merge(results: list[EngineResult], k: int = 60,
                 entry = MergedHit(title=hit.title, url=hit.url, snippet=hit.snippet,
                                   published=hit.published, image_url=hit.image_url,
                                   thumb_url=hit.thumb_url, width=hit.width,
-                                  height=hit.height, source_name=hit.source_name)
+                                  height=hit.height, source_name=hit.source_name,
+                                  duration=hit.duration, channel=hit.channel,
+                                  views=hit.views)
                 by_key[key] = entry
             else:
                 cur_id = entry.image_url or entry.url
@@ -175,6 +180,12 @@ def merge(results: list[EngineResult], k: int = 60,
                 entry.published = hit.published
             if not entry.source_name and hit.source_name:
                 entry.source_name = hit.source_name
+            if not entry.duration and hit.duration:
+                entry.duration = hit.duration
+            if not entry.channel and hit.channel:
+                entry.channel = hit.channel
+            if entry.views is None and hit.views is not None:
+                entry.views = hit.views
             if len(entry.title) < 12 and len(hit.title) > len(entry.title):
                 entry.title = hit.title
 

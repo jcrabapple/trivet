@@ -51,11 +51,13 @@ import thumb_proxy
 from merge import MergedHit, engine_consensus, merge
 from providers import (BY_NAME, DEFAULT_ENGINES, SPECS, EngineResult, QueryOpts,
                        available, key_for, load_env, load_env_with_sources,
-                       parse_age_hours, run_engine)
+                       parse_age_hours, parse_duration_seconds, run_engine)
 
 PER_CHOICES = (10, 20, 30)
 IMAGE_PER_DEFAULT = 24
 IMAGE_PER_CHOICES = (10, 20, 24, 30, 48)
+VIDEO_PER_DEFAULT = 18
+VIDEO_PER_CHOICES = (10, 12, 18, 20, 24, 30, 36)
 ENGINE_TIMEOUT = 4.0   # cap so one slow engine cannot hold the page past ~4s
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365
 
@@ -551,7 +553,7 @@ def _prefs(request: Request, ss: str | None, per: int | None,
     return ss, per, time_range
 
 
-CACHE_VERSION = 4   # 4 = candidates carry source_name for news outlets
+CACHE_VERSION = 5   # 5 = candidates carry duration/channel/views for videos
 
 
 def _pool_for(mode: str) -> list:
@@ -559,6 +561,8 @@ def _pool_for(mode: str) -> list:
         return [s for s in ENGINES if s.image_fn is not None]
     if mode == "news":
         return [s for s in ENGINES if s.news_fn is not None]
+    if mode == "videos":
+        return [s for s in ENGINES if s.video_fn is not None]
     return ENGINES
 
 
@@ -608,7 +612,8 @@ MAX_QUERY = 512
 def _count_blocked(merged: list, user_rules: dict[str, str],
                    capsule: capsules.Capsule | None = None,
                    parsed: query_parser.ParsedQuery | None = None,
-                   img_size: str = "") -> int:
+                   img_size: str = "",
+                   duration: str = "") -> int:
     if not user_rules:
         return 0
     n = 0
@@ -621,6 +626,8 @@ def _count_blocked(merged: list, user_rules: dict[str, str],
             continue
         if img_size and not _img_size_ok(h, img_size):
             continue
+        if duration and not _video_duration_ok(h, duration):
+            continue
         matched = domains.match_rule(h.domain, user_rules)
         if matched and matched[1] == "block":
             n += 1
@@ -628,6 +635,22 @@ def _count_blocked(merged: list, user_rules: dict[str, str],
 
 
 IMAGE_SIZE_CHOICES = ("", "large", "wide", "portrait", "square")
+VIDEO_DURATION_CHOICES = ("", "short", "medium", "long")
+
+
+def _video_duration_ok(h: MergedHit, duration_filter: str) -> bool:
+    if not duration_filter:
+        return True
+    secs = parse_duration_seconds(getattr(h, "duration", ""))
+    if secs is None:
+        return False
+    if duration_filter == "short":
+        return secs < 300
+    if duration_filter == "medium":
+        return 300 <= secs <= 1200
+    if duration_filter == "long":
+        return secs > 1200
+    return True
 
 
 def _img_size_ok(h: MergedHit, size_filter: str) -> bool:
@@ -655,6 +678,7 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                  capsule: capsules.Capsule | None = None,
                  use_affinity: bool = False,
                  img_size: str = "",
+                 duration: str = "",
                  bypass_breaker: bool = False,
                  personalized: bool = True) -> dict[str, Any]:
     query = query[:MAX_QUERY]
@@ -689,8 +713,8 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
             ranked = _rank_for_mode(mode, merged, query, ranker, reps,
                                     user_rules=user_rules, capsule=active_cap,
                                     parsed_query=parsed, domain_affinity=affinity_map,
-                                    img_size=img_size)
-            blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size) if personalized else 0
+                                    img_size=img_size, duration=duration)
+            blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
             return {"results": engines, "merged": merged, "ranked": ranked,
                     "reps": reps, "user_rules": user_rules,
                     "blocked_count": blocked, "parsed_query": parsed,
@@ -742,7 +766,7 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
             fast_surviving = _rank_for_mode(
                 mode, fast_merged, query, ranker, None,
                 user_rules=user_rules, capsule=active_cap,
-                parsed_query=parsed, img_size=img_size,
+                parsed_query=parsed, img_size=img_size, duration=duration,
             )
             thin = failed or len(fast_surviving) < per
         else:
@@ -782,8 +806,8 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     ranked = _rank_for_mode(mode, merged, query, ranker, reps,
                             user_rules=user_rules, capsule=active_cap,
                             parsed_query=parsed, domain_affinity=affinity_map,
-                            img_size=img_size)
-    blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size) if personalized else 0
+                            img_size=img_size, duration=duration)
+    blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
     return {"results": results, "merged": merged, "ranked": ranked, "reps": reps,
             "user_rules": user_rules, "blocked_count": blocked, "parsed_query": parsed,
             "personalized": personalized,
@@ -895,18 +919,34 @@ def _order_news(merged: list, reps: dict | None = None,
     )
 
 
+def _order_videos(merged: list, reps: dict | None = None,
+                  user_rules: dict[str, str] | None = None,
+                  parsed_query: query_parser.ParsedQuery | None = None,
+                  duration: str = "") -> list:
+    """Rank video hits by RRF consensus with domain rules, reputation, and duration filter."""
+    hit_filter = (lambda h: _video_duration_ok(h, duration)) if duration else None
+    return _order_media(
+        merged, reps, user_rules=user_rules, parsed_query=parsed_query,
+        use_published=True, hit_filter=hit_filter,
+    )
+
+
 def _rank_for_mode(mode: str, merged: list, query: str, ranker: str,
                    reps: dict | None,
                    user_rules: dict[str, str] | None = None,
                    capsule: capsules.Capsule | None = None,
                    parsed_query: query_parser.ParsedQuery | None = None,
                    domain_affinity: dict[str, float] | None = None,
-                   img_size: str = "") -> list:
+                   img_size: str = "",
+                   duration: str = "") -> list:
     if mode == "images":
         return _order_images(merged, reps, user_rules=user_rules,
                              parsed_query=parsed_query, img_size=img_size)
     if mode == "news":
         return _order_news(merged, reps, user_rules=user_rules, parsed_query=parsed_query)
+    if mode == "videos":
+        return _order_videos(merged, reps, user_rules=user_rules,
+                             parsed_query=parsed_query, duration=duration)
     return _order(merged, query, ranker, reps, user_rules=user_rules,
                   capsule=capsule, parsed_query=parsed_query,
                   domain_affinity=domain_affinity)
@@ -1111,6 +1151,7 @@ async def search_page(
     tab: Annotated[str, Query()] = "web",
     capsule: Annotated[str, Query(max_length=64)] = "",
     size: Annotated[str, Query(max_length=16)] = "",
+    duration: Annotated[str, Query(max_length=16)] = "",
     web: Annotated[int, Query()] = 0,
     answer: Annotated[int, Query()] = 0,
     qa: Annotated[int, Query()] = 0,
@@ -1120,8 +1161,9 @@ async def search_page(
 ) -> HTMLResponse:
     q = q.strip()
     q, quick_bang = _strip_quick_bang(q)
-    mode = tab if tab in ("images", "news") else "web"
+    mode = tab if tab in ("images", "news", "videos") else "web"
     img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
+    vid_duration = duration if (mode == "videos" and duration in VIDEO_DURATION_CHOICES) else ""
     theme = _cookie(request, "theme")
     personalized_on = personalized != 0
     active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
@@ -1132,6 +1174,8 @@ async def search_page(
     ss_cur, per_cur, time_range = _prefs(request, ss, per, eff_time)
     if mode == "images":
         per_cur = per if per in IMAGE_PER_CHOICES else IMAGE_PER_DEFAULT
+    elif mode == "videos":
+        per_cur = per if per in VIDEO_PER_CHOICES else VIDEO_PER_DEFAULT
 
     if not q:
         web_chosen = set(_pick_engines(request, None, pool=ENGINES))
@@ -1172,6 +1216,7 @@ async def search_page(
                              capsule=active_capsule,
                              use_affinity=_affinity_enabled(request),
                              img_size=img_size,
+                             duration=vid_duration,
                              bypass_breaker=bool(nocache),
                              personalized=personalized_on)
         if explicit_answer and ans_engine:
@@ -1226,6 +1271,7 @@ async def search_page(
         answer_available=can_answer,
         nocache=bool(nocache),
         img_size=img_size,
+        duration=vid_duration,
         web_override=bool(web),
         personalized=personalized_on,
         auth_enabled=_auth_enabled()))
@@ -2084,6 +2130,7 @@ async def healthz() -> dict[str, Any]:
             "engines": [s.name for s in ENGINES],
             "image_engines": [s.name for s in ENGINES if s.image_fn is not None],
             "news_engines": [s.name for s in ENGINES if s.news_fn is not None],
+            "video_engines": [s.name for s in ENGINES if s.video_fn is not None],
             "answer_engines": [s.name for s in _answer_specs()],
             "suggest_providers": _suggest_providers(),
             "cache": cache.stats(),
@@ -2118,6 +2165,7 @@ async def api_search(
     tab: Annotated[str, Query()] = "web",
     capsule: Annotated[str, Query(max_length=64)] = "",
     size: Annotated[str, Query(max_length=16)] = "",
+    duration: Annotated[str, Query(max_length=16)] = "",
     web: Annotated[int, Query()] = 0,
     answer: Annotated[int, Query()] = 0,
     include_answer: Annotated[int, Query()] = 0,
@@ -2133,8 +2181,9 @@ async def api_search(
     if bang:
         return JSONResponse({"query": q, "bang": bang, "results": [],
                              "took_ms": 0, "unique": 0, "raw": 0})
-    mode = tab if tab in ("images", "news") else "web"
+    mode = tab if tab in ("images", "news", "videos") else "web"
     img_size = size if (mode == "images" and size in IMAGE_SIZE_CHOICES) else ""
+    vid_duration = duration if (mode == "videos" and duration in VIDEO_DURATION_CHOICES) else ""
     personalized_on = personalized != 0
     active_capsule = capsules.get(capsule) if mode == "web" and capsule else None
     instant_ans = (instant.evaluate(q)
@@ -2153,7 +2202,8 @@ async def api_search(
                             status_code=429, headers={"Retry-After": "60"})
     pool = _pool_for(mode)
     chosen = _pick_engines(request, engines, pool=pool)
-    per = limit or (IMAGE_PER_DEFAULT if mode == "images" else 10)
+    per = limit or (IMAGE_PER_DEFAULT if mode == "images"
+                    else (VIDEO_PER_DEFAULT if mode == "videos" else 10))
     eff_time = time if time is not None else (
         active_capsule.time_range if active_capsule and active_capsule.time_range else None)
     ss_cur, _, time_range = _prefs(request, ss, None, eff_time)
@@ -2163,6 +2213,7 @@ async def api_search(
                          capsule=active_capsule,
                          use_affinity=_affinity_enabled(request),
                          img_size=img_size,
+                         duration=vid_duration,
                          bypass_breaker=bool(nocache),
                          personalized=personalized_on)
     want_answer = (mode == "web" and page == 1 and not (instant_ans and instant_ans.skip_engines and not web)
@@ -2197,6 +2248,16 @@ async def api_search(
         elif mode == "news":
             item.update({
                 "domain": h.domain,
+                "source": h.source_name or h.domain,
+            })
+        elif mode == "videos":
+            item.update({
+                "domain": h.domain,
+                "thumb_url": h.thumb_url,
+                "proxy_thumb_url": thumb_proxy.proxy_path(h.thumb_url) if h.thumb_url else "",
+                "duration": h.duration,
+                "channel": h.channel,
+                "views": h.views,
                 "source": h.source_name or h.domain,
             })
         rows.append(item)
@@ -2234,7 +2295,7 @@ async def api_search(
                      **({"cooldown_s": round(r.cooldown_s, 1)} if r.cooldown_s else {})}
                     for r in data["results"]],
         "results": rows,
-        "ranker": f"rrf-{mode}" if mode in ("images", "news") else rank,
+        "ranker": f"rrf-{mode}" if mode in ("images", "news", "videos") else rank,
         "ranked_all": [
             {"rank": i, "title": r.hit.title, "url": r.hit.url,
              "score": round(r.score, 5),

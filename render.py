@@ -20,7 +20,7 @@ import capsules
 import domains
 from merge import MergedHit
 from providers import (BY_NAME, EngineResult, RECOMMENDED, RECOMMENDED_CAVEAT,
-                       RECOMMENDED_NOTE, Spec, fmt_news_age)
+                       RECOMMENDED_NOTE, Spec, fmt_news_age, fmt_video_age)
 import smallweb
 import thumb_proxy
 
@@ -430,6 +430,38 @@ figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,v
 .ifull{flex:0 0 auto;color:var(--muted);font-size:11px;
   padding:1px 6px;border:1px solid var(--line);border-radius:6px;text-decoration:none}
 .ifull:hover{color:var(--fg);border-color:var(--accent);text-decoration:none}
+.vgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:24px 18px;margin:14px 0 10px}
+.vres{margin:0;min-width:0;display:flex;flex-direction:column;border-radius:10px;
+  transition:background .1s,box-shadow .1s}
+article.vres.kb-active{position:relative;z-index:1;background:color-mix(in srgb,var(--accent) 8%,transparent);
+  box-shadow:0 0 0 2px var(--accent);margin:-6px;padding:6px;border-radius:12px}
+.vthumb{position:relative;display:block;aspect-ratio:16/9;width:100%;border-radius:10px;
+  overflow:hidden;background:var(--chip);border:1px solid var(--line)}
+.vthumb img{width:100%;height:100%;object-fit:cover;display:block;
+  transition:transform .16s ease}
+.vthumb:hover img{transform:scale(1.02)}
+.vthumb-empty{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
+  color:var(--muted)}
+.vthumb-empty svg{width:34px;height:34px;opacity:.55}
+.vdur{position:absolute;right:7px;bottom:7px;padding:2px 6px;border-radius:5px;
+  background:rgba(15,17,21,.78);color:#fff;font-size:11px;font-weight:500;
+  line-height:1.35;font-variant-numeric:tabular-nums;pointer-events:none}
+.vhead{margin:9px 0 0;font-size:15px;font-weight:600;line-height:1.35}
+.vtitle{color:var(--link);text-decoration:none;display:-webkit-box;
+  -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.vtitle:hover{text-decoration:underline}
+.vtitle:visited{color:var(--visited)}
+.vmeta{display:flex;align-items:center;justify-content:space-between;gap:6px;
+  margin-top:5px;font-size:12px;color:var(--muted);min-width:0;position:relative}
+.vmeta-main{display:flex;align-items:center;gap:5px;min-width:0;flex:1;overflow:hidden}
+.vchan{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.vmeta .dact summary{width:22px;height:20px;font-size:12px}
+.vsub{margin:3px 0 0;font-size:11.5px;color:var(--muted);line-height:1.35;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:860px){
+  .vgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 14px}
+}
 .pages{display:flex;gap:10px;justify-content:space-between;align-items:center;
   margin:26px 0 12px;font-size:14px}
 .pages a,.pages span{padding:8px 14px;border-radius:8px;border:1px solid var(--line)}
@@ -513,6 +545,9 @@ footer a{color:var(--muted)}
   .ithumb{border-radius:8px}
   .ititle{font-size:12.5px}
   .ifull{padding:2px 7px;min-height:24px;display:inline-flex;align-items:center}
+  .vgrid{grid-template-columns:1fr;gap:20px}
+  .vthumb{border-radius:8px}
+  .vhead{font-size:15px}
   .pages{gap:8px;margin:22px 0 8px}
   .pages a,.pages span{min-width:40px;min-height:40px;display:inline-flex;
     align-items:center;justify-content:center;padding:0 10px}
@@ -831,9 +866,9 @@ const isEditable = (el) => {
 const kbHelp = document.getElementById('kb-help');
 const kbHelpClose = document.getElementById('kb-help-close');
 if (kbHelpClose && kbHelp) kbHelpClose.addEventListener('click', () => { kbHelp.hidden = true; });
-const kbCardLink = (card) => card && (card.querySelector('h2 a') || card.querySelector('.ititle'));
+const kbCardLink = (card) => card && (card.querySelector('h2 a') || card.querySelector('.ititle') || card.querySelector('.vtitle'));
 const clearKbActive = () => {
-  const cur = document.querySelector('article.res.kb-active, figure.ires.kb-active');
+  const cur = document.querySelector('article.res.kb-active, figure.ires.kb-active, article.vres.kb-active');
   if (!cur) return false;
   cur.classList.remove('kb-active');
   cur.removeAttribute('aria-selected');
@@ -870,7 +905,7 @@ addEventListener('keydown', e => {
   } else if (e.key === '?') {
     if (kbHelp) { e.preventDefault(); kbHelp.hidden = !kbHelp.hidden; }
   } else if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') {
-    const cards = [...document.querySelectorAll('article.res, figure.ires')];
+    const cards = [...document.querySelectorAll('article.res, figure.ires, article.vres')];
     if (!cards.length) return;
     e.preventDefault();
     let idx = cards.findIndex(c => c.classList.contains('kb-active'));
@@ -886,7 +921,7 @@ addEventListener('keydown', e => {
     if (link) link.focus({preventScroll: true});
     cards[idx].scrollIntoView({block: 'nearest'});
   } else if (e.key === 'Enter' || e.key === 't' || e.key === 'o') {
-    const card = document.querySelector('article.res.kb-active, figure.ires.kb-active');
+    const card = document.querySelector('article.res.kb-active, figure.ires.kb-active, article.vres.kb-active');
     const cur = kbCardLink(card);
     if (!cur) return;
     if (interactive && active !== cur) return;
@@ -897,7 +932,7 @@ addEventListener('keydown', e => {
     } else {
       window.location.href = cur.href;
     }
-  } else if (e.key === '1' || e.key === '2' || e.key === '3') {
+  } else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
     const tabs = document.querySelectorAll('.tabs a');
     const t = tabs[Number(e.key) - 1];
     if (t) { e.preventDefault(); window.location.href = t.href; }
@@ -1350,23 +1385,26 @@ def _search_form(q: str, mode: str = "web", suggest: bool = False,
                  capsule: str = "", *, time_range: str = "any",
                  ss: str = "moderate", engines_on: set[str] | None = None,
                  per: int | None = None, img_size: str = "",
+                 duration: str = "",
                  personalized: bool = True) -> str:
     # The submit stays a real button so Enter and keyboard users work with JS off;
     # autocomplete only enhances that form when both the preference and provider exist.
     hidden: list[str] = []
-    if mode in ("images", "news"):
+    if mode in ("images", "news", "videos"):
         hidden.append(f'<input type="hidden" name="tab" value="{escape(mode)}">')
     if mode == "web" and capsule:
         hidden.append(f'<input type="hidden" name="capsule" value="{escape(capsule)}">')
     if mode == "images" and img_size:
         hidden.append(f'<input type="hidden" name="size" value="{escape(img_size)}">')
+    if mode == "videos" and duration:
+        hidden.append(f'<input type="hidden" name="duration" value="{escape(duration)}">')
     if time_range and time_range != "any":
         hidden.append(f'<input type="hidden" name="time" value="{escape(time_range)}">')
     if ss and ss != "moderate":
         hidden.append(f'<input type="hidden" name="ss" value="{escape(ss)}">')
     if engines_on:
         hidden.append(f'<input type="hidden" name="engines" value="{escape(",".join(sorted(engines_on)))}">')
-    default_per = 24 if mode == "images" else 10
+    default_per = 24 if mode == "images" else (18 if mode == "videos" else 10)
     if per is not None and per != default_per:
         hidden.append(f'<input type="hidden" name="per" value="{int(per)}">')
     if not personalized:
@@ -1393,14 +1431,14 @@ def _search_form(q: str, mode: str = "web", suggest: bool = False,
 
 def _tabs(q: str, time_range: str, ss: str, mode: str = "web",
           personalized: bool = True) -> str:
-    """Primary Web / Images mode switcher.
+    """Primary Web / Images / News / Videos mode switcher.
 
     Switching tabs intentionally drops per-tab `engines` and `per` overrides so
-    moving from Images back to Web restores the user's full web engine set.
+    moving from Images or Videos back to Web restores the user's full web engine set.
     """
     def href(target: str) -> str:
         params: dict[str, str] = {"q": q}
-        if target in ("images", "news"):
+        if target in ("images", "news", "videos"):
             params["tab"] = target
         if time_range and time_range != "any":
             params["time"] = time_range
@@ -1415,7 +1453,7 @@ def _tabs(q: str, time_range: str, ss: str, mode: str = "web",
         return f'<a{cur} href="{escape(href(key))}">{label}</a>'
 
     return (f'<nav class="tabs" aria-label="Search type">'
-            f'{link("web", "Web")}{link("images", "Images")}{link("news", "News")}'
+            f'{link("web", "Web")}{link("images", "Images")}{link("news", "News")}{link("videos", "Videos")}'
             f'</nav>')
 
 
@@ -1465,6 +1503,12 @@ IMAGE_SIZE_LABELS = (
     ("wide", "Wide"),
     ("portrait", "Portrait"),
     ("square", "Square"),
+)
+VIDEO_DURATION_LABELS = (
+    ("", "Any length"),
+    ("short", "Short (<5m)"),
+    ("medium", "Medium (5–20m)"),
+    ("long", "Long (>20m)"),
 )
 _HL_STOP = {
     "a", "an", "the", "of", "for", "to", "in", "on", "and", "or", "is", "are",
@@ -1557,14 +1601,15 @@ def _highlight_snippet(snippet: str, query: str) -> str:
 
 def _search_params(q: str, engines_on: set[str], time_range: str, ss: str, per: int,
                    mode: str = "web", *, page: int | None = None,
-                   capsule: str = "", img_size: str = "",
+                   capsule: str = "", img_size: str = "", duration: str = "",
                    web_override: bool = False, personalized: bool = True,
                    **overrides: object) -> dict[str, object]:
     params: dict[str, object] = {
         "q": q,
-        "tab": mode if mode in ("images", "news") else "",
+        "tab": mode if mode in ("images", "news", "videos") else "",
         "capsule": capsule if mode == "web" else "",
         "size": img_size if mode == "images" else "",
+        "duration": duration if mode == "videos" else "",
         "page": page,
         "engines": ",".join(sorted(engines_on)),
         "time": time_range,
@@ -1579,12 +1624,12 @@ def _search_params(q: str, engines_on: set[str], time_range: str, ss: str, per: 
 
 def _search_url(q: str, engines_on: set[str], time_range: str, ss: str, per: int,
                 mode: str = "web", *, page: int | None = None,
-                capsule: str = "", img_size: str = "",
+                capsule: str = "", img_size: str = "", duration: str = "",
                 web_override: bool = False, personalized: bool = True,
                 **overrides: object) -> str:
     return "/search?" + urlencode(_search_params(
         q, engines_on, time_range, ss, per, mode,
-        page=page, capsule=capsule, img_size=img_size,
+        page=page, capsule=capsule, img_size=img_size, duration=duration,
         web_override=web_override, personalized=personalized, **overrides,
     ))
 
@@ -1592,7 +1637,7 @@ def _search_url(q: str, engines_on: set[str], time_range: str, ss: str, per: int
 def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
              time_range: str, ss: str, per: int, mode: str = "web",
              capsule=None, all_capsules: list | None = None,
-             extra_html: str = "", img_size: str = "",
+             extra_html: str = "", img_size: str = "", duration: str = "",
              web_override: bool = False, personalized: bool = True,
              show_personalized: bool = False) -> str:
     cap_slug = getattr(capsule, "slug", "") if capsule else ""
@@ -1602,6 +1647,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         kw: dict[str, object] = {
             "capsule": cap_slug,
             "img_size": img_size,
+            "duration": duration,
             "web_override": web_override,
             "personalized": personalized,
         }
@@ -1643,6 +1689,25 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
             f'<span class="fdd-val">{escape(cap_label)}</span>'
             f'<span class="fdd-chev" aria-hidden="true">▾</span></summary>'
             f'<div class="fdd-menu">{"".join(cap_items)}</div></details>'
+        )
+
+    # 1b. Duration dropdown (Videos mode — placed first to match Videos filter bar)
+    if mode == "videos":
+        dur_map = dict(VIDEO_DURATION_LABELS)
+        dur_label = dur_map.get(duration, "Any length")
+        dur_active = " is-active" if duration else ""
+        dur_items = [
+            f'<a class="{"on" if duration == key else ""}"{aria_cur if duration == key else ""} href="{escape(base(duration=key))}">'
+            f'<span>{escape(lbl)}</span><span aria-hidden="true">{"✓" if duration == key else ""}</span></a>'
+            for key, lbl in VIDEO_DURATION_LABELS
+        ]
+        dropdowns.append(
+            f'<details class="fdd{dur_active}">'
+            f'<summary>'
+            f'<span class="fdd-lbl">Duration</span> '
+            f'<span class="fdd-val">{escape(dur_label)}</span>'
+            f'<span class="fdd-chev" aria-hidden="true">▾</span></summary>'
+            f'<div class="fdd-menu">{"".join(dur_items)}</div></details>'
         )
 
     # 2. Time dropdown
@@ -1693,12 +1758,14 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         eng_summary = f"{len(active_specs)} of {len(all_engines)}"
 
     hidden_fields: list[str] = [f'<input type="hidden" name="q" value="{escape(q)}">']
-    if mode in ("images", "news"):
+    if mode in ("images", "news", "videos"):
         hidden_fields.append(f'<input type="hidden" name="tab" value="{escape(mode)}">')
     if mode == "web" and cap_slug:
         hidden_fields.append(f'<input type="hidden" name="capsule" value="{escape(cap_slug)}">')
     if mode == "images" and img_size:
         hidden_fields.append(f'<input type="hidden" name="size" value="{escape(img_size)}">')
+    if mode == "videos" and duration:
+        hidden_fields.append(f'<input type="hidden" name="duration" value="{escape(duration)}">')
     if time_range and time_range != "any":
         hidden_fields.append(f'<input type="hidden" name="time" value="{escape(time_range)}">')
     if ss and ss != "moderate":
@@ -1968,6 +2035,48 @@ def _image_result(hit: MergedHit, engines: dict[str, Spec],
     </div>
   </figcaption>
 </figure>"""
+
+
+def _video_result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
+                  rep=None, new_tab: bool = False,
+                  user_rule: str = "", matched_domain: str = "",
+                  csrf: str = "", next_url: str = "",
+                  more_site_url: str = "", exclude_site_url: str = "",
+                  is_small: bool = False) -> str:
+    src = thumb_proxy.proxy_path(hit.thumb_url) if hit.thumb_url else ""
+    page_href = _safe_href(hit.url)
+    target = ' target="_blank"' if new_tab else ""
+    if src:
+        thumb_inner = f'<img src="{escape(src)}" alt="{escape(hit.title)}" loading="lazy" decoding="async">'
+    else:
+        thumb_inner = (
+            '<div class="vthumb-empty" aria-hidden="true">'
+            '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>'
+            '</div>'
+        )
+    dur_html = f'<span class="vdur">{escape(hit.duration)}</span>' if hit.duration else ""
+    creator = hit.channel or (hit.source_name if hit.source_name.lower() != hit.domain.lower() else "")
+    chan_dom = f"{creator} · {hit.domain}" if creator else hit.domain
+    names = _provenance_labels(hit.engines, engines)
+    age_txt = fmt_video_age(hit.published) if hit.published else ""
+    sub_parts = [p for p in (age_txt, *names) if p]
+    sub_html = f'<p class="vsub">{escape(" · ".join(sub_parts))}</p>' if sub_parts else ""
+    menu = _domain_menu(hit.domain, user_rule=user_rule, csrf=csrf,
+                        next_url=next_url, more_site_url=more_site_url,
+                        exclude_site_url=exclude_site_url, page_url=hit.url,
+                        rep=rep, is_small=is_small, matched_domain=matched_domain)
+    return f"""<article class="vres">
+  <a class="vthumb" href="{escape(page_href)}" rel="noopener"{target} data-pos="{position}">
+    {thumb_inner}
+    {dur_html}
+  </a>
+  <h2 class="vhead"><a class="vtitle" href="{escape(page_href)}" rel="noopener"{target} data-pos="{position}">{escape(hit.title)}</a></h2>
+  <div class="vmeta">
+    <div class="vmeta-main"><span class="vchan" title="{escape(chan_dom)}">{escape(chan_dom)}</span>{_smallweb_badge(is_small)}{_user_rule_badge(user_rule)}{_flag(rep)}</div>
+    {menu}
+  </div>
+  {sub_html}
+</article>"""
 
 
 _ANSWER_TOKEN = re.compile(
@@ -2286,6 +2395,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  answer_available: bool = False,
                  nocache: bool = False,
                  img_size: str = "",
+                 duration: str = "",
                  web_override: bool = False,
                  personalized: bool = True,
                  auth_enabled: bool = False) -> str:
@@ -2296,11 +2406,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 
     refresh_url = (
         _search_url(q, engines_on, time_range, ss, per, mode, page=page,
-                    capsule=cap_slug, img_size=img_size,
+                    capsule=cap_slug, img_size=img_size, duration=duration,
                     web_override=web_override, personalized=personalized) + "&nocache=1"
     )
     unpers_url = _search_url(q, engines_on, time_range, ss, per, mode, page=1,
-                             capsule=cap_slug, img_size=img_size,
+                             capsule=cap_slug, img_size=img_size, duration=duration,
                              web_override=web_override, personalized=False)
     fail_box = _error_banner(failed, by_name, refresh_url)
 
@@ -2317,6 +2427,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         unit = "image" if total_unique == 1 else "images"
     elif mode == "news":
         unit = "article" if total_unique == 1 else "articles"
+    elif mode == "videos":
+        unit = "video" if total_unique == 1 else "videos"
     else:
         unit = "result" if total_unique == 1 else "results"
     count_plain = f"{total_unique:,} {unit}"
@@ -2343,6 +2455,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     user_rules = user_rules or {}
     next_url = current_url or _search_url(q, engines_on, time_range, ss, per, mode,
                                           page=page, capsule=cap_slug, img_size=img_size,
+                                          duration=duration,
                                           web_override=web_override, personalized=personalized)
     prefs_href = f"/preferences?{urlencode({'next': next_url})}" if next_url else "/preferences"
     all_engine_names = {s.name for s in all_engines}
@@ -2365,6 +2478,23 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                 is_small=smallweb.is_small(h.domain)))
         tiles = "".join(img_tiles)
         body_hits = f'<div class="igrid">{tiles}</div>' if tiles else ""
+    elif mode == "videos":
+        vid_cards: list[str] = []
+        for i, h in enumerate(hits, start=1):
+            matched_rule = domains.match_rule(h.domain, user_rules) if personalized else None
+            matched_dom = matched_rule[0] if matched_rule else ""
+            rule_act = matched_rule[1] if matched_rule else ""
+            more_url = _search_url(_site_query(q, h.domain), engines_on, time_range, ss, per,
+                                   mode, page=1, duration=duration, personalized=personalized)
+            excl_url = _search_url(_site_query(q, h.domain, exclude=True), engines_on, time_range,
+                                   ss, per, mode, page=1, duration=duration, personalized=personalized)
+            vid_cards.append(_video_result(
+                h, by_name, (page - 1) * per + i, reps.get(h.domain), new_tab,
+                user_rule=rule_act, matched_domain=matched_dom, csrf=csrf,
+                next_url=next_url, more_site_url=more_url, exclude_site_url=excl_url,
+                is_small=smallweb.is_small(h.domain)))
+        cards = "".join(vid_cards)
+        body_hits = f'<section class="vgrid" aria-label="Video search results">{cards}</section>' if cards else ""
     else:
         rendered_hits: list[str] = []
         for i, h in enumerate(hits, start=1):
@@ -2391,10 +2521,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         body_hits = "".join(rendered_hits)
 
     if not body_hits and not instant_only:
-        kind = {"images": "images", "news": "news articles"}.get(mode, "results")
+        kind = {"images": "images", "news": "news articles", "videos": "videos"}.get(mode, "results")
         if not all_engines:
-            msg = (f'No {mode}-capable engines are configured.'
-                   if mode in ("images", "news") else "No search engines are configured.")
+            cap_name = {"images": "images", "news": "news", "videos": "video"}.get(mode)
+            msg = (f'No {cap_name}-capable engines are configured.'
+                   if cap_name else "No search engines are configured.")
             body_hits = (f'<div class="none"><p class="none-title">{msg}</p>'
                          f'<div class="none-actions"><a class="primary" href="/settings/keys">Add an API key</a></div></div>')
         elif failed and not ok:
@@ -2407,19 +2538,22 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             back_page = min(page - 1, total_pages)
             back_url = _search_url(q, engines_on, time_range, ss, per, mode,
                                    page=back_page, capsule=cap_slug, img_size=img_size,
+                                   duration=duration,
                                    web_override=web_override, personalized=personalized)
             actions = [f'<a class="primary" href="{escape(back_url)}">Back to page {back_page}</a>']
             if capsule and mode == "web":
                 actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, personalized=personalized))}">Search all web</a>')
             if mode == "images" and img_size:
                 actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, web_override=web_override, personalized=personalized))}">All sizes</a>')
+            if mode == "videos" and duration:
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, web_override=web_override, personalized=personalized))}">Any length</a>')
             if time_range != "any":
-                actions.append(f'<a href="{escape(_search_url(q, engines_on, "any", ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">Any time</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, "any", ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized))}">Any time</a>')
             if all_engine_names - engines_on:
-                actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">All engines</a>')
+                actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized))}">All engines</a>')
             if blocked_count > 0 and personalized:
                 actions.append(f'<a href="{escape(unpers_url)}">Show unpersonalized</a>')
-            actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized) + "&nocache=1")}">Refresh results</a>')
+            actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized) + "&nocache=1")}">Refresh results</a>')
             in_cap = f' in <b>{escape(capsule.name)}</b>' if (capsule and mode == "web") else ""
             hint = (f"You are past page {total_pages} of {total_pages}."
                     if total_unique > 0 else "Try returning to page 1 or broadening your filters.")
@@ -2453,10 +2587,12 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             actions = []
             if mode == "images" and img_size:
                 actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, web_override=web_override, personalized=personalized))}">All sizes</a>')
+            if mode == "videos" and duration:
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, web_override=web_override, personalized=personalized))}">Any length</a>')
             if time_range != "any":
-                actions.append(f'<a href="{escape(_search_url(q, engines_on, "any", ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">Any time</a>')
+                actions.append(f'<a href="{escape(_search_url(q, engines_on, "any", ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized))}">Any time</a>')
             if all_engine_names - engines_on:
-                actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">All engines</a>')
+                actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized))}">All engines</a>')
             actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
             body_hits = (f'<div class="none"><p class="none-title">No {kind} for <b>{escape(q)}</b>.</p>'
                          f'<p class="none-hint">Try fewer words, a wider time range, or more engines.</p>'
@@ -2469,17 +2605,17 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
         if page > 1:
             prev_page = min(page - 1, total_pages)
             prev_link = (f'<a class="side" rel="prev" href="'
-                         f'{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=prev_page, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">← Previous</a>')
+                         f'{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=prev_page, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized))}">← Previous</a>')
         start_p = max(1, min(page, total_pages) - 2)
         end_p = min(total_pages, page + 2)
         for p in range(start_p, end_p + 1):
             if p == page:
                 nums.append(f'<span class="cur" aria-current="page">{p}</span>')
             else:
-                nums.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=p, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">{p}</a>')
+                nums.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=p, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized))}">{p}</a>')
         if page < total_pages:
             next_link = (f'<a class="side" rel="next" href="'
-                         f'{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=page + 1, capsule=cap_slug, img_size=img_size, web_override=web_override, personalized=personalized))}">Next →</a>')
+                         f'{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=page + 1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized))}">Next →</a>')
     pages = ([prev_link or '<span class="side gap"></span>'],
              [f'<span class="nums">{"".join(nums)}</span>',
               f'<span class="pos">page {page} / {total_pages}</span>'],
@@ -2523,6 +2659,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             if reduced and reduced != q:
                 rm_href = _search_url(reduced, engines_on, time_range, ss, per, mode,
                                       page=1, capsule=cap_slug, img_size=img_size,
+                                      duration=duration,
                                       web_override=web_override, personalized=personalized)
                 rm_html = f'<a class="oprm" href="{escape(rm_href)}" aria-label="Remove {escape(k)} filter" title="Remove filter">×</a>'
             chip_bits.append(f'<span class="opchip"><span>{escape(k)}:</span><b>{escape(v)}</b>{rm_html}</span>')
@@ -2586,13 +2723,13 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   {_BRAND}
   {_search_form(q, mode, suggest=suggest, capsule=cap_slug,
                 time_range=time_range, ss=ss, engines_on=engines_on,
-                per=per, img_size=img_size, personalized=personalized)}
+                per=per, img_size=img_size, duration=duration, personalized=personalized)}
   {_nav("/search", auth_enabled, prefs_href=prefs_href)}
 </div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized)}</div></header>"""
     h1_text = f"Search results for {q}" if q else "Search results"
     main_html = f"""  <h1 class="sr-only">{escape(h1_text)}</h1>
   {top_err}
-  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized))}
+  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized))}
   {ops_html}
 {status_html}
   {fail_box}
@@ -2841,7 +2978,7 @@ def stats_page(rows: list[dict], hours: int, labels: dict[str, str] | None = Non
         for item in monthly.get("engines") or []:
             eng_name = lbl_map.get(item["engine"], item["engine"])
             bk = item.get("by_kind") or {}
-            parts = [f"{bk[k]} {k}" for k in ("web", "news", "images", "suggest", "answer") if bk.get(k)]
+            parts = [f"{bk[k]} {k}" for k in ("web", "news", "images", "videos", "suggest", "answer") if bk.get(k)]
             breakdown = ", ".join(parts) or "—"
             cost_val = float(item.get("est_cost_usd") or 0.0)
             cost_prefix = "" if item.get("reported_cost") else "~"
