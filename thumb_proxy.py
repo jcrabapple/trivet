@@ -55,6 +55,7 @@ class DisallowedTarget(ProxyError):
 
 _CLIENT: httpx.AsyncClient | None = None
 _SEMS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_INFLIGHT: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int], asyncio.Task[tuple[bytes, str]]]]" = weakref.WeakKeyDictionary()
 _LRU: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
 _LRU_BYTES = 0
 
@@ -66,6 +67,15 @@ def _sem() -> asyncio.Semaphore:
         sem = asyncio.Semaphore(12)
         _SEMS[loop] = sem
     return sem
+
+
+def _inflight() -> dict[tuple[str, int], asyncio.Task[tuple[bytes, str]]]:
+    loop = asyncio.get_running_loop()
+    inflight = _INFLIGHT.get(loop)
+    if inflight is None:
+        inflight = {}
+        _INFLIGHT[loop] = inflight
+    return inflight
 
 
 class _PublicOnlyBackend:
@@ -111,6 +121,15 @@ class _PublicOnlyBackend:
 
     def __getattr__(self, name: str):
         return getattr(self._inner, name)
+
+
+def _uses_public_only_backend(http: httpx.AsyncClient) -> bool:
+    """True when `http` routes all requests through `_PublicOnlyBackend`."""
+    if getattr(http, "_mounts", None):
+        return False
+    transport = getattr(http, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    return isinstance(getattr(pool, "_network_backend", None), _PublicOnlyBackend)
 
 
 def _client() -> httpx.AsyncClient:
@@ -198,7 +217,12 @@ def is_public_ip(raw: str) -> bool:
     )
 
 
-async def _ensure_public_target(url: str) -> None:
+def _validate_target_url(url: str) -> tuple[str, int] | None:
+    """Validate URL syntax, port, and literal IPs without performing DNS I/O.
+
+    Returns `(host, port)` for hostnames that require DNS resolution, or `None`
+    for validated public IP literals.
+    """
     if not _valid_http_url(url):
         raise DisallowedTarget("invalid URL")
     parts = urlsplit(url)
@@ -212,11 +236,17 @@ async def _ensure_public_target(url: str) -> None:
     try:
         ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
-        pass
-    else:
-        if not is_public_ip(host):
-            raise DisallowedTarget("non-public IP literal")
+        return host, port
+    if not is_public_ip(host):
+        raise DisallowedTarget("non-public IP literal")
+    return None
+
+
+async def _ensure_public_target(url: str) -> None:
+    target = _validate_target_url(url)
+    if target is None:
         return
+    host, port = target
 
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(
@@ -279,19 +309,21 @@ def _cache_put(url: str, data: bytes, media_type: str) -> None:
         _LRU_BYTES -= len(evicted)
 
 
-async def fetch_thumbnail(
-    url: str, client: httpx.AsyncClient | None = None
+async def _fetch_uncached(
+    url: str, http: httpx.AsyncClient
 ) -> tuple[bytes, str]:
-    """Fetch, validate, and size-cap a remote thumbnail."""
-    cached = _cache_get(url)
-    if cached is not None:
-        return cached
-
-    http = client or _client()
+    use_backend_dns = _uses_public_only_backend(http)
     cur = url
     async with _sem():
+        cached = _cache_get(url)
+        if cached is not None:
+            return cached
+
         for _ in range(MAX_REDIRECTS + 1):
-            await _ensure_public_target(cur)
+            if use_backend_dns:
+                _validate_target_url(cur)
+            else:
+                await _ensure_public_target(cur)
             try:
                 async with http.stream(
                     "GET",
@@ -334,3 +366,30 @@ async def fetch_thumbnail(
             return body, media_type
 
     raise ProxyError("too many redirects")
+
+
+async def fetch_thumbnail(
+    url: str, client: httpx.AsyncClient | None = None
+) -> tuple[bytes, str]:
+    """Fetch, validate, and size-cap a remote thumbnail."""
+    cached = _cache_get(url)
+    if cached is not None:
+        return cached
+
+    http = client or _client()
+    inflight = _inflight()
+    key = (url, id(http))
+    task = inflight.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch_uncached(url, http))
+        inflight[key] = task
+
+        def _cleanup(done: asyncio.Task[tuple[bytes, str]]) -> None:
+            if inflight.get(key) is done:
+                inflight.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+
+    return await asyncio.shield(task)

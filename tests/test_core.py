@@ -635,6 +635,307 @@ def test_thumb_proxy_accepts_split_chunks_and_short_raster_bodies(env):
     asyncio.run(run())
 
 
+def test_thumb_proxy_public_only_backend_dns_dedup_keepalive_and_ssrf(env):
+    import asyncio
+    import socket
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 48
+
+    async def run():
+        seen_paths: list[str] = []
+
+        async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    req_line = line.decode("ascii", "replace").strip()
+                    if not req_line:
+                        break
+                    parts = req_line.split()
+                    path = parts[1] if len(parts) >= 2 else "/"
+                    while True:
+                        hdr = await reader.readline()
+                        if not hdr or hdr in (b"\r\n", b"\n"):
+                            break
+                    seen_paths.append(path)
+                    port = server.sockets[0].getsockname()[1]
+                    if path == "/redirect-literal":
+                        resp = (
+                            f"HTTP/1.1 302 Found\r\n"
+                            f"Location: http://127.0.0.1:{port}/secret.png\r\n"
+                            f"Content-Length: 0\r\n"
+                            f"Connection: keep-alive\r\n\r\n"
+                        ).encode("ascii")
+                    elif path == "/redirect-rebind":
+                        resp = (
+                            f"HTTP/1.1 302 Found\r\n"
+                            f"Location: http://rebind.public.test:{port}/secret.png\r\n"
+                            f"Content-Length: 0\r\n"
+                            f"Connection: keep-alive\r\n\r\n"
+                        ).encode("ascii")
+                    else:
+                        resp = (
+                            f"HTTP/1.1 200 OK\r\n"
+                            f"Content-Type: image/png\r\n"
+                            f"Content-Length: {len(png_bytes)}\r\n"
+                            f"Connection: keep-alive\r\n\r\n"
+                        ).encode("ascii") + png_bytes
+                    writer.write(resp)
+                    await writer.drain()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        client = tp._client()
+        assert tp._uses_public_only_backend(client)
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200))
+        )
+        mounted_client = httpx.AsyncClient(
+            transport=client._transport,
+            mounts={"http://": httpx.AsyncHTTPTransport()},
+        )
+        assert not tp._uses_public_only_backend(mock_client)
+        assert not tp._uses_public_only_backend(mounted_client)
+        await mock_client.aclose()
+        await mounted_client.aclose()
+
+        # Route the synthetic public IP 93.184.216.34 to our local loopback server
+        # inside the inner backend while leaving is_public_ip() completely unmodified.
+        backend = client._transport._pool._network_backend
+        real_inner = backend._inner
+
+        class _LoopbackRedirectInner:
+            async def connect_tcp(self, host, p, **kw):
+                target = "127.0.0.1" if host == "93.184.216.34" else host
+                return await real_inner.connect_tcp(target, p, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_inner, name)
+
+        backend._inner = _LoopbackRedirectInner()
+
+        loop = asyncio.get_running_loop()
+        orig_getaddrinfo = loop.getaddrinfo
+        dns_calls: list[str] = []
+
+        async def fake_getaddrinfo(host, p, *args, **kwargs):
+            dns_calls.append(host)
+            if host == "cdn.public.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            if host == "rebind.public.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
+            if host == "mixed.public.test":
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", p)),
+                ]
+            return await orig_getaddrinfo(host, p, *args, **kwargs)
+
+        loop.getaddrinfo = fake_getaddrinfo
+        try:
+            # 1. Cold fetch: exactly 1 DNS lookup (inside _PublicOnlyBackend, no duplicate pre-flight).
+            body1, mt1 = await tp.fetch_thumbnail(
+                f"http://cdn.public.test:{port}/thumb/1.png", client=client
+            )
+            assert body1 == png_bytes and mt1 == "image/png"
+            assert dns_calls == ["cdn.public.test"]
+
+            # 2. Warm keep-alive reuse for a different uncached URL on same host: 0 extra DNS lookups.
+            body2, mt2 = await tp.fetch_thumbnail(
+                f"http://cdn.public.test:{port}/thumb/2.png", client=client
+            )
+            assert body2 == png_bytes and mt2 == "image/png"
+            assert dns_calls == ["cdn.public.test"]
+
+            # 3. Direct DNS-rebinding / mixed-answer rejection inside _PublicOnlyBackend.
+            with pytest.raises(tp.DisallowedTarget):
+                await tp.fetch_thumbnail(
+                    f"http://rebind.public.test:{port}/secret.png", client=client
+                )
+            with pytest.raises(tp.DisallowedTarget):
+                await tp.fetch_thumbnail(
+                    f"http://mixed.public.test:{port}/secret.png", client=client
+                )
+
+            # 4. Redirect to literal loopback IP is blocked synchronously on hop 2.
+            with pytest.raises(tp.DisallowedTarget):
+                await tp.fetch_thumbnail(
+                    f"http://cdn.public.test:{port}/redirect-literal", client=client
+                )
+
+            # 5. Redirect to hostname resolving to loopback is blocked by _PublicOnlyBackend.
+            with pytest.raises(tp.DisallowedTarget):
+                await tp.fetch_thumbnail(
+                    f"http://cdn.public.test:{port}/redirect-rebind", client=client
+                )
+
+            assert "/secret.png" not in seen_paths
+        finally:
+            loop.getaddrinfo = orig_getaddrinfo
+            await client.aclose()
+            tp._CLIENT = None
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_thumb_proxy_coalesces_concurrent_misses_and_survives_cancellation(env):
+    import asyncio
+    import httpx
+
+    tp = _fresh("thumb_proxy")
+    tp._LRU.clear()
+    tp._LRU_BYTES = 0
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 48
+
+    async def run():
+        orig = tp._ensure_public_target
+
+        async def fake_check(u: str):
+            return
+
+        tp._ensure_public_target = fake_check
+        loop = asyncio.get_running_loop()
+        unhandled: list[dict] = []
+        orig_exc_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+        try:
+            # 1. 12 concurrent identical misses fire exactly 1 upstream GET.
+            gate = asyncio.Event()
+            started = asyncio.Event()
+            calls = 0
+
+            async def handler_coalesce(req: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                started.set()
+                await gate.wait()
+                return httpx.Response(200, headers={"Content-Type": "image/png"}, content=png_bytes)
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler_coalesce))
+            try:
+                url = "https://public.example/coalesce.png"
+                tasks = [asyncio.create_task(tp.fetch_thumbnail(url, client=client)) for _ in range(12)]
+                await started.wait()
+                gate.set()
+                results = await asyncio.gather(*tasks)
+                assert calls == 1
+                assert all(r == (png_bytes, "image/png") for r in results)
+                await asyncio.sleep(0)
+                assert not tp._inflight()
+            finally:
+                await client.aclose()
+
+            # 2. Cancelling one waiter does not abort other waiters.
+            gate2 = asyncio.Event()
+            started2 = asyncio.Event()
+            calls2 = 0
+
+            async def handler_cancel(req: httpx.Request) -> httpx.Response:
+                nonlocal calls2
+                calls2 += 1
+                started2.set()
+                await gate2.wait()
+                return httpx.Response(200, headers={"Content-Type": "image/png"}, content=png_bytes)
+
+            client2 = httpx.AsyncClient(transport=httpx.MockTransport(handler_cancel))
+            try:
+                url2 = "https://public.example/cancel-survivor.png"
+                t1 = asyncio.create_task(tp.fetch_thumbnail(url2, client=client2))
+                t2 = asyncio.create_task(tp.fetch_thumbnail(url2, client=client2))
+                t3 = asyncio.create_task(tp.fetch_thumbnail(url2, client=client2))
+                await started2.wait()
+                t1.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t1
+                gate2.set()
+                assert await t2 == (png_bytes, "image/png")
+                assert await t3 == (png_bytes, "image/png")
+                assert calls2 == 1
+                await asyncio.sleep(0)
+                assert not tp._inflight()
+            finally:
+                await client2.aclose()
+
+            # 3. Error propagation to all waiters, immediate cleanup, and retryability.
+            gate3 = asyncio.Event()
+            started3 = asyncio.Event()
+            calls3 = 0
+
+            async def handler_flaky(req: httpx.Request) -> httpx.Response:
+                nonlocal calls3
+                calls3 += 1
+                if calls3 == 1:
+                    started3.set()
+                    await gate3.wait()
+                    return httpx.Response(502, content=b"bad gateway")
+                return httpx.Response(200, headers={"Content-Type": "image/png"}, content=png_bytes)
+
+            client3 = httpx.AsyncClient(transport=httpx.MockTransport(handler_flaky))
+            try:
+                url3 = "https://public.example/flaky.png"
+                w = [asyncio.create_task(tp.fetch_thumbnail(url3, client=client3)) for _ in range(4)]
+                await started3.wait()
+                gate3.set()
+                outcomes = await asyncio.gather(*w, return_exceptions=True)
+                assert calls3 == 1
+                assert all(isinstance(o, tp.ProxyError) for o in outcomes)
+                await asyncio.sleep(0)
+                assert not tp._inflight()
+
+                # Subsequent retry succeeds cleanly.
+                assert await tp.fetch_thumbnail(url3, client=client3) == (png_bytes, "image/png")
+                assert calls3 == 2
+            finally:
+                await client3.aclose()
+
+            # 4. All waiters cancelling on a failing fetch leaves no unhandled task exception.
+            gate4 = asyncio.Event()
+            started4 = asyncio.Event()
+
+            async def handler_orphan_fail(req: httpx.Request) -> httpx.Response:
+                started4.set()
+                await gate4.wait()
+                return httpx.Response(500, content=b"error")
+
+            client4 = httpx.AsyncClient(transport=httpx.MockTransport(handler_orphan_fail))
+            try:
+                url4 = "https://public.example/orphan-fail.png"
+                o1 = asyncio.create_task(tp.fetch_thumbnail(url4, client=client4))
+                o2 = asyncio.create_task(tp.fetch_thumbnail(url4, client=client4))
+                await started4.wait()
+                o1.cancel()
+                o2.cancel()
+                await asyncio.gather(o1, o2, return_exceptions=True)
+                gate4.set()
+                # Let the orphaned background task finish and run its done callback.
+                for _ in range(5):
+                    await asyncio.sleep(0.01)
+                assert not tp._inflight()
+                assert not unhandled
+            finally:
+                await client4.aclose()
+        finally:
+            loop.set_exception_handler(orig_exc_handler)
+            tp._ensure_public_target = orig
+
+    asyncio.run(run())
+
+
 def test_image_merge_dedupes_on_image_url_and_upgrades_thumbnail(env):
     providers = _fresh("providers")
     merge_mod = _fresh("merge")
