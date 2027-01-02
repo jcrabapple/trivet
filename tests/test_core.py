@@ -5681,15 +5681,30 @@ def test_serp_keyboard_navigation_and_help_overlay(env):
     assert 'target="_blank"' in html
 
     # Help overlay markup (hidden by default for zero-JS baseline)
-    assert '<aside id="kb-help" class="kb-help" role="dialog" aria-label="Keyboard shortcuts" hidden>' in html
-    assert '<kbd class="kbd">j</kbd>' in html
-    assert '<kbd class="kbd">k</kbd>' in html
-    assert '<kbd class="kbd">Enter</kbd>' in html
-    assert '<kbd class="kbd">Shift</kbd>' in html
-    assert '<kbd class="kbd">t</kbd>' in html
-    assert '<kbd class="kbd">?</kbd>' in html
-    assert '<kbd class="kbd">Esc</kbd>' in html
+    assert '<aside id="kb-help" class="kb-help" role="dialog" aria-labelledby="kb-help-title" hidden>' in html
+    assert '<h3 id="kb-help-title">Shortcuts &amp; search operators</h3>' in html
+    assert '<h4 class="kb-help-sec first">Keyboard shortcuts</h4>' in html
+    assert '<h4 class="kb-help-sec">Search operators &amp; triggers</h4>' in html
+    for key in ("j", "↓", "k", "↑", "Enter", "Shift", "t", "o", "1", "2", "3", "4", "q", "←", "→", "/", "?", "Esc"):
+        assert f'<kbd class="kbd">{key}</kbd>' in html
+    for op in ("site:domain", "-site:domain", "&quot;exact phrase&quot;", "-term", "-&quot;phrase&quot;",
+               "after:YYYY-MM-DD", "before:YYYY-MM-DD", "!bang", "!quick", "query?"):
+        assert f'<code class="kb-op">{op}</code>' in html
     assert "Press Esc to close" in html
+
+    # Scrollable overlay CSS and toggle wiring in APP_JS
+    assert "max-height:calc(100vh - 40px);overflow-y:auto" in render.CSS
+    assert "const setKbHelp = (open, trigger = null, restoreFocus = true) =>" in render.APP_JS
+    assert "[data-kb-help-toggle]" in render.APP_JS
+    assert "aria-expanded" in render.APP_JS
+    assert "!kbHelp.contains(e.target)" in render.APP_JS
+
+    # Visible help triggers on results_page(), home(), and _nav()
+    assert 'data-kb-help-toggle aria-controls="kb-help" aria-expanded="false"' in html
+    nav_html = render._nav("/search")
+    assert 'class="kb-help-trigger nav-help" data-kb-help-toggle aria-controls="kb-help" aria-expanded="false"' in nav_html
+    home_html = render.home([BY_NAME["brave"]], [BY_NAME["brave"]])
+    assert 'class="kb-help-trigger" data-kb-help-toggle aria-controls="kb-help" aria-expanded="false"' in home_html
 
 
 def test_settings_delete_buttons_use_data_confirm_without_inline_onclick(env, monkeypatch):
@@ -6807,17 +6822,25 @@ def test_unified_keyboard_shortcuts_help_and_preferences(env, monkeypatch):
     client = _SyncASGIClient(app_mod.app)
     hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
 
-    # Both KB_HELP_HTML and /preferences must reflect all shortcuts from KB_SHORTCUTS / APP_JS.
+    # KB_HELP_HTML must reflect all active shortcuts and search operators,
+    # and /preferences points users to press ? or click Help instead of duplicating a partial list.
     prefs_res = client.get("/preferences", headers=hdrs)
     assert prefs_res.status_code == 200
     kb_ref_match = re.search(r'<p class="sub kb-ref">.*?</p>', prefs_res.text, re.DOTALL)
     assert kb_ref_match is not None
     kb_ref_html = kb_ref_match.group(0)
 
-    expected_keys = ("j", "↓", "k", "↑", "Enter", "Shift", "t", "o", "1", "2", "3", "4", "q", "/", "?", "Esc")
+    expected_keys = ("j", "↓", "k", "↑", "Enter", "Shift", "t", "o", "1", "2", "3", "4", "q", "←", "→", "/", "?", "Esc")
     for key in expected_keys:
         assert f'<kbd class="kbd">{key}</kbd>' in rd.KB_HELP_HTML
-        assert f'<kbd class="kbd">{key}</kbd>' in kb_ref_html
+
+    expected_ops = (
+        "site:domain", "-site:domain", "&quot;exact phrase&quot;",
+        "-term", "-&quot;phrase&quot;", "after:YYYY-MM-DD", "before:YYYY-MM-DD",
+        "!bang", "!quick", "query?",
+    )
+    for op in expected_ops:
+        assert f'<code class="kb-op">{op}</code>' in rd.KB_HELP_HTML
 
     # Enter is open result; Shift+Enter, t, and o are grouped together as open in new tab (not conflated with Enter).
     assert (
@@ -6830,13 +6853,16 @@ def test_unified_keyboard_shortcuts_help_and_preferences(env, monkeypatch):
         '<span>/</span><kbd class="kbd">t</kbd><span>/</span><kbd class="kbd">o</kbd></dd></div>'
         in rd.KB_HELP_HTML
     )
-    assert (
-        '<kbd class="kbd">Enter</kbd> open result · '
-        '<kbd class="kbd">Shift</kbd>+<kbd class="kbd">Enter</kbd>/<kbd class="kbd">t</kbd>/<kbd class="kbd">o</kbd> open in new tab'
-        in kb_ref_html
-    )
-    assert "Switch tabs" in rd.KB_HELP_HTML and "switch tabs" in kb_ref_html
-    assert "Quick answer" in rd.KB_HELP_HTML and "quick answer" in kb_ref_html
+    assert "Switch tabs" in rd.KB_HELP_HTML
+    assert "Quick answer" in rd.KB_HELP_HTML
+    assert "Lightbox nav" in rd.KB_HELP_HTML
+
+    # /preferences footnote directs users to ? or Help trigger and exposes data-kb-help-toggle.
+    assert '<kbd class="kbd">?</kbd>' in kb_ref_html
+    assert 'data-kb-help-toggle' in kb_ref_html
+    assert 'aria-controls="kb-help"' in kb_ref_html
+    assert "Help</button>" in kb_ref_html
+    assert "search operators" in kb_ref_html
 
 
 def test_settings_list_helper_semantic_markup_and_item_scoped_labels():

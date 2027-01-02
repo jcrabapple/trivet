@@ -122,7 +122,7 @@ header.top{border-bottom:1px solid var(--line);padding:14px 0}
 header.top.has-tabs{padding-bottom:0}
 header.top .inner{display:flex;gap:18px;align-items:center}
 header.top form.search{flex:1}
-header.top .nav{display:flex;gap:14px;font-size:13px;color:var(--muted);white-space:nowrap}
+header.top .nav{display:flex;align-items:center;gap:14px;font-size:13px;color:var(--muted);white-space:nowrap}
 header.top .nav a{color:var(--muted);text-decoration:none}
 header.top .nav a:hover{color:var(--fg);text-decoration:none}
 header.top .nav a.on{color:var(--accent);font-weight:600}
@@ -537,7 +537,7 @@ article.vres.kb-active{position:relative;z-index:1;background:color-mix(in srgb,
 .none-actions a.primary{background:var(--accent);border-color:var(--accent);
   color:var(--accent-fg);font-weight:600}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
-  color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
+  color:var(--muted);font-size:12.5px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 footer a{color:var(--muted);text-decoration:none}
 footer a:hover,footer a:focus-visible{text-decoration:underline}
 
@@ -600,6 +600,7 @@ footer a:hover,footer a:focus-visible{text-decoration:underline}
   .prefs button{width:100%;padding:14px 18px;font-size:15px;border-radius:10px}
   .prefs .sub{font-size:11.5px}
   footer{padding:14px 0 32px;gap:12px}
+  .kb-help{right:12px;left:12px;bottom:12px;width:auto;max-width:none;max-height:calc(100vh - 24px)}
 }
 @media (prefers-reduced-motion: no-preference){
   .strip{scroll-behavior:smooth}
@@ -618,17 +619,21 @@ footer a:hover,footer a:focus-visible{text-decoration:underline}
 .srow-title{display:inline;margin:0;font-size:inherit;font-weight:700;line-height:inherit}
 .kbd{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;
   padding:0 5px;margin-left:8px}
-.kb-help{position:fixed;right:20px;bottom:20px;z-index:90;width:328px;max-width:calc(100vw - 28px);
+.kb-help{position:fixed;right:20px;bottom:20px;z-index:90;width:360px;max-width:calc(100vw - 28px);
+  max-height:calc(100vh - 40px);overflow-y:auto;overscroll-behavior:contain;
   background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:12px;
   padding:14px 16px;box-shadow:0 12px 32px rgba(0,0,0,.18);font-size:12.5px;line-height:1.4}
 .kb-help[hidden]{display:none}
-.kb-help-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
-  padding-bottom:8px;margin-bottom:10px;border-bottom:1px solid var(--line)}
-.kb-help-head h3{margin:0;font-size:12.5px;font-weight:600;color:var(--fg)}
-.kb-help-close{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;
-  border:0;border-radius:5px;background:transparent;color:var(--muted);font-size:15px;line-height:1;cursor:pointer}
+.kb-help-head{position:sticky;top:-14px;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  background:var(--field);margin:-14px -16px 10px;padding:12px 16px 8px;border-bottom:1px solid var(--line)}
+.kb-help-head h3{margin:0;font-size:13px;font-weight:600;color:var(--fg)}
+.kb-help-close{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;
+  border:0;border-radius:5px;background:transparent;color:var(--muted);font-size:16px;line-height:1;cursor:pointer;flex:0 0 auto}
 .kb-help-close:hover{background:var(--chip);color:var(--fg)}
-.kb-help dl{margin:0;display:flex;flex-direction:column;gap:7px}
+.kb-help-sec{margin:12px 0 7px;padding-top:10px;border-top:1px solid var(--line);
+  font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.kb-help-sec.first{margin-top:0;padding-top:0;border-top:0}
+.kb-help dl{margin:0;display:flex;flex-direction:column;gap:6px}
 .kb-help .kb-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .kb-help dt{color:var(--muted);font-size:12px}
 .kb-help dd{margin:0;display:flex;align-items:center;gap:4px;color:var(--muted);font-size:11px;white-space:nowrap}
@@ -636,7 +641,25 @@ footer a:hover,footer a:focus-visible{text-decoration:underline}
   padding:0 6px;margin-left:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
   font-size:11px;font-weight:500;line-height:1;color:var(--fg);background:var(--chip);
   border:1px solid var(--line);border-bottom-width:2px;border-radius:5px}
-.kb-help-foot{margin:10px 0 0;padding-top:8px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
+.kb-help .kb-op{display:inline-flex;align-items:center;padding:2px 6px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:11px;line-height:1.2;color:var(--fg);background:var(--chip);
+  border:1px solid var(--line);border-radius:4px}
+.kb-help-foot{margin:12px 0 0;padding-top:8px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
+.kb-help-trigger{display:inline-flex;align-items:center;gap:5px;padding:0;border:0;
+  background:transparent;color:var(--muted);font:inherit;line-height:inherit;cursor:pointer}
+.kb-help-trigger:hover,.kb-help-trigger:focus-visible,.kb-help-trigger[aria-expanded="true"]{color:var(--fg)}
+.kb-help-trigger:hover{text-decoration:underline;text-underline-offset:2px}
+.kb-help-trigger .kb-key{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;
+  padding:0 4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:10px;line-height:1;color:var(--muted);background:var(--chip);
+  border:1px solid var(--line);border-radius:4px;text-decoration:none}
+.kb-help-trigger.nav-help{justify-content:center;width:24px;height:24px;border-radius:50%;
+  border:1px solid var(--line);font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:12px;font-weight:600;line-height:1;flex:0 0 auto}
+.kb-help-trigger.nav-help:hover,.kb-help-trigger.nav-help:focus-visible,
+.kb-help-trigger.nav-help[aria-expanded="true"]{
+  background:var(--chip);border-color:color-mix(in srgb,var(--fg) 24%,var(--line));text-decoration:none}
 @media (forced-colors: active){
   :root{--focus-ring:Highlight}
   a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,
@@ -911,7 +934,38 @@ const isEditable = (el) => {
 };
 const kbHelp = document.getElementById('kb-help');
 const kbHelpClose = document.getElementById('kb-help-close');
-if (kbHelpClose && kbHelp) kbHelpClose.addEventListener('click', () => { kbHelp.hidden = true; });
+let kbHelpReturnFocus = null;
+const setKbHelp = (open, trigger = null, restoreFocus = true) => {
+  if (!kbHelp) return;
+  const next = !!open;
+  if (next) {
+    if (trigger && typeof trigger.focus === 'function') kbHelpReturnFocus = trigger;
+    else if (document.activeElement && typeof document.activeElement.focus === 'function') kbHelpReturnFocus = document.activeElement;
+  }
+  kbHelp.hidden = !next;
+  document.querySelectorAll('[data-kb-help-toggle]').forEach(btn => {
+    btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+  });
+  if (!next) {
+    const target = kbHelpReturnFocus;
+    kbHelpReturnFocus = null;
+    if (restoreFocus && target && document.contains(target) && typeof target.focus === 'function') {
+      target.focus();
+    }
+  }
+};
+if (kbHelpClose && kbHelp) kbHelpClose.addEventListener('click', () => setKbHelp(false));
+document.addEventListener('click', e => {
+  const toggle = e.target.closest && e.target.closest('[data-kb-help-toggle]');
+  if (toggle) {
+    e.preventDefault();
+    setKbHelp(kbHelp ? kbHelp.hidden : false, toggle);
+    return;
+  }
+  if (kbHelp && !kbHelp.hidden && !kbHelp.contains(e.target)) {
+    setKbHelp(false, null, false);
+  }
+});
 const kbCardLink = (card) => card && (card.querySelector('h2 a') || card.querySelector('.ititle') || card.querySelector('.vtitle'));
 const clearKbActive = () => {
   const cur = document.querySelector('article.res.kb-active, figure.ires.kb-active, article.vres.kb-active');
@@ -938,7 +992,7 @@ addEventListener('keydown', e => {
       if (hadFocus) { const s = d.querySelector('summary'); if (s) s.focus(); }
     });
     if (closedMenu) return;
-    if (kbHelp && !kbHelp.hidden) { kbHelp.hidden = true; return; }
+    if (kbHelp && !kbHelp.hidden) { setKbHelp(false); return; }
     if (clearKbActive()) return;
     const i = document.querySelector('input[type=search]');
     if (i) i.blur();
@@ -949,7 +1003,7 @@ addEventListener('keydown', e => {
     const i = document.querySelector('input[type=search]');
     if (i) { e.preventDefault(); i.focus(); i.select(); }
   } else if (e.key === '?') {
-    if (kbHelp) { e.preventDefault(); kbHelp.hidden = !kbHelp.hidden; }
+    if (kbHelp) { e.preventDefault(); setKbHelp(kbHelp.hidden, active); }
   } else if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') {
     const cards = [...document.querySelectorAll('article.res, figure.ires, article.vres')];
     if (!cards.length) return;
@@ -1360,9 +1414,21 @@ KB_SHORTCUTS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
     ("Open in new tab", (("Shift", "Enter"), ("t",), ("o",))),
     ("Switch tabs", (("1",), ("2",), ("3",), ("4",))),
     ("Quick answer", (("q",),)),
+    ("Lightbox nav", (("←",), ("→",))),
     ("Focus search", (("/",),)),
-    ("Toggle shortcuts", (("?",),)),
+    ("Toggle help", (("?",),)),
     ("Close or clear", (("Esc",),)),
+)
+
+KB_OPERATORS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("Limit to site", ("site:domain",), "/"),
+    ("Exclude site", ("-site:domain",), "/"),
+    ("Exact phrase", ('"exact phrase"',), "/"),
+    ("Exclude term", ("-term", '-"phrase"'), "/"),
+    ("After date", ("after:YYYY-MM-DD",), "/"),
+    ("Before date", ("before:YYYY-MM-DD",), "/"),
+    ("Site bang", ("!bang",), "/"),
+    ("Quick answer", ("!quick", "query?"), "or"),
 )
 
 
@@ -1376,31 +1442,64 @@ def _format_kb_keys(groups: tuple[tuple[str, ...], ...], *, inline: bool = False
     return join_alt.join(rendered)
 
 
+def _format_kb_ops(tokens: tuple[str, ...], sep: str = "/") -> str:
+    rendered = [f'<code class="kb-op">{escape(tok)}</code>' for tok in tokens]
+    return f"<span>{escape(sep)}</span>".join(rendered)
+
+
+def _kb_help_trigger(*, compact: bool = False) -> str:
+    if compact:
+        return (
+            '<button type="button" class="kb-help-trigger nav-help" '
+            'data-kb-help-toggle aria-controls="kb-help" aria-expanded="false" '
+            'aria-label="Help: shortcuts and search operators" '
+            'title="Shortcuts &amp; search operators (?)">?</button>'
+        )
+    return (
+        '<button type="button" class="kb-help-trigger" '
+        'data-kb-help-toggle aria-controls="kb-help" aria-expanded="false" '
+        'aria-label="Help: shortcuts and search operators" '
+        'title="Shortcuts &amp; search operators (?)">'
+        '<span>Help</span><span class="kb-key" aria-hidden="true">?</span></button>'
+    )
+
+
 def _render_kb_help_html() -> str:
-    rows = "\n".join(
+    shortcut_rows = "\n".join(
         f'    <div class="kb-row"><dt>{escape(label)}</dt>'
         f'<dd>{_format_kb_keys(groups)}</dd></div>'
         for label, groups in KB_SHORTCUTS
     )
+    operator_rows = "\n".join(
+        f'    <div class="kb-row"><dt>{escape(label)}</dt>'
+        f'<dd>{_format_kb_ops(tokens, sep)}</dd></div>'
+        for label, tokens, sep in KB_OPERATORS
+    )
     return f"""
-<aside id="kb-help" class="kb-help" role="dialog" aria-label="Keyboard shortcuts" hidden>
+<aside id="kb-help" class="kb-help" role="dialog" aria-labelledby="kb-help-title" hidden>
   <div class="kb-help-head">
-    <h3>Keyboard shortcuts</h3>
-    <button type="button" id="kb-help-close" class="kb-help-close" aria-label="Close keyboard shortcuts">&times;</button>
+    <h3 id="kb-help-title">Shortcuts &amp; search operators</h3>
+    <button type="button" id="kb-help-close" class="kb-help-close" aria-label="Close help">&times;</button>
   </div>
+  <h4 class="kb-help-sec first">Keyboard shortcuts</h4>
   <dl>
-{rows}
+{shortcut_rows}
+  </dl>
+  <h4 class="kb-help-sec">Search operators &amp; triggers</h4>
+  <dl>
+{operator_rows}
   </dl>
   <p class="kb-help-foot">Press Esc to close</p>
 </aside>"""
 
 
 def _render_kb_inline_html() -> str:
-    items = " · ".join(
-        f'{_format_kb_keys(groups, inline=True)} {escape(label.lower())}'
-        for label, groups in KB_SHORTCUTS
+    return (
+        '<p class="sub kb-ref">Press <kbd class="kbd">?</kbd> or click '
+        '<button type="button" class="kb-help-trigger kb-ref-btn" '
+        'data-kb-help-toggle aria-controls="kb-help" aria-expanded="false">Help</button> '
+        'to view all keyboard shortcuts and search operators.</p>'
     )
-    return f'<p class="sub kb-ref">Keyboard shortcuts on results: {items}.</p>'
 
 
 KB_HELP_HTML = _render_kb_help_html()
@@ -1610,10 +1709,11 @@ def home(enabled: list[Spec], configured: list[Spec], theme: str = "",
   <div class="engines">{engines_block}</div>
   {setup_banner}
 </div>"""
-    footer = """<footer style="justify-content:center;border:0;margin-top:26px">
+    footer = f"""<footer style="justify-content:center;border:0;margin-top:26px">
   <a href="/settings/keys">API keys</a><a href="/preferences">Preferences</a>
   <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
   <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a><a href="/about">About</a>
+  {_kb_help_trigger()}
 </footer>"""
     return _page("trivet", main_html, footer=footer, theme=theme, include_suggest=suggest)
 
@@ -1660,6 +1760,7 @@ def _nav(current: str = "", auth_enabled: bool = False,
         links.append(f'<a{cur} href="{escape(target)}">{escape(label)}</a>')
     if auth_enabled:
         links.append('<a href="/logout">Log out</a>')
+    links.append(_kb_help_trigger(compact=True))
     return f'<nav class="nav" aria-label="Primary">{"".join(links)}</nav>'
 
 
@@ -3166,7 +3267,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   <span>RRF fusion</span><a href="/settings/keys">API keys</a>
   <a href="{escape(prefs_href)}">Preferences</a>
   <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
-  <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a></footer>"""
+  <a href="/settings/bangs">Bangs</a><a href="/stats">Engine stats</a>
+  {_kb_help_trigger()}</footer>"""
     title_prefix = f"{q} · {capsule.name}" if (q and capsule and mode == "web") else q
     return _page(f"{title_prefix} · trivet" if title_prefix else "trivet", main_html,
                  header=header, footer=footer, theme=theme,
@@ -3980,6 +4082,9 @@ def preferences(engines: list[Spec], engines_on: set[str], theme: str, ss: str,
 .restore-empty{margin:7px 0 0;font-size:12.5px;color:var(--muted)}
 .kb-ref{margin:6px 0 0;font-size:12px;line-height:1.7}
 .kb-ref .kbd{margin-left:0;padding:0 4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+.prefs button.kb-ref-btn{display:inline-flex;width:auto;padding:0;background:transparent;
+  color:var(--link);border-radius:4px;font:inherit;font-weight:500;
+  text-decoration:underline;text-underline-offset:2px}
 @media (max-width:520px){
   .restore-diff{grid-template-columns:1fr}
 }
