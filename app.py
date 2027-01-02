@@ -1072,7 +1072,7 @@ def _order_media(merged: list, reps: dict | None = None,
         s = h.score
         if act:
             s += _MEDIA_USER_DELTA.get(act, 0.0)
-        rep = reps.get(h.domain)
+        rep = reps.get(h.url) or reps.get(h.domain)
         if rep is not None and getattr(rep, "flagged", False):
             if not (act in ("pin", "raise") and getattr(rep, "source", "") == "list"):
                 s -= _MEDIA_REP_PENALTY.get(rep.category, 0.002)

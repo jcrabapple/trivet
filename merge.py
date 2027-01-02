@@ -8,6 +8,7 @@ question and rewards agreement across engines for free.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import hosts
@@ -22,7 +23,36 @@ TRACKING_EXACT = {
     "utm", "trk", "highlight", "noredirect", "no_redirect",
     "test_uuid", "test_variant",
 }
+GIT_REF_HOSTS = ("github.com", "gitlab.com", "codeberg.org", "bitbucket.org", "sr.ht")
+GIT_REF_PATH_MARKERS = ("/-/blob/", "/-/tree/", "/-/raw/", "/-/commits/", "/-/blame/")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
+
+_PCT_RE = re.compile(r"%([0-9a-fA-F]{2})")
+_UNRESERVED = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+)
+
+
+def _normalize_path_pct(path: str) -> str:
+    """Decode RFC 3986 unreserved percent-escapes and uppercase remaining hex digits."""
+    def _repl(m: re.Match[str]) -> str:
+        hex_digits = m.group(1)
+        ch = chr(int(hex_digits, 16))
+        if ch in _UNRESERVED:
+            return ch
+        return f"%{hex_digits.upper()}"
+
+    return _PCT_RE.sub(_repl, path)
+
+
+def _keep_git_ref(host: str, path: str) -> bool:
+    """Return True when a URL belongs to a Git host/path where ?ref= selects a revision."""
+    bare = host.split(":", 1)[0] if not host.startswith("[") else host
+    if any(bare == h or bare.endswith("." + h) for h in GIT_REF_HOSTS):
+        return True
+    if bare.startswith("gitlab."):
+        return True
+    return any(marker in path for marker in GIT_REF_PATH_MARKERS)
 
 
 def host_of(url: str) -> str:
@@ -43,16 +73,19 @@ def canonical_url(url: str) -> str:
     if port and DEFAULT_PORTS.get(parts.scheme.lower()) != str(port):
         host = f"{host}:{port}"
 
-    path = parts.path or "/"
-    if len(path) > 1 and path.endswith("/"):
-        path = path.rstrip("/")
+    path = _normalize_path_pct(parts.path or "/")
     if path.endswith("/index.html"):
         path = path[: -len("index.html")]
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/") or "/"
 
+    keep_ref = _keep_git_ref(host, path)
     kept = []
     for k, v in parse_qsl(parts.query, keep_blank_values=True):
         kl = k.lower()
-        if not kl or kl.startswith(":~:text") or kl in TRACKING_EXACT or kl.startswith(TRACKING_PREFIXES):
+        if not kl or kl.startswith(":~:text") or kl.startswith(TRACKING_PREFIXES):
+            continue
+        if kl in TRACKING_EXACT and not (kl == "ref" and keep_ref):
             continue
         kept.append((k, v))
     return urlunsplit(("https", host, path, urlencode(sorted(kept)), ""))

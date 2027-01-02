@@ -1992,6 +1992,47 @@ def test_canonical_url_strips_search_highlight_and_wrapper_params(env):
     assert merge_mod.canonical_url("https://youtube.com/watch?v=abc123") == "https://youtube.com/watch?v=abc123"
 
 
+def test_canonical_url_index_html_percent_encoding_and_git_ref(env):
+    merge_mod = _fresh("merge")
+
+    # /index.html is stripped before trimming trailing slashes; root "/" is preserved.
+    assert merge_mod.canonical_url("https://example.com/docs/index.html") == "https://example.com/docs"
+    assert merge_mod.canonical_url("https://example.com/docs/") == "https://example.com/docs"
+    assert merge_mod.canonical_url("https://example.com/docs") == "https://example.com/docs"
+    assert merge_mod.canonical_url("https://example.com/index.html") == "https://example.com/"
+    assert merge_mod.canonical_url("https://example.com/") == "https://example.com/"
+    assert merge_mod.canonical_url("https://example.com") == "https://example.com/"
+    assert merge_mod.canonical_url("https://example.com///") == "https://example.com/"
+
+    # RFC 3986 path percent-encoding normalization: unreserved decoded, reserved/other uppercased,
+    # and malformed escapes left intact without raising.
+    assert merge_mod.canonical_url("https://example.com/%7Ealice") == "https://example.com/~alice"
+    assert merge_mod.canonical_url("https://example.com/%7ealice") == "https://example.com/~alice"
+    assert merge_mod.canonical_url("https://example.com/~alice") == "https://example.com/~alice"
+    assert merge_mod.canonical_url("https://example.com/a%2bb") == "https://example.com/a%2Bb"
+    assert merge_mod.canonical_url("https://example.com/a%2Bb") == "https://example.com/a%2Bb"
+    assert merge_mod.canonical_url("https://example.com/a%2fb") == "https://example.com/a%2Fb"
+    assert merge_mod.canonical_url("https://example.com/%ZZ/100%/%2") == "https://example.com/%ZZ/100%/%2"
+
+    # Functional ?ref= is preserved on Git hosting platforms and GitLab-style code paths,
+    # while tracking ?ref= is still stripped on ordinary sites.
+    v1 = merge_mod.canonical_url("https://gitlab.com/group/proj/-/blob/main/app.py?ref=v1&utm_source=x")
+    v2 = merge_mod.canonical_url("https://gitlab.com/group/proj/-/blob/main/app.py?ref=v2")
+    assert v1 == "https://gitlab.com/group/proj/-/blob/main/app.py?ref=v1"
+    assert v2 == "https://gitlab.com/group/proj/-/blob/main/app.py?ref=v2"
+    assert v1 != v2
+    assert merge_mod.canonical_url("https://github.com/org/repo/blob/main/a.py?ref=tag1") == (
+        "https://github.com/org/repo/blob/main/a.py?ref=tag1")
+    assert merge_mod.canonical_url("https://codeberg.org/org/repo/src/branch/main?ref=v2") == (
+        "https://codeberg.org/org/repo/src/branch/main?ref=v2")
+    assert merge_mod.canonical_url("https://bitbucket.org/org/repo/src/main/?ref=v3") == (
+        "https://bitbucket.org/org/repo/src/main?ref=v3")
+    assert merge_mod.canonical_url("https://salsa.debian.org/team/pkg/-/tree/main?ref=debian") == (
+        "https://salsa.debian.org/team/pkg/-/tree/main?ref=debian")
+    assert merge_mod.canonical_url("https://example.com/article?ref=producthunt") == (
+        "https://example.com/article")
+
+
 def test_clean_strips_markdown_tables_but_keeps_title_pipes(env):
     providers = _fresh("providers")
     assert providers._clean("FastAPI | Docs") == "FastAPI | Docs"
@@ -2086,12 +2127,77 @@ def test_path_warez_heuristic_does_not_poison_host_cache(env):
     rep = _fresh("reputation")
     svc = rep.ReputationService()
 
-    first = asyncio.run(svc.check_many(["https://sharedhost.example/crack-download/tool"]))
-    assert first["sharedhost.example"].category == "suspicious"
+    bad = "https://sharedhost.example/crack-download/tool"
+    clean = "https://sharedhost.example/docs/getting-started"
+
+    first = asyncio.run(svc.check_many([bad]))
+    assert first[bad].category == "suspicious"
+    assert first["sharedhost.example"].category != "suspicious"
     assert svc._cached("sharedhost.example") is None
 
-    second = asyncio.run(svc.check_many(["https://sharedhost.example/docs/getting-started"]))
+    second = asyncio.run(svc.check_many([clean]))
     assert second["sharedhost.example"].category != "suspicious"
+    assert clean not in second
+
+
+def test_reputation_path_heuristic_scoped_per_url_and_order_independent(env, tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    rep = _fresh("reputation")
+    merge_mod = _fresh("merge")
+    ranking = _fresh("ranking")
+    app_mod = _fresh("app")
+    svc = rep.ReputationService()
+
+    bad_url = "https://github.com/user/crack-download/tool"
+    clean_url = "https://github.com/python/cpython"
+
+    for order in ([bad_url, clean_url], [clean_url, bad_url]):
+        reps = asyncio.run(svc.check_many(order))
+        assert reps[bad_url].category == "suspicious"
+        assert reps["github.com"].category != "suspicious"
+        assert clean_url not in reps
+
+        hits = [
+            merge_mod.MergedHit(
+                title="Python CPython Repository", url=clean_url,
+                snippet="The Python programming language source code.",
+                engines=["brave"], score=1 / 61, best_rank=1,
+                sources=[{"e": "brave", "r": 1}],
+            ),
+            merge_mod.MergedHit(
+                title="Python CPython Repository", url=bad_url,
+                snippet="The Python programming language source code.",
+                engines=["brave"], score=1 / 61, best_rank=1,
+                sources=[{"e": "brave", "r": 1}],
+            ),
+        ]
+        ranked = ranking.rank(hits, "python cpython", reputation=reps)
+        by_url = {r.hit.url: r for r in ranked}
+        assert by_url[bad_url].features.reputation == "suspicious"
+        assert by_url[clean_url].features.reputation != "suspicious"
+        assert by_url[clean_url].score > by_url[bad_url].score
+
+        media_ranked = app_mod._order_media(hits, reps)
+        media_by_url = {r.hit.url: r for r in media_ranked}
+        assert media_by_url[clean_url].score > media_by_url[bad_url].score
+
+    # Cached clean host still flags a matching path URL without poisoning the host.
+    svc._store([rep.Reputation("github.com", "none", "", "adguard")])
+    cached_reps = asyncio.run(svc.check_many([clean_url, bad_url]))
+    assert cached_reps["github.com"].category == "none"
+    assert cached_reps[bad_url].category == "suspicious"
+    assert clean_url not in cached_reps
+
+    # Explicit allow override in domains.json takes precedence over path heuristics.
+    override_path = tmp_path / "domains.json"
+    override_path.write_text(json.dumps({"allow": ["github.com"]}))
+    monkeypatch.setattr(rep, "OVERRIDE_FILE", str(override_path))
+    allowed_reps = asyncio.run(svc.check_many([bad_url, clean_url]))
+    assert allowed_reps["github.com"].category == "none"
+    assert allowed_reps["github.com"].source == "list"
+    assert bad_url not in allowed_reps
 
 
 def test_opensearch_suggestions_format_and_scoped_token(env, monkeypatch):
