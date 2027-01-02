@@ -7315,12 +7315,78 @@ def test_query_parser_verbatim_matching_and_cache_signature(env):
     op_plain = qp.parse("site:docs.python.org asyncio create_task")
     op_verb = qp.parse("site:docs.python.org asyncio create_task", verbatim=True)
     assert op_plain.cache_signature() == op_verb.cache_signature()
+    assert op_verb.text_query == "asyncio create_task"
+    assert op_verb.clean_query == "asyncio create_task"
     assert qp.matches_hit(op_verb, "docs.python.org", "https://docs.python.org/task",
                           title="asyncio create_task", snippet="docs") is True
     assert qp.matches_hit(op_verb, "other.org", "https://other.org/task",
                           title="asyncio create_task", snippet="docs") is False
     assert qp.matches_hit(op_verb, "docs.python.org", "https://docs.python.org/task",
                           title="asyncio", snippet="create_task separately") is False
+
+    # Operator-only queries keep clean_query fallback for upstream dispatch, leave text_query empty,
+    # and enforce operators without failing literal substring matching under verbatim=True.
+    from datetime import datetime, timezone
+    ref_now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+    operator_only_cases = [
+        (
+            "site:archlinux.org",
+            dict(host="archlinux.org", url="https://archlinux.org/packages/",
+                 title="Arch Linux Packages", snippet="Package database", published="2026-05-01"),
+            dict(host="example.org", url="https://example.org/packages/",
+                 title="Other Packages", snippet="Package database", published="2026-05-01"),
+        ),
+        (
+            "-site:spam.example",
+            dict(host="archlinux.org", url="https://archlinux.org/news/",
+                 title="Arch News", snippet="Latest updates", published="2026-05-01"),
+            dict(host="spam.example", url="https://spam.example/news/",
+                 title="Spam News", snippet="Latest updates", published="2026-05-01"),
+        ),
+        (
+            "after:2025-01-01",
+            dict(host="archlinux.org", url="https://archlinux.org/news/",
+                 title="Arch News", snippet="Recent release", published="2026-05-01"),
+            dict(host="archlinux.org", url="https://archlinux.org/old/",
+                 title="Arch News", snippet="Old release", published="2024-06-01"),
+        ),
+        (
+            "before:2025-12-31",
+            dict(host="archlinux.org", url="https://archlinux.org/old/",
+                 title="Arch News", snippet="Archive", published="2025-06-01"),
+            dict(host="archlinux.org", url="https://archlinux.org/new/",
+                 title="Arch News", snippet="New", published="2026-05-01"),
+        ),
+        (
+            "-systemd",
+            dict(host="archlinux.org", url="https://archlinux.org/init/",
+                 title="OpenRC Guide", snippet="Alternative init system", published="2026-05-01"),
+            dict(host="archlinux.org", url="https://archlinux.org/systemd/",
+                 title="Systemd Guide", snippet="Managing systemd units", published="2026-05-01"),
+        ),
+        (
+            '-"hello world"',
+            dict(host="archlinux.org", url="https://archlinux.org/intro/",
+                 title="Intro", snippet="Getting started guide", published="2026-05-01"),
+            dict(host="archlinux.org", url="https://archlinux.org/hw/",
+                 title="Hello World", snippet="Example", published="2026-05-01"),
+        ),
+        (
+            "site:archlinux.org after:2025-01-01",
+            dict(host="archlinux.org", url="https://archlinux.org/news/2026/",
+                 title="Arch Linux 2026", snippet="Release notes", published="2026-05-01"),
+            dict(host="archlinux.org", url="https://archlinux.org/news/2024/",
+                 title="Arch Linux 2024", snippet="Old release", published="2024-05-01"),
+        ),
+    ]
+    for raw_q, good_hit, bad_hit in operator_only_cases:
+        p_plain = qp.parse(raw_q, verbatim=False)
+        p_verb = qp.parse(raw_q, verbatim=True)
+        assert p_verb.text_query == "", f"Expected empty text_query for {raw_q}"
+        assert p_verb.clean_query == raw_q, f"Expected clean_query fallback preserved for {raw_q}"
+        assert p_plain.cache_signature() == p_verb.cache_signature()
+        assert qp.matches_hit(p_verb, **good_hit, now=ref_now) is True, f"Expected match for {raw_q}"
+        assert qp.matches_hit(p_verb, **bad_hit, now=ref_now) is False, f"Expected rejection for {raw_q}"
 
 
 def test_recency_and_website_order_web_and_news_with_pins_and_no_diversify(env):
@@ -7522,14 +7588,112 @@ def test_order_and_verbatim_cache_reuse_api_and_serp_ui(env, monkeypatch):
     assert '<span class="fdd-lbl">Order</span>' not in img_resp.text
     assert 'class="verb-form"' not in img_resp.text
 
-    # 6. Verbatim zero-match empty state offers Turn off Verbatim and quoted upstream retry
+    # 6. Verbatim zero-match empty state offers Turn off Verbatim and plain-language retry
     r_empty = client.get("/search?q=unmatched_exact_phrase_xyz&engines=brave&verbatim=1", headers=hdrs)
     assert r_empty.status_code == 200
     empty_html = r_empty.text
     assert "No verbatim results for <b>unmatched_exact_phrase_xyz</b>." in empty_html
+    assert "No returned results contained the exact phrase." in empty_html
     assert "Turn off Verbatim" in empty_html
-    assert 'Search &ldquo;unmatched_exact_phrase_xyz&rdquo; upstream' in empty_html
+    assert 'Search engines for &ldquo;unmatched_exact_phrase_xyz&rdquo;' in empty_html
     assert "q=%22unmatched_exact_phrase_xyz%22" in empty_html
+    assert "cached candidates" not in empty_html.lower()
+    assert "upstream" not in empty_html.lower()
+
+    # 7. Verbatim zero-match empty state with nocache=1 and mixed operator+keyword query
+    r_mixed_empty = client.get(
+        "/search?q=site:archlinux.org+pacman-missing-flag&engines=brave&verbatim=1&nocache=1",
+        headers=hdrs,
+    )
+    assert r_mixed_empty.status_code == 200
+    mixed_html = r_mixed_empty.text
+    assert "No verbatim results for <b>site:archlinux.org pacman-missing-flag</b>." in mixed_html
+    assert "No returned results contained the exact phrase." in mixed_html
+    assert "Turn off Verbatim" in mixed_html
+    assert 'Search engines for &ldquo;pacman-missing-flag&rdquo;' in mixed_html
+    assert "cached candidates" not in mixed_html.lower()
+    assert "upstream" not in mixed_html.lower()
+
+    # 8. _quote_query never duplicates parsed operators and returns empty tuple for operator-only queries
+    qp_mod = _fresh("query_parser")
+    assert render._quote_query("site:archlinux.org", qp_mod.parse("site:archlinux.org", verbatim=True)) == ("", "")
+    assert render._quote_query(
+        "site:archlinux.org after:2025-01-01",
+        qp_mod.parse("site:archlinux.org after:2025-01-01", verbatim=True),
+    ) == ("", "")
+    assert render._quote_query(
+        "site:archlinux.org pacman-missing-flag",
+        qp_mod.parse("site:archlinux.org pacman-missing-flag", verbatim=True),
+    ) == ('"pacman-missing-flag" site:archlinux.org', "pacman-missing-flag")
+
+    # 9. Operator-only Verbatim empty state omits the quoted-phrase retry button
+    op_only_parsed = qp_mod.parse("site:archlinux.org", verbatim=True)
+    op_empty_html = render.results_page(
+        q="site:archlinux.org", hits=[], page=1, per=10, total_unique=0, elapsed=0.12,
+        results=[providers.EngineResult("brave", True, ms=20)],
+        engines_on={"brave"}, all_engines=[providers.BY_NAME["brave"]],
+        time_range="any", ss="moderate", parsed_query=op_only_parsed, verbatim=True,
+    )
+    assert "No verbatim results for <b>site:archlinux.org</b>." in op_empty_html
+    assert "No returned results contained the exact phrase." in op_empty_html
+    assert "Turn off Verbatim" in op_empty_html
+    assert "Search engines for" not in op_empty_html
+    assert "cached candidates" not in op_empty_html.lower()
+    assert "upstream" not in op_empty_html.lower()
+
+
+def test_operator_only_verbatim_returns_hits_across_web_news_video_and_api(env, monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY", "test-key")
+    app = _fresh("app")
+    providers = _fresh("providers")
+    auth_mod = _fresh("auth")
+    token = auth_mod.issue_token("admin")
+    hdrs = {"Cookie": f"{auth_mod.COOKIE_NAME}={token}"}
+
+    async def fake_run_engine(client, spec, query, count, env_map, timeout, opts=None, mode="web", bypass_breaker=False):
+        if mode == "news":
+            items = [
+                providers.Hit(
+                    title="Arch Linux News Update",
+                    url="https://archlinux.org/news/update/",
+                    snippet="Latest distribution news.",
+                    engine=spec.name, rank=1, published="2026-05-01T12:00:00Z",
+                ),
+            ]
+        elif mode == "videos":
+            items = [
+                providers.Hit(
+                    title="Arch Linux Install Walkthrough",
+                    url="https://archlinux.org/videos/install/",
+                    snippet="Step-by-step video guide.",
+                    engine=spec.name, rank=1, duration="10:00", published="2026-05-01T12:00:00Z",
+                ),
+            ]
+        else:
+            items = [
+                providers.Hit(
+                    title="Arch Linux Home",
+                    url="https://archlinux.org/",
+                    snippet="A simple, lightweight Linux distribution.",
+                    engine=spec.name, rank=1, published="2026-05-01T12:00:00Z",
+                ),
+            ]
+        return providers.EngineResult(spec.name, True, items, ms=12)
+
+    monkeypatch.setattr(app, "run_engine", fake_run_engine)
+    client = _SyncASGIClient(app.app)
+
+    for tab in ("web", "news", "videos"):
+        r_api = client.get(f"/api/search?q=site:archlinux.org&tab={tab}&engines=brave&verbatim=1", headers=hdrs)
+        assert r_api.status_code == 200
+        payload = r_api.json()
+        assert payload["verbatim"] is True
+        assert len(payload["results"]) == 1, f"Expected 1 result for tab={tab}"
+        assert payload["results"][0]["url"].startswith("https://archlinux.org/")
+
+        r_html = client.get(f"/search?q=site:archlinux.org&tab={tab}&engines=brave&verbatim=1", headers=hdrs)
+        assert r_html.status_code == 200
+        assert "No verbatim" not in r_html.text
 
 
 def test_search_rss_and_csv_serializers():

@@ -41,6 +41,7 @@ class ParsedQuery:
     after: str = ""            # YYYY-MM-DD
     before: str = ""           # YYYY-MM-DD
     verbatim: bool = False
+    text_query: str = ""
 
     @property
     def has_operators(self) -> bool:
@@ -150,7 +151,7 @@ def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
     """Parse site:, -site:, after:, before:, -term, and quoted exact phrases out of a query."""
     raw = (raw_query or "").strip()
     if not raw:
-        return ParsedQuery(raw="", clean_query="", verbatim=verbatim)
+        return ParsedQuery(raw="", clean_query="", verbatim=verbatim, text_query="")
 
     inc: list[str] = []
     inc_paths: list[tuple[str, str]] = []
@@ -211,7 +212,8 @@ def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
     if after and before and after > before:
         after, before = before, after
 
-    clean = " ".join(kept_tokens).strip()
+    text_query = " ".join(kept_tokens).strip()
+    clean = text_query
     if not clean:
         # e.g. user searched only "site:archlinux.org"
         clean = raw
@@ -227,6 +229,7 @@ def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
         after=after,
         before=before,
         verbatim=verbatim,
+        text_query=text_query,
     )
 
 
@@ -264,7 +267,7 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
             if phrase.lower() not in haystack:
                 return False
     if parsed.verbatim:
-        needle = " ".join(parsed.clean_query.replace('"', " ").split()).lower()
+        needle = " ".join(parsed.text_query.replace('"', " ").split()).lower()
         if needle and not any(
             needle in " ".join(field.lower().split())
             for field in (title, snippet, url)
