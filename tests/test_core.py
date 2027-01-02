@@ -7844,3 +7844,228 @@ def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
     open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
     assert open_rss and "token=" not in open_rss.group(1)
 
+
+# ------------------------------------ intent, freshness, date, and SEO gates
+def test_tech_recency_prefers_fresh_over_stale_and_demotes_redated_listicle(env):
+    from datetime import datetime, timedelta, timezone
+
+    merge_mod = _fresh("merge")
+    ranking = _fresh("ranking")
+
+    now = datetime.now(timezone.utc)
+    fresh_pub = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_pub = (now - timedelta(days=519)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    fresh_hit = merge_mod.MergedHit(
+        title="Rust Changelog - Latest Release Notes",
+        url="https://blog.rust-lang.org/releases/latest-changelog",
+        snippet="Latest Rust changelog covering compiler improvements and stabilized APIs.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published=fresh_pub,
+        sources=[{"e": "brave", "r": 1}],
+    )
+    stale_hit = merge_mod.MergedHit(
+        title="Rust Changelog - Latest Release Notes",
+        url="https://blog.rust-lang.org/releases/older-changelog",
+        snippet="Latest Rust changelog covering compiler improvements and stabilized APIs.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published=stale_pub,
+        sources=[{"e": "brave", "r": 1}],
+    )
+    ranked = ranking.rank([stale_hit, fresh_hit], "latest rust changelog", diversify_results=False)
+    assert ranked[0].hit.url == fresh_hit.url
+    assert ranked[0].score > ranked[1].score
+    assert ranked[0].features.intent == "tech_recency"
+
+    # Re-dated SEO listicle on a tech choice query still loses to an established reviewer.
+    reputable = merge_mod.MergedHit(
+        title="Best Android Browsers Tested",
+        url="https://zdnet.com/article/best-android-browser",
+        snippet="We tested the leading Android browsers for speed, privacy, and extensions.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published=(now - timedelta(days=180)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        sources=[{"e": "brave", "r": 1}],
+    )
+    redated_farm = merge_mod.MergedHit(
+        title="Top 10 Best Android Browsers 2026 Reviewed",
+        url="https://randomtechfarm.example/blog/2026/top-10-best-android-browsers-2026",
+        snippet="We may earn affiliate commission on our expert tested picks.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        sources=[{"e": "brave", "r": 1}],
+    )
+    choice_ranked = ranking.rank([redated_farm, reputable], "best android browser", diversify_results=False)
+    assert choice_ranked[0].hit.url == reputable.url
+    assert choice_ranked[0].score > choice_ranked[1].score
+
+
+def test_intent_place_phrases_and_choice_system_top_queries(env):
+    merge_mod = _fresh("merge")
+    ranking = _fresh("ranking")
+
+    # Proper-noun place phrases starting with "new" must not trigger recency intent.
+    for place_q in (
+        "new york weather",
+        "New York restaurants",
+        "new zealand travel",
+        "new jersey dmv",
+        "new mexico national parks",
+        "new orleans jazz",
+        "new england autumn",
+        "new delhi airport",
+    ):
+        assert ranking.detect_intent(place_q) == "general", place_q
+
+    # Explicit recency terms alongside place names or non-place "new" still trigger recency.
+    assert ranking.detect_intent("new york news") == "recency"
+    assert ranking.detect_intent("new york weather today") == "recency"
+    assert ranking.detect_intent("new rust features") == "tech_recency"
+
+    # Command/system uses of "top" must not trigger choice mode or encyclopedia demotion.
+    for sys_q in (
+        "linux top command",
+        "unix top command",
+        "man top",
+        "top process monitor",
+        "linux top htop",
+    ):
+        assert ranking.is_choice_query(sys_q) is False, sys_q
+
+    # Genuine comparison/choice queries remain choice queries and still demote encyclopedias.
+    for choice_q in (
+        "best linux browser",
+        "top 10 laptops",
+        "top 5 linux commands",
+        "top vs htop",
+        "top coffee makers",
+        "Android Web browsers",
+    ):
+        assert ranking.is_choice_query(choice_q) is True, choice_q
+
+    wiki_top = merge_mod.MergedHit(
+        title="top (software) - Wikipedia",
+        url="https://en.wikipedia.org/wiki/Top_(software)",
+        snippet="top is a task manager program found in many Unix-like operating systems.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        sources=[{"e": "brave", "r": 1}],
+    )
+    ranked_sys = ranking.rank([wiki_top], "linux top command")
+    assert ranked_sys[0].features.domain > 0.0
+
+    wiki_browser = merge_mod.MergedHit(
+        title="Web browser - Wikipedia",
+        url="https://en.wikipedia.org/wiki/Web_browser",
+        snippet="A web browser is an application for accessing websites.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        sources=[{"e": "brave", "r": 1}],
+    )
+    ranked_choice = ranking.rank([wiki_browser], "best linux browser")
+    assert ranked_choice[0].features.domain < 0.0
+
+
+def test_url_path_year_calendar_subtraction_and_nontech_recency_staleness(env, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    merge_mod = _fresh("merge")
+    ranking = _fresh("ranking")
+
+    now = datetime.now(timezone.utc)
+    old_year = now.year - 2
+
+    # 1. Fresh hit (published_days=0) with an older year in its URL path gets zero title_year_old penalty,
+    # whereas an undated hit with the same old URL path still gets title_year_old.
+    fresh_with_old_path = merge_mod.MergedHit(
+        title="Mechanical Keyboards Guide",
+        url=f"https://example.org/{old_year}/05/mechanical-keyboards-guide",
+        snippet="Hands-on testing of mechanical keyboards with hot-swappable switches.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        sources=[{"e": "brave", "r": 1}],
+    )
+    undated_with_old_path = merge_mod.MergedHit(
+        title="Mechanical Keyboards Guide",
+        url=f"https://example.org/{old_year}/05/mechanical-keyboards-guide",
+        snippet="Hands-on testing of mechanical keyboards with hot-swappable switches.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published=None,
+        sources=[{"e": "brave", "r": 1}],
+    )
+    ranked_fresh = ranking.rank([fresh_with_old_path], "best mechanical keyboard")
+    assert ranked_fresh[0].features.published_days == 0
+    assert ranked_fresh[0].features.penalties == 0.0
+    ranked_undated = ranking.rank([undated_with_old_path], "best mechanical keyboard")
+    assert ranked_undated[0].features.penalties == ranking.DEFAULT_CONFIG["penalties"]["title_year_old"]
+
+    # 2. Calendar date subtraction computes publication year accurately across year boundaries.
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2027, 1, 1, 12, 0, 0, tzinfo=tz or timezone.utc)
+
+    monkeypatch.setattr(ranking, "datetime", _FixedDatetime)
+    # 2025-12-30 is 367 days before 2027-01-01: days // 365 gives 2027 - 1 = 2026 (wrong),
+    # whereas calendar subtraction gives pub_year = 2025 < 2027 - 1 = 2026 (triggers stale_for_year).
+    boundary_hit = merge_mod.MergedHit(
+        title="Tax Brackets Overview",
+        url="https://example.org/tax-brackets",
+        snippet="Federal income tax brackets and standard deduction thresholds explained clearly.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published="2025-12-30",
+        sources=[{"e": "brave", "r": 1}],
+    )
+    ranked_boundary = ranking.rank([boundary_hit], "tax brackets 2027")
+    assert ranked_boundary[0].features.penalties >= ranking.DEFAULT_CONFIG["penalties"]["stale_for_year"]
+
+    # 3. Non-tech recency queries apply staleness penalties to old pages, while general queries do not.
+    old_nontech = merge_mod.MergedHit(
+        title="Current Mortgage Rates Guide",
+        url="https://example.org/mortgage-rates",
+        snippet="Overview of 30-year fixed and 15-year mortgage interest rates for homebuyers.",
+        engines=["brave"], score=1 / 61, best_rank=1,
+        published=(datetime(2027, 1, 1, 12, 0, 0, tzinfo=timezone.utc) - timedelta(days=600)).strftime("%Y-%m-%d"),
+        sources=[{"e": "brave", "r": 1}],
+    )
+    ranked_recency = ranking.rank([old_nontech], "latest mortgage rates")
+    assert ranked_recency[0].features.intent == "recency"
+    assert ranked_recency[0].features.penalties >= ranking.DEFAULT_CONFIG["penalties"]["tech_stale_18m"]
+
+    ranked_general = ranking.rank([old_nontech], "mortgage rates explained")
+    assert ranked_general[0].features.intent == "general"
+    assert ranked_general[0].features.penalties == 0.0
+
+
+def test_dated_non_listicle_blog_post_receives_zero_seo_penalty(env):
+    qual = _fresh("quality")
+
+    # Ordinary dated blog post with a year in the title and multi-segment blog URL -> zero penalty.
+    blog = qual.seo_penalty(
+        "Building a Metasearch Engine in 2026",
+        "https://indiedev.example/blog/2026/04/building-a-metasearch-engine-in-2026",
+        "Notes on ranking signals, caching, and latency budgets from a weekend project.",
+        publisher_trust=0.35,
+    )
+    assert blog.listicle == 0.0
+    assert blog.structure == 0.0
+    assert blog.penalty == 0.0
+
+    # Genuine listicle with a year in the title is still penalized.
+    listicle = qual.seo_penalty(
+        "Top 10 Best VPNs in 2026 Reviewed",
+        "https://vpnfarm.example/blog/2026/04/top-10-best-vpns-in-2026",
+        "We may earn affiliate commission on our expert tested picks.",
+        publisher_trust=0.35,
+    )
+    assert listicle.listicle >= 0.75
+    assert listicle.penalty > 0.3
+
+    # Generic dated title backed by a listicle URL slug is still caught by SLUG_LISTICLE_RE.
+    slug_listicle = qual.seo_penalty(
+        "Web Browsers for Android 2026",
+        "https://browserfarm.example/blogs/best-android-browsers-2026/",
+        "Compare mobile browsers for Android phones.",
+        publisher_trust=0.35,
+    )
+    assert slug_listicle.listicle >= 0.5
+    assert slug_listicle.penalty > 0.2
+
+
