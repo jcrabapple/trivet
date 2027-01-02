@@ -454,15 +454,126 @@ def test_video_domain_rules_apply(env, monkeypatch):
 
 
 def test_videos_empty_state_when_no_video_engines_configured(env):
-    # Configure a web-only engine (Exa) so web works, but no video-capable engines exist
-    env.setenv("EXA_API_KEY", "exa-key")
+    # Default Firecrawl-only setup: Web, Images, and News work, but zero video engines exist.
     app_mod = _fresh_app()
     client = _SyncASGIClient(app_mod.app)
 
-    r = client.get("/search?q=rust+async&tab=videos")
+    r = client.get("/search?q=python&tab=videos")
     assert r.status_code == 200
-    assert "No video-capable engines are configured." in r.text
-    assert 'href="/settings/keys"' in r.text
+    html = r.text
+
+    # Dedicated setup card names video-capable engines dynamically from SPECS.
+    assert '<section class="setup-card" aria-labelledby="setup-heading">' in html
+    assert "Video search needs an API key" in html
+    assert "Your current setup covers Web, Images, and News." in html
+    assert "Brave" in html and "BRAVE_API_KEY" in html
+    assert "Google (Serper)" in html and "SERPER_API_KEY" in html
+    assert 'href="/settings/keys?capability=videos">Configure video API keys</a>' in html
+    assert 'href="/search?q=python">Search Web instead</a>' in html
+
+    # Dead filters, exports, refresh, diagnostics, and pagination are suppressed.
+    assert 'class="filters"' not in html
+    assert 'class="fdd' not in html
+    assert 'class="exports"' not in html
+    assert 'title="Export as RSS"' not in html
+    assert 'class="refresh"' not in html
+    assert 'class="diag"' not in html
+    assert "all 0 engines answered" not in html
+    assert '<nav class="pages"' not in html
+    assert "page 1 / 1" not in html
+
+    # Footer clarifies tab-scoped vs total configured engines with singular/plural grammar.
+    assert "0 video engines · 1 engine total" in html
+
+    # Adding a non-video engine updates total count with plural grammar.
+    env.setenv("EXA_API_KEY", "exa-key")
+    app_mod = _fresh_app()
+    client = _SyncASGIClient(app_mod.app)
+    r2 = client.get("/search?q=rust+async&tab=videos")
+    assert r2.status_code == 200
+    assert "0 video engines · 2 engines total" in r2.text
+    assert 'href="/search?q=rust+async">Search Web instead</a>' in r2.text
+
+
+def test_settings_keys_capability_tags_and_filtering(env):
+    app_mod = _fresh_app()
+    client = _SyncASGIClient(app_mod.app)
+
+    # Unfiltered /settings/keys shows all engines with capability tags.
+    r_all = client.get("/settings/keys")
+    assert r_all.status_code == 200
+    all_html = r_all.text
+    assert 'aria-label="Filter engines by capability"' in all_html
+    assert 'href="/settings/keys?capability=videos">Videos</a>' in all_html
+    assert 'class="kcaps"' in all_html
+    for label in ("Web", "Images", "News", "Videos"):
+        assert f'<span class="kcap">{label}</span>' in all_html
+    assert "Keenable" in all_html
+    assert "Firecrawl" in all_html
+    assert "Brave" in all_html
+    assert "Google (Serper)" in all_html
+
+    # Capability-filtered /settings/keys?capability=videos surfaces only video-capable engines.
+    r_vid = client.get("/settings/keys?capability=videos")
+    assert r_vid.status_code == 200
+    vid_html = r_vid.text
+    assert '<h2 class="srow-title">Brave</h2>' in vid_html
+    assert '<h2 class="srow-title">Google (Serper)</h2>' in vid_html
+    assert '<h2 class="srow-title">Firecrawl</h2>' not in vid_html
+    assert '<h2 class="srow-title">Keenable</h2>' not in vid_html
+    assert '<span class="kcap is-match">Videos</span>' in vid_html
+    assert 'Showing 2 of 10 engines supporting <b>Videos</b>.' in vid_html
+    assert 'href="/settings/keys">Show all engines</a>' in vid_html
+    assert 'name="capability" value="videos"' in vid_html
+
+    # Unknown capability parameter falls back safely to unfiltered view.
+    r_bad = client.get("/settings/keys?capability=bogus")
+    assert r_bad.status_code == 200
+    assert '<h2 class="srow-title">Keenable</h2>' in r_bad.text
+    assert "Show all engines" not in r_bad.text
+
+
+def test_zero_result_videos_with_configured_engine_hides_empty_pagination(env, monkeypatch):
+    env.setenv("BRAVE_API_KEY", "b-key")
+    app_mod = _fresh_app()
+    providers = sys.modules["providers"]
+
+    async def fake_run_engine(client, spec, query, limit, env_map, timeout, opts,
+                              mode="web", bypass_breaker=False):
+        return providers.EngineResult(name=spec.name, ok=True, ms=42, hits=[])
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run_engine)
+    client = _SyncASGIClient(app_mod.app)
+
+    r = client.get("/search?q=zzzznonexistent&tab=videos")
+    assert r.status_code == 200
+    html = r.text
+    # Filters, exports, refresh, and diagnostics stay visible when an engine is configured.
+    assert 'class="filters"' in html
+    assert '<span class="fdd-lbl">Duration</span>' in html
+    assert 'title="Export as RSS"' in html
+    assert 'class="refresh"' in html
+    assert '<details class="diag" open>' in html
+    assert "all 1 engine answered" in html
+    assert "all 0 engines answered" not in html
+    # Empty page-1 pagination is suppressed so mobile never shows "page 1 / 1".
+    assert '<nav class="pages"' not in html
+    assert "page 1 / 1" not in html
+    # Footer reflects 1 video engine (Brave) and 2 total engines (Brave + Firecrawl).
+    assert "1 video engine · 2 engines total" in html
+
+
+def test_answered_guard_when_no_engines_queried(env):
+    providers = _fresh("providers")
+    render = _fresh("render")
+    html = render.results_page(
+        q="python", hits=[], page=1, per=10, total_unique=0, elapsed=0.05,
+        results=[], engines_on=set(), all_engines=[providers.BY_NAME["brave"]],
+        time_range="any", ss="moderate", mode="videos",
+    )
+    assert "all 0 engines answered" not in html
+    assert "no engines queried" in html
+    assert '<nav class="pages"' not in html
 
 
 def test_videos_tabs_search_params_and_shortcut_4(env):
