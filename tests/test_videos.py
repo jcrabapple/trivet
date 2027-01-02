@@ -558,11 +558,12 @@ def test_videos_order_verbatim_cache_reuse_and_exports(env, monkeypatch):
     ]
     assert len(calls) == 1
 
+    # Toggling verbatim=1 uses an isolated cache key (1 upstream call), then exports reuse it.
     r_verb = client.get("/api/search?q=rust+async&tab=videos&duration=medium&order=recency&verbatim=1")
     assert r_verb.status_code == 200
     assert r_verb.json()["verbatim"] is True
     assert len(r_verb.json()["results"]) == 2
-    assert len(calls) == 1
+    assert len(calls) == 2
 
     # HTML SERP preserves tab=videos, duration, order, and verbatim across export links.
     r_html = client.get("/search?q=rust+async&tab=videos&duration=medium&order=recency&verbatim=1")
@@ -604,5 +605,5 @@ def test_videos_order_verbatim_cache_reuse_and_exports(env, monkeypatch):
     assert payload["results"][0]["channel"] == "Alpha"
     assert payload["results"][0]["views"] == 250
     assert payload["results"][0]["proxy_thumb_url"].startswith("/img?")
-    assert len(calls) == 1
+    assert len(calls) == 2
 

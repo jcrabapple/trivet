@@ -897,6 +897,7 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
         after_date=parsed.after,
         before_date=parsed.before,
         indie_web=bool(active_cap and active_cap.kind == "indie"),
+        verbatim=parsed.verbatim,
     )
     t0 = time.perf_counter()
     # Deep-tier engines are agentic retrievers that fetch and extract page content

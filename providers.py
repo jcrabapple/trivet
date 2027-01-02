@@ -233,6 +233,25 @@ class QueryOpts:
     after_date: str = ""          # YYYY-MM-DD (from after: operator)
     before_date: str = ""         # YYYY-MM-DD (from before: operator)
     indie_web: bool = False       # steer upstream retrieval toward personal blogs/indie sites
+    verbatim: bool = False        # hint upstream engines to avoid synonym expansion
+
+
+def _verbatim_query(query: str) -> str:
+    """Quote unquoted plain terms to hint upstream engines against synonym expansion."""
+    tokens: list[str] = []
+    for m in re.finditer(r'-?"[^"\n]+"|\S+', query):
+        tok = m.group(0)
+        if (
+            tok.startswith(('"', '-', '('))
+            or tok.endswith(('"', ')'))
+            or '"' in tok
+            or ':' in tok
+            or tok in ("OR", "AND", "NOT")
+        ):
+            tokens.append(tok)
+        else:
+            tokens.append(f'"{tok}"')
+    return " ".join(tokens) if tokens else query
 
 
 def _indie_query(query: str, opts: QueryOpts) -> str:
@@ -247,7 +266,8 @@ def _indie_query(query: str, opts: QueryOpts) -> str:
 
 def _scoped_query(query: str, opts: QueryOpts, max_sites: int = 8) -> str:
     """Append compact site:/-site:/-term/date clauses for query-string engines."""
-    base = _indie_query(query, opts)
+    unquoted_base = _indie_query(query, opts)
+    base = _indie_query(_verbatim_query(query), opts) if opts.verbatim else unquoted_base
     parts = [base]
     low = base.lower()
     if opts.include_domains and "site:" not in low:
@@ -273,7 +293,13 @@ def _scoped_query(query: str, opts: QueryOpts, max_sites: int = 8) -> str:
     if opts.before_date and "before:" not in low:
         parts.append(f"before:{opts.before_date}")
     combined = " ".join(parts)
-    return combined if len(combined) <= 450 else base
+    if len(combined) <= 450:
+        return combined
+    if opts.verbatim:
+        fallback = " ".join([unquoted_base, *parts[1:]])
+        if len(fallback) <= 450:
+            return fallback
+    return unquoted_base
 
 
 def _since_iso(time_range: str) -> str | None:
