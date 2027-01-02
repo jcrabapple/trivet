@@ -233,6 +233,105 @@ class QueryOpts:
     after_date: str = ""          # YYYY-MM-DD (from after: operator)
     before_date: str = ""         # YYYY-MM-DD (from before: operator)
     indie_web: bool = False       # steer upstream retrieval toward personal blogs/indie sites
+    include_paths: tuple[tuple[str, str], ...] = ()  # (domain, /path-prefix)
+    user_exclude_count: int | None = None            # leading exclude_domains from explicit user -site:
+
+
+_SCOPED_QUERY_LIMIT = 450
+_HAS_SITE_OP_RE = re.compile(r"(?<![a-z0-9_-])site:", re.IGNORECASE)
+_HAS_AFTER_OP_RE = re.compile(r"(?<![a-z0-9_-])after:", re.IGNORECASE)
+_HAS_BEFORE_OP_RE = re.compile(r"(?<![a-z0-9_-])before:", re.IGNORECASE)
+
+
+def _has_token(text: str, token: str) -> bool:
+    """Return True if *token* appears as a standalone search clause in *text*."""
+    if not text or not token:
+        return False
+    return bool(re.search(
+        r"(?<![a-z0-9_])" + re.escape(token.lower()) + r"(?=$|[\s)])",
+        text.lower(),
+    ))
+
+
+def _trim_base(text: str, max_len: int = _SCOPED_QUERY_LIMIT) -> str:
+    """Trim an oversized base query on whole-token boundaries without unbalanced parens."""
+    if len(text) <= max_len:
+        return text
+    tokens = text.split()
+    kept: list[str] = []
+    for tok in tokens:
+        cand = " ".join(kept + [tok])
+        if len(cand) <= max_len:
+            kept.append(tok)
+        else:
+            break
+    while kept:
+        joined = " ".join(kept)
+        if joined.count("(") == joined.count(")"):
+            return joined
+        kept.pop()
+    return text[:max_len]
+
+
+def _format_site_clause(targets: list[str]) -> str:
+    if len(targets) == 1:
+        return f"site:{targets[0]}"
+    return "(" + " OR ".join(f"site:{t}" for t in targets) + ")"
+
+
+def _native_domains(domains: tuple[str, ...]) -> list[str]:
+    """Concrete hostnames safe for native JSON domain arrays (excluding .tld wildcards)."""
+    return [d for d in domains if d and not d.startswith(".") and not d.endswith(".")]
+
+
+def _tld_wildcards(domains: tuple[str, ...]) -> list[str]:
+    """Dot-prefixed TLD wildcards (e.g. .edu, .gov) that native JSON arrays reject."""
+    return [d for d in domains if d and d.startswith(".") and not d.endswith(".")]
+
+
+def _perplexity_date(iso_day: str) -> str:
+    """Convert YYYY-MM-DD to MM/DD/YYYY for Perplexity's date filter fields."""
+    parts = (iso_day or "").strip().split("-")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return ""
+    year, month, day = parts
+    return f"{int(month):02d}/{int(day):02d}/{int(year):04d}"
+
+
+def _native_query(query: str, opts: QueryOpts, *, max_len: int = _SCOPED_QUERY_LIMIT) -> str:
+    """Append compact query-string clauses for filters unsupported by native JSON fields."""
+    current = _trim_base(query, max_len)
+    if not (opts.exclude_terms or opts.include_domains or opts.exclude_domains):
+        return current
+    inc_tlds = _tld_wildcards(opts.include_domains)
+    if inc_tlds and not _HAS_SITE_OP_RE.search(current):
+        fitted: list[str] = []
+        for tld in inc_tlds:
+            cand = _format_site_clause(fitted + [tld])
+            if len(current) + 1 + len(cand) <= max_len:
+                fitted.append(tld)
+            else:
+                break
+        if fitted:
+            current = f"{current} {_format_site_clause(fitted)}"
+    seen: set[str] = set()
+    for tld in _tld_wildcards(opts.exclude_domains):
+        tok = f"-site:{tld}"
+        low_tok = tok.lower()
+        if low_tok in seen or _has_token(current, tok):
+            continue
+        if len(current) + 1 + len(tok) <= max_len:
+            current = f"{current} {tok}"
+            seen.add(low_tok)
+    for term in opts.exclude_terms[:6]:
+        tok = f'-"{term}"' if " " in term else f"-{term}"
+        low_tok = tok.lower()
+        if low_tok in seen or _has_token(current, tok):
+            continue
+        if len(current) + 1 + len(tok) <= max_len:
+            current = f"{current} {tok}"
+            seen.add(low_tok)
+    return current
 
 
 def _indie_query(query: str, opts: QueryOpts) -> str:
@@ -240,40 +339,118 @@ def _indie_query(query: str, opts: QueryOpts) -> str:
     if not opts.indie_web:
         return query
     low = query.lower()
-    if any(tok in low for tok in ("site:", "blog", "essay", "notes", "personal")):
+    if _HAS_SITE_OP_RE.search(query) or any(tok in low for tok in ("blog", "essay", "notes", "personal")):
         return query
     return f"{query} (blog OR essay OR notes)"
 
 
 def _scoped_query(query: str, opts: QueryOpts, max_sites: int = 8) -> str:
-    """Append compact site:/-site:/-term/date clauses for query-string engines."""
+    """Pack compact site:/-site:/-term/date clauses in strict priority order within 450 chars."""
+    max_len = _SCOPED_QUERY_LIMIT
     base = _indie_query(query, opts)
-    parts = [base]
-    low = base.lower()
-    if opts.include_domains and "site:" not in low:
-        sites = [d for d in opts.include_domains if d and not d.endswith(".")][:max_sites]
-        if sites:
-            clause = ("(" + " OR ".join(f"site:{d}" for d in sites) + ")"
-                      if len(sites) > 1 else f"site:{sites[0]}")
-            parts.append(clause)
-    if opts.exclude_domains:
-        cap_exc = 6 if opts.indie_web else 4
-        excs = [d for d in opts.exclude_domains if d and not d.endswith(".")][:cap_exc]
-        for d in excs:
-            tok = f"-site:{d}"
-            if tok.lower() not in low:
-                parts.append(tok)
-    if opts.exclude_terms:
-        for term in opts.exclude_terms[:6]:
-            tok = f'-"{term}"' if " " in term else f"-{term}"
-            if tok.lower() not in low:
-                parts.append(tok)
-    if opts.after_date and "after:" not in low:
-        parts.append(f"after:{opts.after_date}")
-    if opts.before_date and "before:" not in low:
-        parts.append(f"before:{opts.before_date}")
-    combined = " ".join(parts)
-    return combined if len(combined) <= 450 else base
+    if len(base) > max_len and base != query:
+        base = query
+    current = _trim_base(base, max_len)
+
+    # Priority 1: include_paths and include_domains (path-scoped targets first).
+    if (opts.include_paths or opts.include_domains) and not _HAS_SITE_OP_RE.search(current):
+        site_targets: list[str] = []
+        seen_targets: set[str] = set()
+        path_covered_domains: set[str] = set()
+        for dom, raw_path in opts.include_paths:
+            if not dom or dom.endswith("."):
+                continue
+            path = raw_path if not raw_path or raw_path.startswith("/") else f"/{raw_path}"
+            target = f"{dom}{path}"
+            key = target.lower()
+            if key not in seen_targets:
+                site_targets.append(target)
+                seen_targets.add(key)
+            path_covered_domains.add(dom.lower())
+        for dom in opts.include_domains:
+            if not dom or dom.endswith(".") or dom.lower() in path_covered_domains:
+                continue
+            key = dom.lower()
+            if key not in seen_targets:
+                site_targets.append(dom)
+                seen_targets.add(key)
+        site_targets = site_targets[:max_sites]
+        if site_targets:
+            fitted: list[str] = []
+            for target in site_targets:
+                cand_clause = _format_site_clause(fitted + [target])
+                if len(current) + 1 + len(cand_clause) <= max_len:
+                    fitted.append(target)
+                else:
+                    break
+            if fitted:
+                current = f"{current} {_format_site_clause(fitted)}"
+
+    # Priority 2: explicit date bounds.
+    if opts.after_date and not _HAS_AFTER_OP_RE.search(current):
+        tok = f"after:{opts.after_date}"
+        if len(current) + 1 + len(tok) <= max_len:
+            current = f"{current} {tok}"
+    if opts.before_date and not _HAS_BEFORE_OP_RE.search(current):
+        tok = f"before:{opts.before_date}"
+        if len(current) + 1 + len(tok) <= max_len:
+            current = f"{current} {tok}"
+
+    # Split exclusions into user -site: rules (high priority) and capsule defaults (lowest).
+    if opts.user_exclude_count is None:
+        user_excs = opts.exclude_domains
+        cap_excs: tuple[str, ...] = ()
+    else:
+        split_at = max(0, opts.user_exclude_count)
+        user_excs = opts.exclude_domains[:split_at]
+        cap_excs = opts.exclude_domains[split_at:]
+
+    seen_clauses: set[str] = set()
+    added_site_excs = 0
+    cap_exc_limit = 6 if opts.indie_web else 4
+
+    # Priority 3: user exclusions.
+    user_exc_limit = max(cap_exc_limit, len(user_excs))
+    for dom in user_excs[:user_exc_limit]:
+        if not dom or dom.endswith("."):
+            continue
+        tok = f"-site:{dom}"
+        low_tok = tok.lower()
+        if low_tok in seen_clauses or _has_token(current, tok):
+            continue
+        if len(current) + 1 + len(tok) <= max_len:
+            current = f"{current} {tok}"
+            seen_clauses.add(low_tok)
+            added_site_excs += 1
+
+    # Priority 4: negative terms.
+    for term in opts.exclude_terms[:6]:
+        tok = f'-"{term}"' if " " in term else f"-{term}"
+        low_tok = tok.lower()
+        if low_tok in seen_clauses or _has_token(current, tok):
+            continue
+        if len(current) + 1 + len(tok) <= max_len:
+            current = f"{current} {tok}"
+            seen_clauses.add(low_tok)
+
+    # Priority 5: capsule exclusions (fill remaining cap and character budget).
+    remaining_cap = max(0, cap_exc_limit - added_site_excs)
+    for dom in cap_excs:
+        if remaining_cap <= 0:
+            break
+        if not dom or dom.endswith("."):
+            continue
+        tok = f"-site:{dom}"
+        low_tok = tok.lower()
+        if low_tok in seen_clauses or _has_token(current, tok):
+            continue
+        if len(current) + 1 + len(tok) <= max_len:
+            current = f"{current} {tok}"
+            seen_clauses.add(low_tok)
+            added_site_excs += 1
+            remaining_cap -= 1
+
+    return current
 
 
 def _since_iso(time_range: str) -> str | None:
@@ -709,7 +886,7 @@ async def keenable(client, query, limit, key, opts: QueryOpts):
 
 async def exa(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {
-        "query": query, "numResults": limit, "type": "auto",
+        "query": _native_query(query, opts), "numResults": limit, "type": "auto",
         "contents": {"text": {"maxCharacters": 500}},
     }
     if opts.indie_web:
@@ -719,10 +896,12 @@ async def exa(client, query, limit, key, opts: QueryOpts):
         body["startPublishedDate"] = since
     if opts.before_date:
         body["endPublishedDate"] = f"{opts.before_date}T23:59:59Z"
-    if opts.include_domains:
-        body["includeDomains"] = list(opts.include_domains)
-    if opts.exclude_domains:
-        body["excludeDomains"] = list(opts.exclude_domains)
+    inc = _native_domains(opts.include_domains)
+    if inc:
+        body["includeDomains"] = inc
+    exc = _native_domains(opts.exclude_domains)
+    if exc:
+        body["excludeDomains"] = exc
     r = await client.post("https://api.exa.ai/search",
                           headers={"x-api-key": key}, json=body)
     r.raise_for_status()
@@ -759,14 +938,24 @@ async def brave(client, query, limit, key, opts: QueryOpts):
 
 
 async def tavily(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"query": query, "max_results": limit, "search_depth": "basic"}
-    days = _TIME_RANGE_DAYS.get(opts.time_range)
-    if days:
-        body["days"] = days
-    if opts.include_domains:
-        body["include_domains"] = list(opts.include_domains)
-    if opts.exclude_domains:
-        body["exclude_domains"] = list(opts.exclude_domains)
+    body: dict[str, Any] = {
+        "query": _native_query(query, opts), "max_results": limit, "search_depth": "basic",
+    }
+    if opts.after_date or opts.before_date:
+        if opts.after_date:
+            body["start_date"] = opts.after_date
+        if opts.before_date:
+            body["end_date"] = opts.before_date
+    else:
+        days = _TIME_RANGE_DAYS.get(opts.time_range)
+        if days:
+            body["days"] = days
+    inc = _native_domains(opts.include_domains)
+    if inc:
+        body["include_domains"] = inc
+    exc = _native_domains(opts.exclude_domains)
+    if exc:
+        body["exclude_domains"] = exc
     r = await client.post("https://api.tavily.com/search",
                           headers={"Authorization": f"Bearer {key}"}, json=body)
     r.raise_for_status()
@@ -774,16 +963,20 @@ async def tavily(client, query, limit, key, opts: QueryOpts):
 
 
 async def linkup(client, query, limit, key, opts: QueryOpts):
-    body: dict[str, Any] = {"q": query, "depth": "standard", "outputType": "searchResults"}
+    body: dict[str, Any] = {
+        "q": _native_query(query, opts), "depth": "standard", "outputType": "searchResults",
+    }
     since = f"{opts.after_date}T00:00:00Z" if opts.after_date else _since_iso(opts.time_range)
     if since:
         body["fromDate"] = since
     if opts.before_date:
         body["toDate"] = f"{opts.before_date}T23:59:59Z"
-    if opts.include_domains:
-        body["includeDomains"] = list(opts.include_domains)
-    if opts.exclude_domains:
-        body["excludeDomains"] = list(opts.exclude_domains)
+    inc = _native_domains(opts.include_domains)
+    if inc:
+        body["includeDomains"] = inc
+    exc = _native_domains(opts.exclude_domains)
+    if exc:
+        body["excludeDomains"] = exc
     r = await client.post("https://api.linkup.so/v1/search",
                           headers={"Authorization": f"Bearer {key}"}, json=body)
     r.raise_for_status()
@@ -797,20 +990,25 @@ async def parallel(client, query, limit, key, opts: QueryOpts):
     after = opts.after_date or _since_date(opts.time_range)
     if after:
         policy["after_date"] = after
-    if opts.include_domains:
-        policy["include_domains"] = list(opts.include_domains)[:10]
-    if opts.exclude_domains:
-        policy["exclude_domains"] = list(opts.exclude_domains)[:10]
+    if opts.before_date:
+        policy["before_date"] = opts.before_date
+    inc = _native_domains(opts.include_domains)[:10]
+    if inc:
+        policy["include_domains"] = inc
+    exc = _native_domains(opts.exclude_domains)[:10]
+    if exc:
+        policy["exclude_domains"] = exc
     if policy:
         adv["source_policy"] = policy
+    scoped_q = _native_query(query, opts)
     objective = (
-        f"Find personal blog posts, independent websites, and human essays about {query}. "
+        f"Find personal blog posts, independent websites, and human essays about {scoped_q}. "
         "Prefer independent authors over mainstream news, encyclopedias, and corporate sites."
-        if opts.indie_web else query
+        if opts.indie_web else scoped_q
     )
     queries = (
-        [f"{query} blog", f"{query} personal site OR essay OR notes"]
-        if opts.indie_web else [query]
+        [f"{scoped_q} blog", f"{scoped_q} personal site OR essay OR notes"]
+        if opts.indie_web else [scoped_q]
     )
     r = await client.post(
         "https://api.parallel.ai/v1/search",
@@ -830,16 +1028,25 @@ async def parallel(client, query, limit, key, opts: QueryOpts):
 
 async def perplexity(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {
-        "query": _indie_query(query, opts),
+        "query": _native_query(_indie_query(query, opts), opts),
         "max_results": min(limit, 20),
         "search_type": "web",
     }
-    if opts.time_range in ("day", "week", "month", "year"):
+    if opts.after_date or opts.before_date:
+        after_str = _perplexity_date(opts.after_date)
+        before_str = _perplexity_date(opts.before_date)
+        if after_str:
+            body["search_after_date_filter"] = after_str
+        if before_str:
+            body["search_before_date_filter"] = before_str
+    elif opts.time_range in ("day", "week", "month", "year"):
         body["search_recency_filter"] = opts.time_range
-    if opts.include_domains:
-        body["search_domain_filter"] = list(opts.include_domains)[:20]
-    elif opts.exclude_domains:
-        body["search_domain_filter"] = [f"-{d}" for d in opts.exclude_domains[:20]]
+    dom_filter = (
+        _native_domains(opts.include_domains)
+        + [f"-{d}" for d in _native_domains(opts.exclude_domains)]
+    )[:20]
+    if dom_filter:
+        body["search_domain_filter"] = dom_filter
     r = await client.post(
         "https://api.perplexity.ai/search",
         headers={"Authorization": f"Bearer {key}"},
@@ -939,7 +1146,7 @@ async def firecrawl_images(client, query, limit, key, opts: QueryOpts):
 # ------------------------------------------------------------- news adapters
 async def exa_news(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {
-        "query": query, "category": "news", "numResults": limit, "type": "auto",
+        "query": _native_query(query, opts), "category": "news", "numResults": limit, "type": "auto",
         "contents": {"highlights": {"numSentences": 2, "highlightsPerUrl": 1}},
     }
     since = f"{opts.after_date}T00:00:00Z" if opts.after_date else _since_iso(opts.time_range)
@@ -947,10 +1154,12 @@ async def exa_news(client, query, limit, key, opts: QueryOpts):
         body["startPublishedDate"] = since
     if opts.before_date:
         body["endPublishedDate"] = f"{opts.before_date}T23:59:59Z"
-    if opts.include_domains:
-        body["includeDomains"] = list(opts.include_domains)
-    if opts.exclude_domains:
-        body["excludeDomains"] = list(opts.exclude_domains)
+    inc = _native_domains(opts.include_domains)
+    if inc:
+        body["includeDomains"] = inc
+    exc = _native_domains(opts.exclude_domains)
+    if exc:
+        body["excludeDomains"] = exc
     r = await client.post("https://api.exa.ai/search",
                           headers={"x-api-key": key}, json=body)
     r.raise_for_status()
@@ -978,15 +1187,23 @@ async def brave_news(client, query, limit, key, opts: QueryOpts):
 
 async def tavily_news(client, query, limit, key, opts: QueryOpts):
     body: dict[str, Any] = {
-        "query": query, "topic": "news", "max_results": limit, "search_depth": "basic",
+        "query": _native_query(query, opts), "topic": "news", "max_results": limit, "search_depth": "basic",
     }
-    days = _TIME_RANGE_DAYS.get(opts.time_range)
-    if days:
-        body["days"] = days
-    if opts.include_domains:
-        body["include_domains"] = list(opts.include_domains)
-    if opts.exclude_domains:
-        body["exclude_domains"] = list(opts.exclude_domains)
+    if opts.after_date or opts.before_date:
+        if opts.after_date:
+            body["start_date"] = opts.after_date
+        if opts.before_date:
+            body["end_date"] = opts.before_date
+    else:
+        days = _TIME_RANGE_DAYS.get(opts.time_range)
+        if days:
+            body["days"] = days
+    inc = _native_domains(opts.include_domains)
+    if inc:
+        body["include_domains"] = inc
+    exc = _native_domains(opts.exclude_domains)
+    if exc:
+        body["exclude_domains"] = exc
     r = await client.post("https://api.tavily.com/search",
                           headers={"Authorization": f"Bearer {key}"}, json=body)
     r.raise_for_status()
