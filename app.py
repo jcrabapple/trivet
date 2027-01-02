@@ -51,7 +51,7 @@ import suggest
 import render
 import secrets_store
 import thumb_proxy
-from merge import MergedHit, engine_consensus, merge
+from merge import MergedHit, canonical_url, engine_consensus, merge
 from providers import (BY_NAME, DEFAULT_ENGINES, SPECS, EngineResult, QueryOpts,
                        available, key_for, load_env, load_env_with_sources,
                        parse_age_hours, parse_duration_seconds, run_engine)
@@ -842,8 +842,11 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     active_cap = capsule if mode == "web" else None
     specs = [BY_NAME[n] for n in engine_names if n in BY_NAME]
     cap = 60 if mode == "images" else 50
-    min_fetch = active_cap.min_fetch if active_cap else 0
-    fetch = min(cap, max(per + 1, page * per + 1, min_fetch))
+    fetch = cap
+    needed = min(cap, max(per, page * per))
+    fast_specs = [s for s in specs if s.tier != "deep"]
+    deep_specs = [s for s in specs if s.tier == "deep"]
+    deep_names = {s.name for s in deep_specs}
     base_q = parsed.clean_query if parsed.has_operators else query
     upstream_query = active_cap.effective_query(base_q)[:MAX_QUERY] if active_cap else base_q
     eff_time = (parsed.derived_time_range() if (parsed.after and time_range == "any")
@@ -870,14 +873,18 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                                     user_rules=user_rules, capsule=active_cap,
                                     parsed_query=parsed, domain_affinity=affinity_map,
                                     img_size=img_size, duration=duration, order=sort_order)
-            blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
-            return {"results": engines, "merged": merged, "ranked": ranked,
-                    "reps": reps, "user_rules": user_rules,
-                    "blocked_count": blocked, "parsed_query": parsed,
-                    "personalized": personalized,
-                    "order": sort_order, "verbatim": verbatim_on,
-                    "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
-                    "elapsed": 0.0, "fetch": fetch, "cached_age": hit["age_s"]}
+            deep_skipped = bool(deep_names) and any(
+                e.skipped and e.name in deep_names for e in engines
+            )
+            if not (deep_skipped and len(ranked) < needed):
+                blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
+                return {"results": engines, "merged": merged, "ranked": ranked,
+                        "reps": reps, "user_rules": user_rules,
+                        "blocked_count": blocked, "parsed_query": parsed,
+                        "personalized": personalized,
+                        "order": sort_order, "verbatim": verbatim_on,
+                        "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
+                        "elapsed": 0.0, "fetch": fetch, "cached_age": hit["age_s"]}
 
     # Operator site: narrows upstream scope; exclusions union with any active capsule.
     cap_inc = active_cap.effective_provider_include() if active_cap else ()
@@ -902,9 +909,8 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     # Deep-tier engines are agentic retrievers that fetch and extract page content
     # server-side: ~6s cold, against ~0.2s for the fast tier, and Valyu's whole
     # payload lands only when it finishes. So run the fast tier first and only pay
-    # for the deep tier when it can add something -- fewer filtered results than one page.
-    fast_specs = [s for s in specs if s.tier != "deep"]
-    deep_specs = [s for s in specs if s.tier == "deep"]
+    # for the deep tier when it can add something -- fewer filtered results than
+    # the requested page depth.
     fast_results = (await _run_specs(fast_specs, upstream_query, fetch, opts, None,
                                      mode=mode, bypass_breaker=bypass_breaker)
                     if fast_specs else [])
@@ -925,7 +931,7 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                 user_rules=user_rules, capsule=active_cap,
                 parsed_query=parsed, img_size=img_size, duration=duration,
             )
-            thin = failed or len(fast_surviving) < per
+            thin = failed or len(fast_surviving) < needed
         else:
             thin = True
         if deep_policy == "always" or thin:
@@ -1032,7 +1038,14 @@ def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
                     parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
                     getattr(h, "published", None))
             ]
-        ordered = sorted(filtered, key=lambda h: (-h.score, h.best_rank))
+        ordered = sorted(
+            filtered,
+            key=lambda h: (
+                -h.score,
+                h.best_rank,
+                canonical_url(getattr(h, "image_url", "") or h.url),
+            ),
+        )
         ranked = [ranking.Ranked(hit=h, score=h.score) for h in ordered]
         return _apply_order(ranked, order, user_rules)
     ranked = ranking.rank(merged, query,
@@ -1079,7 +1092,14 @@ def _order_media(merged: list, reps: dict | None = None,
         if score_delta is not None:
             s += score_delta(h)
         scored.append((0 if act == "pin" else 1, s, h))
-    scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
+    scored.sort(
+        key=lambda item: (
+            item[0],
+            -item[1],
+            item[2].best_rank,
+            canonical_url(getattr(item[2], "image_url", "") or item[2].url),
+        )
+    )
     return [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
 
 

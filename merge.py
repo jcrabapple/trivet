@@ -107,6 +107,44 @@ class MergedHit:
         return host_of(self.url)
 
 
+def _url_key(url: str) -> tuple[int, int, str]:
+    """Prefer HTTPS, shorter/cleaner URLs (fewer tracking/www artifacts), then lexicographical."""
+    return (0 if url.lower().startswith("https://") else 1, len(url), url)
+
+
+def _title_key(title: str) -> tuple[int, int, int, str]:
+    """Prefer non-empty titles >= 12 chars, fuller titles up to 120 chars, then lexicographical."""
+    return (0 if title else 1, 0 if len(title) >= 12 else 1, -min(len(title), 120), title)
+
+
+def _snippet_key(snippet: str) -> tuple[int, int, int, str]:
+    """Prefer non-empty snippets >= 65 chars, fuller snippets up to 240 chars, then lexicographical."""
+    return (0 if snippet else 1, 0 if len(snippet) >= 65 else 1, -min(len(snippet), 240), snippet)
+
+
+def _published_key(published: str) -> tuple[int, int, str]:
+    """Prefer absolute timestamps over relative 'ago' strings, more specific first, then lexicographical."""
+    text = str(published)
+    return (1 if "ago" in text.lower() else 0, -len(text), text)
+
+
+def _text_field_key(val: str) -> tuple[int, str]:
+    """Prefer fuller non-empty metadata strings, then lexicographical."""
+    return (-len(val), val)
+
+
+def _dims_key(width: int, height: int) -> tuple[int, int, int, int]:
+    """Prefer valid positive dimensions and higher pixel area, keeping width/height paired."""
+    return (1 if (width > 0 and height > 0) else 0, width * height, width, height)
+
+
+def _thumb_key(thumb_url: str, key: str, engine_name: str) -> tuple[int, int, str, str]:
+    """Prefer dedicated CDN thumbnails over origin-image fallbacks, HTTPS, then (engine, url)."""
+    is_origin_fallback = 1 if canonical_url(thumb_url) == key else 0
+    is_https = 0 if thumb_url.lower().startswith("https://") else 1
+    return (is_origin_fallback, is_https, engine_name, thumb_url)
+
+
 def merge(results: list[EngineResult], k: int = 60,
           weights: dict[str, float] | None = None,
           collapse_syndicated: bool = False) -> list[MergedHit]:
@@ -118,11 +156,12 @@ def merge(results: list[EngineResult], k: int = 60,
     """
     weights = weights or {}
     by_key: dict[str, MergedHit] = {}
+    seen_identities: dict[str, set[str]] = {}
+    thumb_best: dict[str, tuple[int, int, str, str]] = {}
     clusters: list[tuple[set[str], str]] = []   # (title tokens, canonical key)
 
-    for res in results:
-        if not res.ok:
-            continue
+    ok_results = sorted((r for r in results if r.ok), key=lambda r: r.name)
+    for res in ok_results:
         w = weights.get(res.name, 1.0)
         for hit in res.hits:
             identity = hit.image_url or hit.url
@@ -135,25 +174,47 @@ def merge(results: list[EngineResult], k: int = 60,
                         break
                 else:
                     clusters.append((tokens, key))
+            hit_title = hit.title or ""
+            hit_snippet = hit.snippet or ""
             entry = by_key.get(key)
             if entry is None:
-                entry = MergedHit(title=hit.title, url=hit.url, snippet=hit.snippet,
+                entry = MergedHit(title=hit_title, url=hit.url, snippet=hit_snippet,
                                   published=hit.published, image_url=hit.image_url,
                                   thumb_url=hit.thumb_url, width=hit.width,
                                   height=hit.height, source_name=hit.source_name,
                                   duration=hit.duration, channel=hit.channel,
                                   views=hit.views)
                 by_key[key] = entry
+                seen_identities[key] = {identity}
+                if hit.thumb_url:
+                    thumb_best[key] = _thumb_key(hit.thumb_url, key, res.name)
             else:
-                cur_id = entry.image_url or entry.url
-                if cur_id != identity and identity not in entry.duplicates:
-                    entry.duplicates.append(identity)
-                # Prefer a dedicated CDN thumbnail over an origin-image fallback.
-                if hit.thumb_url and (not entry.thumb_url or entry.thumb_url == entry.image_url):
-                    if hit.thumb_url != hit.image_url or not entry.thumb_url:
+                seen_identities[key].add(identity)
+                if hit.url and (not entry.url or _url_key(hit.url) < _url_key(entry.url)):
+                    entry.url = hit.url
+                if hit.image_url and (not entry.image_url or _url_key(hit.image_url) < _url_key(entry.image_url)):
+                    entry.image_url = hit.image_url
+                if hit.thumb_url:
+                    cand_thumb = _thumb_key(hit.thumb_url, key, res.name)
+                    if key not in thumb_best or cand_thumb < thumb_best[key]:
+                        thumb_best[key] = cand_thumb
                         entry.thumb_url = hit.thumb_url
-                if not entry.width and hit.width:
+                if _dims_key(hit.width, hit.height) > _dims_key(entry.width, entry.height):
                     entry.width, entry.height = hit.width, hit.height
+                if _title_key(hit_title) < _title_key(entry.title):
+                    entry.title = hit_title
+                if _snippet_key(hit_snippet) < _snippet_key(entry.snippet):
+                    entry.snippet = hit_snippet
+                if hit.published and (not entry.published or _published_key(hit.published) < _published_key(entry.published)):
+                    entry.published = hit.published
+                if hit.source_name and (not entry.source_name or _text_field_key(hit.source_name) < _text_field_key(entry.source_name)):
+                    entry.source_name = hit.source_name
+                if hit.duration and (not entry.duration or _text_field_key(hit.duration) < _text_field_key(entry.duration)):
+                    entry.duration = hit.duration
+                if hit.channel and (not entry.channel or _text_field_key(hit.channel) < _text_field_key(entry.channel)):
+                    entry.channel = hit.channel
+                if hit.views is not None and (entry.views is None or hit.views > entry.views):
+                    entry.views = hit.views
             if res.name not in entry.engines:
                 entry.engines.append(res.name)
                 entry.sources.append({"e": res.name, "r": hit.rank, "s": hit.score})
@@ -170,26 +231,18 @@ def merge(results: list[EngineResult], k: int = 60,
                                 src["s"] = hit.score
                         break
             entry.best_rank = min(entry.best_rank, hit.rank)
-            if not entry.snippet and hit.snippet:
-                entry.snippet = hit.snippet
-            elif hit.snippet and len(entry.snippet) < 65 and len(hit.snippet) > len(entry.snippet) + 30:
-                entry.snippet = hit.snippet
-            if not entry.published and hit.published:
-                entry.published = hit.published
-            elif hit.published and entry.published and "ago" in str(entry.published).lower() and "ago" not in str(hit.published).lower():
-                entry.published = hit.published
-            if not entry.source_name and hit.source_name:
-                entry.source_name = hit.source_name
-            if not entry.duration and hit.duration:
-                entry.duration = hit.duration
-            if not entry.channel and hit.channel:
-                entry.channel = hit.channel
-            if entry.views is None and hit.views is not None:
-                entry.views = hit.views
-            if len(entry.title) < 12 and len(hit.title) > len(entry.title):
-                entry.title = hit.title
 
-    return sorted(by_key.values(), key=lambda h: (-h.score, h.best_rank))
+    for key, entry in by_key.items():
+        primary = entry.image_url or entry.url
+        entry.duplicates = sorted(ident for ident in seen_identities[key] if ident != primary)
+
+    return [
+        entry
+        for _, entry in sorted(
+            by_key.items(),
+            key=lambda item: (-item[1].score, item[1].best_rank, item[0]),
+        )
+    ]
 
 
 def engine_consensus(results: list[EngineResult]) -> dict[str, float]:

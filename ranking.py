@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 import capsules
 import domains
 import hosts
+import merge
 import providers
 import quality
 import query_parser
@@ -892,7 +893,13 @@ def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
                         user_rules=user_rules,
                         capsule=capsule,
                         domain_affinity=domain_affinity) for h, rrf in zip(filtered, rrfs)]
-    scored.sort(key=lambda r: (0 if r.features.user_rule == "pin" else 1, -r.score))
+    scored.sort(
+        key=lambda r: (
+            0 if r.features.user_rule == "pin" else 1,
+            -r.score,
+            merge.canonical_url(getattr(r.hit, "image_url", "") or r.hit.url),
+        )
+    )
     single_domain_capsule = (
         capsule is not None
         and len(getattr(capsule, "include_domains", ()) or ()) == 1
