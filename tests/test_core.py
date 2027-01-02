@@ -7844,3 +7844,122 @@ def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
     open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
     assert open_rss and "token=" not in open_rss.group(1)
 
+
+def test_quick_answer_inline_controls_and_api_overrides(env, monkeypatch):
+    import base64
+    from answers import AnswerResult, Citation
+
+    render = _fresh("render")
+    res = AnswerResult(
+        "exa",
+        "SQLite WAL appends writes to a separate -wal file [1].",
+        [Citation("SQLite WAL Docs", "https://sqlite.org/wal.html")],
+        ms=420,
+        cached_age=120.0,
+    )
+
+    # Multi-provider completed card: inline provider selector, Regenerate, Copy, follow-up form, no /preferences link.
+    multi_html = render._quick_answer(
+        res,
+        query="how does sqlite wal mode work?",
+        prefs_url="/preferences?next=%2Fsearch%3Fq%3Dwal",
+        answer_providers=[("exa", "Exa"), ("perplexity", "Perplexity")],
+    )
+    assert 'data-answer-url="/api/answer?q=how+does+sqlite+wal+mode+work%3F&amp;engine=exa"' in multi_html
+    assert 'data-answer-query="how does sqlite wal mode work?"' in multi_html
+    assert 'data-answer-engine="exa"' in multi_html
+    assert 'data-answer-label="Exa"' in multi_html
+    assert 'data-answer-prefs="/preferences?next=%2Fsearch%3Fq%3Dwal"' in multi_html
+    assert 'data-answer-retry="1"' in multi_html
+    assert "Regenerate" in multi_html
+    assert 'class="qcopy"' in multi_html
+    assert 'data-answer-provider="1"' in multi_html
+    assert '<option value="exa" selected>Exa</option>' in multi_html
+    assert '<option value="perplexity">Perplexity</option>' in multi_html
+    assert 'data-answer-followup="1"' in multi_html
+    assert 'action="/search"' in multi_html
+    assert 'name="answer" value="1"' in multi_html
+    assert "Switch provider" not in multi_html
+
+    # Single-provider completed card: no provider <select>, keeps /preferences fallback link.
+    single_html = render._quick_answer(
+        res,
+        query="how does sqlite wal mode work?",
+        answer_providers=[("exa", "Exa")],
+    )
+    assert 'data-answer-provider="1"' not in single_html
+    assert '<span class="qengine">Exa</span>' in single_html
+    assert 'href="/preferences">Switch provider</a>' in single_html
+    assert 'data-answer-retry="1"' in single_html
+    assert 'data-answer-followup="1"' in single_html
+
+    # Route integration: /api/answer & /search with 2 configured answer providers.
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    answers_mod = app_mod.answers
+    answers_mod._CACHE.clear()
+    app_mod.ENGINES = [
+        app_mod.BY_NAME["exa"],
+        app_mod.BY_NAME["perplexity"],
+        app_mod.BY_NAME["brave"],
+    ]
+    app_mod.ENV = {
+        "EXA_API_KEY": "exa-key",
+        "PERPLEXITY_API_KEY": "pplx-key",
+        "BRAVE_API_KEY": "brave-key",
+    }
+
+    calls: list[tuple[str, str, bool]] = []
+
+    async def fake_answer_get(client, engine, q, env_map, *, use_cache=True):
+        calls.append((engine, q, use_cache))
+        return AnswerResult(
+            engine,
+            f"Answer from {engine} (#{len(calls)}) for {q} [1].",
+            [Citation("Docs", "https://example.org/docs")],
+            ms=180,
+            cached_age=None if not use_cache or len(calls) == 1 else 15.0,
+        )
+
+    monkeypatch.setattr(answers_mod, "get", fake_answer_get)
+
+    client = _SyncASGIClient(app_mod.app)
+    hdrs = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    # 1. Default /api/answer returns inline controls with both providers.
+    r1 = client.get("/api/answer?q=sqlite+wal+mode%3F&engine=exa", headers=hdrs)
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["ok"] is True
+    assert body1["engine"] == "exa"
+    assert 'data-answer-retry="1"' in body1["html"]
+    assert 'data-answer-provider="1"' in body1["html"]
+    assert '<option value="exa" selected>Exa</option>' in body1["html"]
+    assert '<option value="perplexity">Perplexity</option>' in body1["html"]
+    assert 'data-answer-followup="1"' in body1["html"]
+    assert calls[-1] == ("exa", "sqlite wal mode?", True)
+
+    # 2. nocache=1 bypasses cache (use_cache=False).
+    r_regen = client.get("/api/answer?q=sqlite+wal+mode%3F&engine=exa&nocache=1", headers=hdrs)
+    assert r_regen.status_code == 200
+    assert calls[-1] == ("exa", "sqlite wal mode?", False)
+
+    # 3. Explicit engine override switches provider per-request without setting preference cookies.
+    r_switch = client.get("/api/answer?q=sqlite+wal+mode%3F&engine=perplexity", headers=hdrs)
+    assert r_switch.status_code == 200
+    body_sw = r_switch.json()
+    assert body_sw["engine"] == "perplexity"
+    assert '<option value="perplexity" selected>Perplexity</option>' in body_sw["html"]
+    assert "set-cookie" not in {k.lower() for k in r_switch.headers}
+    assert calls[-1] == ("perplexity", "sqlite wal mode?", True)
+
+    # 4. format=json remains unchanged and does not include html.
+    r_json = client.get("/api/answer?q=sqlite+wal+mode%3F&engine=exa&format=json", headers=hdrs)
+    assert r_json.status_code == 200
+    jdata = r_json.json()
+    assert jdata["ok"] is True
+    assert jdata["engine"] == "exa"
+    assert "html" not in jdata
+    assert "text" in jdata and "citations" in jdata
+
+
