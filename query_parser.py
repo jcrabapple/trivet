@@ -51,10 +51,10 @@ class ParsedQuery:
         )
 
     def provider_include(self) -> tuple[str, ...]:
-        return tuple(d for d in self.include_domains if not d.startswith("."))
+        return tuple(d for d in self.include_domains if d)
 
     def provider_exclude(self) -> tuple[str, ...]:
-        return tuple(d for d in self.exclude_domains if not d.startswith("."))
+        return tuple(d for d in self.exclude_domains if d)
 
     def derived_time_range(self, now: datetime | None = None) -> str:
         """Map an explicit after: date to the tightest coarse time_range for engines without date bounds."""

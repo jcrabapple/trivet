@@ -2363,7 +2363,7 @@ def test_provider_domain_scoping_and_cache_key_capsule_isolation(env):
     assert captured["exa"]["excludeDomains"] == ["pinterest.com"]
     assert captured["parallel"]["advanced_settings"]["source_policy"]["include_domains"] == ["reddit.com", "lobste.rs"]
     assert captured["parallel"]["advanced_settings"]["source_policy"]["exclude_domains"] == ["pinterest.com"]
-    assert captured["perplexity"]["search_domain_filter"] == ["reddit.com", "lobste.rs"]
+    assert captured["perplexity"]["search_domain_filter"] == ["reddit.com", "lobste.rs", "-pinterest.com"]
     assert "(site:reddit.com OR site:lobste.rs)" in captured["serper"]["q"]
 
 
@@ -7843,4 +7843,307 @@ def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
     assert open_page.status_code == 200
     open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
     assert open_rss and "token=" not in open_rss.group(1)
+
+
+# ------------------------ budgeted query scoping & native operator mapping
+def test_scoped_query_budgeted_packing_over_450_chars(env):
+    providers = _fresh("providers")
+
+    long_base = " ".join([f"python_async_runtime_benchmark_token_{i:02d}" for i in range(8)])
+    assert 300 < len(long_base) < 340
+
+    opts = providers.QueryOpts(
+        include_domains=("docs.python.org", "peps.python.org"),
+        include_paths=(("docs.python.org", "/3/library"),),
+        exclude_domains=(
+            "w3schools.com",
+            "geeksforgeeks.org",
+            "wikipedia.org",
+            "reddit.com",
+            "facebook.com",
+            "instagram.com",
+        ),
+        exclude_terms=("pinterest", "quora digest"),
+        after_date="2026-01-01",
+        before_date="2026-12-31",
+        indie_web=False,
+        user_exclude_count=2,
+    )
+
+    scoped = providers._scoped_query(long_base, opts)
+    assert len(scoped) <= 450
+    assert scoped.startswith(long_base)
+    assert scoped.count("(") == scoped.count(")")
+    # High-priority clauses survive even when the full combination exceeds 450 chars.
+    assert "site:docs.python.org/3/library" in scoped
+    assert "after:2026-01-01" in scoped
+    assert "before:2026-12-31" in scoped
+    # Deterministic output for identical inputs.
+    assert providers._scoped_query(long_base, opts) == scoped
+
+    # Multi-site OR clause packs only targets that fit with balanced parentheses.
+    tight_base = "x" * 380
+    multi_opts = providers.QueryOpts(
+        include_domains=(
+            "alpha.example.com",
+            "beta.example.com",
+            "gamma.example.com",
+            "delta.example.com",
+        ),
+    )
+    tight_scoped = providers._scoped_query(tight_base, multi_opts)
+    assert len(tight_scoped) <= 450
+    assert tight_scoped.count("(") == tight_scoped.count(")")
+    assert "site:alpha.example.com" in tight_scoped
+    assert "site:delta.example.com" not in tight_scoped
+
+    # Priority order: user exclusions and exclude_terms precede capsule exclusions.
+    prio_base = "y" * 340
+    prio_opts = providers.QueryOpts(
+        include_paths=(("docs.python.org", "/3/library"),),
+        include_domains=("docs.python.org",),
+        after_date="2026-01-01",
+        exclude_domains=("userblock.com", "cap1.example.com", "cap2.example.com", "cap3.example.com"),
+        exclude_terms=("spamword",),
+        user_exclude_count=1,
+    )
+    prio_scoped = providers._scoped_query(prio_base, prio_opts)
+    assert len(prio_scoped) <= 450
+    assert "site:docs.python.org/3/library" in prio_scoped
+    assert "after:2026-01-01" in prio_scoped
+    assert "-site:userblock.com" in prio_scoped
+    assert "-spamword" in prio_scoped
+    assert prio_scoped.index("-site:userblock.com") < prio_scoped.index("-spamword")
+    if "-site:cap1.example.com" in prio_scoped:
+        assert prio_scoped.index("-spamword") < prio_scoped.index("-site:cap1.example.com")
+
+
+def test_scoped_query_word_boundary_operator_detection(env):
+    providers = _fresh("providers")
+
+    opts = providers.QueryOpts(
+        include_domains=("docs.python.org",),
+        after_date="2026-01-01",
+        before_date="2026-06-30",
+    )
+
+    # Ordinary words ending in site:/after:/before: must NOT suppress operators.
+    q1 = providers._scoped_query("website: guide hereafter: notes heretofore: summary", opts)
+    assert "site:docs.python.org" in q1
+    assert "after:2026-01-01" in q1
+    assert "before:2026-06-30" in q1
+
+    # Negative -site: in base must NOT suppress positive site: include clause.
+    q2 = providers._scoped_query("python -site:spam.example", opts)
+    assert "site:docs.python.org" in q2
+
+    # Real standalone operators in base ARE respected without duplication.
+    q3 = providers._scoped_query(
+        "python site:other.org after:2025-01-01 before:2025-12-31", opts
+    )
+    assert "site:docs.python.org" not in q3
+    assert "after:2026-01-01" not in q3
+    assert "before:2026-06-30" not in q3
+
+
+def test_app_query_opts_include_paths_and_exclusion_priority(env, monkeypatch):
+    import base64
+    from providers import Hit
+
+    app_mod = _fresh("app")
+    app_mod._RECENT.clear()
+    app_mod.ENGINES = [app_mod.BY_NAME["brave"]]
+    app_mod.ENV = {"BRAVE_API_KEY": "k"}
+    client = _SyncASGIClient(app_mod.app)
+    headers = {"Authorization": "Basic " + base64.b64encode(b"admin:hunter2").decode()}
+
+    captured_opts: list = []
+    call_count = 0
+
+    async def fake_run(cli, spec, query, limit, env_d, timeout, opts, mode="web"):
+        nonlocal call_count
+        call_count += 1
+        captured_opts.append(opts)
+        return app_mod.EngineResult(
+            name=spec.name, ok=True, ms=15,
+            hits=[
+                Hit(
+                    title=f"Python Doc {i}",
+                    url=f"https://docs.python.org/3/library/asyncio-{i}.html",
+                    snippet="Asyncio reference documentation.",
+                    engine=spec.name,
+                    rank=i,
+                    published="2026-02-10",
+                )
+                for i in range(1, 16)
+            ],
+        )
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run)
+    r1 = client.get(
+        "/search?q=asyncio+site:docs.python.org/3/library+-site:w3schools.com+-pinterest+after:2026-01-01&capsule=indie",
+        headers=headers,
+    )
+    assert r1.status_code == 200
+    assert call_count == 1
+    assert len(captured_opts) == 1
+    opts = captured_opts[0]
+    assert opts.include_paths == (("docs.python.org", "/3/library"),)
+    assert opts.user_exclude_count == 1
+    # Explicit user exclusion is first, ahead of Indie Web capsule defaults.
+    assert opts.exclude_domains[0] == "w3schools.com"
+    assert len(opts.exclude_domains) > 1
+    scoped = app_mod.providers._scoped_query("asyncio", opts)
+    assert "site:docs.python.org/3/library" in scoped
+    assert "-site:w3schools.com" in scoped
+    assert "-pinterest" in scoped
+    assert scoped.index("-site:w3schools.com") < scoped.index("-pinterest")
+
+    # Page 2 uses deterministic serialization/caching without extra upstream calls.
+    r2 = client.get(
+        "/search?q=asyncio+site:docs.python.org/3/library+-site:w3schools.com+-pinterest+after:2026-01-01&capsule=indie&page=2",
+        headers=headers,
+    )
+    assert r2.status_code == 200
+    assert "Python Doc 11" in r2.text
+
+
+def test_tld_wildcards_exposed_to_query_string_and_excluded_from_native_arrays(env):
+    import asyncio
+    import json
+    import httpx
+
+    qp = _fresh("query_parser")
+    providers = _fresh("providers")
+
+    parsed = qp.parse("climate research site:.edu -site:.gov -pinterest")
+    assert parsed.provider_include() == (".edu",)
+    assert parsed.provider_exclude() == (".gov",)
+
+    opts = providers.QueryOpts(
+        include_domains=parsed.provider_include(),
+        exclude_domains=parsed.provider_exclude(),
+        exclude_terms=parsed.exclude_terms,
+    )
+    scoped = providers._scoped_query(parsed.clean_query, opts)
+    assert "site:.edu" in scoped
+    assert "-site:.gov" in scoped
+    assert "-pinterest" in scoped
+
+    captured: dict[str, dict] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        captured[host] = json.loads(request.content.decode())
+        return httpx.Response(200, json={"results": []})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            await providers.exa(c, "climate research", 5, "k", opts)
+            await providers.tavily(c, "climate research", 5, "k", opts)
+            await providers.linkup(c, "climate research", 5, "k", opts)
+            await providers.parallel(c, "climate research", 5, "k", opts)
+            await providers.perplexity(c, "climate research", 5, "k", opts)
+
+    asyncio.run(run())
+    # Dot-prefixed TLDs never enter native JSON domain arrays, but are preserved in query text.
+    assert "includeDomains" not in captured["api.exa.ai"]
+    assert "excludeDomains" not in captured["api.exa.ai"]
+    assert "site:.edu" in captured["api.exa.ai"]["query"]
+    assert "-site:.gov" in captured["api.exa.ai"]["query"]
+    assert "-pinterest" in captured["api.exa.ai"]["query"]
+
+    assert "include_domains" not in captured["api.tavily.com"]
+    assert "exclude_domains" not in captured["api.tavily.com"]
+    assert "site:.edu" in captured["api.tavily.com"]["query"]
+    assert "-site:.gov" in captured["api.tavily.com"]["query"]
+
+    assert "includeDomains" not in captured["api.linkup.so"]
+    assert "excludeDomains" not in captured["api.linkup.so"]
+    assert "site:.edu" in captured["api.linkup.so"]["q"]
+    assert "-site:.gov" in captured["api.linkup.so"]["q"]
+
+    assert "source_policy" not in captured["api.parallel.ai"]["advanced_settings"]
+    assert "site:.edu" in captured["api.parallel.ai"]["search_queries"][0]
+    assert "-site:.gov" in captured["api.parallel.ai"]["search_queries"][0]
+
+    assert "search_domain_filter" not in captured["api.perplexity.ai"]
+    assert "site:.edu" in captured["api.perplexity.ai"]["query"]
+    assert "-site:.gov" in captured["api.perplexity.ai"]["query"]
+
+
+def test_native_adapters_map_dates_domains_and_exclude_terms(env):
+    import asyncio
+    import json
+    import httpx
+
+    providers = _fresh("providers")
+    captured: dict[str, dict] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured[request.url.host] = json.loads(request.content.decode())
+        return httpx.Response(200, json={"results": []})
+
+    opts = providers.QueryOpts(
+        time_range="month",
+        include_domains=("docs.python.org", ".edu"),
+        exclude_domains=("w3schools.com", ".gov"),
+        exclude_terms=("pinterest", "paid course"),
+        after_date="2026-01-05",
+        before_date="2026-06-30",
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            await providers.exa(c, "asyncio taskgroup", 5, "k", opts)
+            await providers.tavily(c, "asyncio taskgroup", 5, "k", opts)
+            await providers.linkup(c, "asyncio taskgroup", 5, "k", opts)
+            await providers.parallel(c, "asyncio taskgroup", 5, "k", opts)
+            await providers.perplexity(c, "asyncio taskgroup", 5, "k", opts)
+
+    asyncio.run(run())
+
+    # Exa
+    exa_b = captured["api.exa.ai"]
+    assert exa_b["startPublishedDate"] == "2026-01-05T00:00:00Z"
+    assert exa_b["endPublishedDate"] == "2026-06-30T23:59:59Z"
+    assert exa_b["includeDomains"] == ["docs.python.org"]
+    assert exa_b["excludeDomains"] == ["w3schools.com"]
+    assert "-pinterest" in exa_b["query"] and '-"paid course"' in exa_b["query"]
+
+    # Tavily
+    tav_b = captured["api.tavily.com"]
+    assert tav_b["start_date"] == "2026-01-05"
+    assert tav_b["end_date"] == "2026-06-30"
+    assert "days" not in tav_b
+    assert tav_b["include_domains"] == ["docs.python.org"]
+    assert tav_b["exclude_domains"] == ["w3schools.com"]
+    assert "-pinterest" in tav_b["query"] and '-"paid course"' in tav_b["query"]
+
+    # Linkup
+    lnk_b = captured["api.linkup.so"]
+    assert lnk_b["fromDate"] == "2026-01-05T00:00:00Z"
+    assert lnk_b["toDate"] == "2026-06-30T23:59:59Z"
+    assert lnk_b["includeDomains"] == ["docs.python.org"]
+    assert lnk_b["excludeDomains"] == ["w3schools.com"]
+    assert "-pinterest" in lnk_b["q"] and '-"paid course"' in lnk_b["q"]
+
+    # Parallel
+    par_b = captured["api.parallel.ai"]
+    pol = par_b["advanced_settings"]["source_policy"]
+    assert pol["after_date"] == "2026-01-05"
+    assert pol["before_date"] == "2026-06-30"
+    assert pol["include_domains"] == ["docs.python.org"]
+    assert pol["exclude_domains"] == ["w3schools.com"]
+    assert "-pinterest" in par_b["search_queries"][0]
+    assert '-"paid course"' in par_b["search_queries"][0]
+
+    # Perplexity
+    pplx_b = captured["api.perplexity.ai"]
+    assert pplx_b["search_after_date_filter"] == "01/05/2026"
+    assert pplx_b["search_before_date_filter"] == "06/30/2026"
+    assert "search_recency_filter" not in pplx_b
+    assert pplx_b["search_domain_filter"] == ["docs.python.org", "-w3schools.com"]
+    assert "-pinterest" in pplx_b["query"] and '-"paid course"' in pplx_b["query"]
+
 

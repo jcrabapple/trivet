@@ -879,13 +879,17 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                     "window": [r.hit for r in ranked[(page - 1) * per: page * per]],
                     "elapsed": 0.0, "fetch": fetch, "cached_age": hit["age_s"]}
 
-    # Operator site: narrows upstream scope; exclusions union with any active capsule.
+    # Operator site: narrows upstream scope; exclusions union with any active capsule,
+    # keeping explicit user -site: rules ahead of capsule defaults.
     cap_inc = active_cap.effective_provider_include() if active_cap else ()
     op_inc = parsed.provider_include()
     inc_domains = op_inc if op_inc else cap_inc
-    exc_list: list[str] = []
-    for d in (*(active_cap.effective_provider_exclude() if active_cap else ()),
-              *parsed.provider_exclude()):
+    user_exc: list[str] = []
+    for d in parsed.provider_exclude():
+        if d not in user_exc:
+            user_exc.append(d)
+    exc_list = list(user_exc)
+    for d in (active_cap.effective_provider_exclude() if active_cap else ()):
         if d not in exc_list:
             exc_list.append(d)
     opts = QueryOpts(
@@ -897,6 +901,8 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
         after_date=parsed.after,
         before_date=parsed.before,
         indie_web=bool(active_cap and active_cap.kind == "indie"),
+        include_paths=parsed.include_paths,
+        user_exclude_count=len(user_exc),
     )
     t0 = time.perf_counter()
     # Deep-tier engines are agentic retrievers that fetch and extract page content
