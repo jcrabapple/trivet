@@ -1136,6 +1136,43 @@ RECOMMENDED_CAVEAT = ("Perplexity and Keenable add extra coverage quickly alongs
 DEFAULT_ENGINES = RECOMMENDED
 
 
+CAPABILITY_MODES: tuple[str, ...] = ("web", "images", "news", "videos")
+CAPABILITY_LABELS: dict[str, str] = {
+    "web": "Web",
+    "images": "Images",
+    "news": "News",
+    "videos": "Videos",
+}
+
+
+def spec_capabilities(spec: Spec) -> tuple[str, ...]:
+    """Return the search modes supported by a provider spec in canonical order."""
+    caps = ["web"]
+    if spec.image_fn is not None:
+        caps.append("images")
+    if spec.news_fn is not None:
+        caps.append("news")
+    if spec.video_fn is not None:
+        caps.append("videos")
+    return tuple(caps)
+
+
+def supports_capability(spec: Spec, mode: str) -> bool:
+    if mode == "web":
+        return True
+    if mode == "images":
+        return spec.image_fn is not None
+    if mode == "news":
+        return spec.news_fn is not None
+    if mode == "videos":
+        return spec.video_fn is not None
+    return False
+
+
+def specs_for_capability(mode: str, specs: tuple[Spec, ...] | list[Spec] = SPECS) -> list[Spec]:
+    return [s for s in specs if supports_capability(s, mode)]
+
+
 def key_for(spec: Spec, env: dict[str, str]) -> str:
     for name in spec.env:
         if env.get(name):

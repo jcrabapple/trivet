@@ -1751,6 +1751,7 @@ async def search_page(
         q=prep.q, hits=data["window"], page=page, per=prep.per,
         total_unique=len(data["ranked"]), elapsed=data["elapsed"],
         results=data["results"], engines_on=set(prep.chosen), all_engines=prep.pool,
+        total_engines=ENGINES,
         time_range=prep.time_range, ss=prep.ss, theme=theme,
         cached_age=data["cached_age"], impression_id=impression_id,
         reps=data.get("reps"), new_tab=_cookie(request, "newtab") == "1",
@@ -1954,7 +1955,11 @@ async def keys_get(
     tested: Annotated[str | None, Query()] = None,
     removed: Annotated[str | None, Query()] = None,
     error: Annotated[str | None, Query()] = None,
+    capability: Annotated[str | None, Query()] = None,
 ) -> HTMLResponse:
+    cap = (capability or "").strip().lower()
+    if cap not in providers.CAPABILITY_MODES:
+        cap = ""
     message = ""
     message_kind = "saved"
     if tested:
@@ -2000,7 +2005,8 @@ async def keys_get(
         breakers={s.name: providers.breaker_status(s.name) for s in SPECS},
         is_error=(message_kind == "error"),
         message_kind=message_kind,
-        auth_enabled=_auth_enabled()))
+        auth_enabled=_auth_enabled(),
+        capability=cap))
     if set_local_cookie:
         resp.set_cookie(
             _LOCAL_CSRF_COOKIE, set_local_cookie,
@@ -2018,49 +2024,51 @@ async def keys_post(request: Request) -> Response:
     if not _same_origin(request):
         return _redirect_status("/settings/keys", "error", "Cross-site request blocked.")
     form = await _str_form(request)
+    cap = form.get("capability", "").strip().lower()
+    redirect_path = f"/settings/keys?capability={cap}" if cap in providers.CAPABILITY_MODES else "/settings/keys"
     submitted_csrf = form.get("csrf", "")
     expected_csrf = _csrf(request)
     if not expected_csrf and _auth_enabled() and _basic_ok(request.headers.get("authorization", "")):
         expected_csrf = _form_csrf(request)
     if not expected_csrf or not submitted_csrf or not hmac.compare_digest(submitted_csrf, expected_csrf):
-        return _redirect_status("/settings/keys", "error", "Bad or expired form token.")
+        return _redirect_status(redirect_path, "error", "Bad or expired form token.")
     key = form.get("key", "")
     valid = {name for spec in SPECS for name in spec.env}
     if key not in valid:
-        return _redirect_status("/settings/keys", "error", "Unknown key name.")
+        return _redirect_status(redirect_path, "error", "Unknown key name.")
     matching_specs = [s for s in SPECS if key in s.env]
     action = form.get("action", "save")
     try:
         if action == "test":
             spec = matching_specs[0] if matching_specs else None
             if not spec:
-                return _redirect_status("/settings/keys", "error", "Unknown engine.")
+                return _redirect_status(redirect_path, "error", "Unknown engine.")
             res = await run_engine(CLIENT, spec, "trivet", 1, ENV, 8.0, QueryOpts(),
                                    mode="web", bypass_breaker=True)
             if res.ok:
                 msg = f"{spec.label}: OK ({res.ms}ms, {len(res.hits)} result{'s' if len(res.hits) != 1 else ''})"
-                return _redirect_status("/settings/keys", "tested", msg)
-            return _redirect_status("/settings/keys", "error", _format_key_test_error(spec.label, res.error))
+                return _redirect_status(redirect_path, "tested", msg)
+            return _redirect_status(redirect_path, "error", _format_key_test_error(spec.label, res.error))
         if action == "delete":
             secrets_store.delete(key)
             for s in matching_specs:
                 providers.breaker_reset(s.name)
             _reload_engines()
-            return _redirect_status("/settings/keys", "removed", key)
+            return _redirect_status(redirect_path, "removed", key)
         value = form.get("value", "").strip()
         if not value:
-            return RedirectResponse("/settings/keys", status_code=303)
+            return RedirectResponse(redirect_path, status_code=303)
         secrets_store.save(key, value)
     except secrets_store.NoSecret as exc:
-        return _redirect_status("/settings/keys", "error", str(exc))
+        return _redirect_status(redirect_path, "error", str(exc))
     except ValueError as exc:
-        return _redirect_status("/settings/keys", "error", str(exc))
+        return _redirect_status(redirect_path, "error", str(exc))
     except Exception as exc:  # noqa: BLE001 - SQLite errors should not 500
-        return _redirect_status("/settings/keys", "error", f"Could not update key: {type(exc).__name__}")
+        return _redirect_status(redirect_path, "error", f"Could not update key: {type(exc).__name__}")
     for s in matching_specs:
         providers.breaker_reset(s.name)
     _reload_engines()
-    return _redirect_status("/settings/keys", "saved", key)
+    return _redirect_status(redirect_path, "saved", key)
 
 
 @app.get("/stats", response_class=HTMLResponse)

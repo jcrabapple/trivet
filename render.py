@@ -22,8 +22,11 @@ from _version import __version__ as VERSION
 import capsules
 import domains
 from merge import MergedHit
-from providers import (BY_NAME, EngineResult, RECOMMENDED, RECOMMENDED_CAVEAT,
-                       RECOMMENDED_NOTE, Spec, fmt_news_age, fmt_video_age)
+from providers import (BY_NAME, CAPABILITY_LABELS, CAPABILITY_MODES, SPECS,
+                       EngineResult, RECOMMENDED, RECOMMENDED_CAVEAT,
+                       RECOMMENDED_NOTE, Spec, fmt_news_age, fmt_video_age,
+                       spec_capabilities, specs_for_capability,
+                       supports_capability)
 import smallweb
 import thumb_proxy
 
@@ -536,6 +539,26 @@ article.vres.kb-active{position:relative;z-index:1;background:color-mix(in srgb,
 .none-actions a:hover{background:var(--chip);text-decoration:none}
 .none-actions a.primary{background:var(--accent);border-color:var(--accent);
   color:var(--accent-fg);font-weight:600}
+.setup-card{max-width:540px;margin:22px 0 8px;padding:20px;border:1px solid var(--line);
+  border-radius:12px;background:var(--field)}
+.setup-title{margin:0 0 8px;font-size:16px;font-weight:600;line-height:1.35;color:var(--fg)}
+.setup-desc{margin:0 0 16px;font-size:13.5px;line-height:1.55;color:var(--muted)}
+.setup-list{border:1px solid var(--line);border-radius:8px;background:var(--card);
+  margin:0 0 18px;overflow:hidden}
+.setup-row{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:10px 14px;flex-wrap:wrap}
+.setup-row+.setup-row{border-top:1px solid var(--line)}
+.setup-eng{font-size:14px;font-weight:500;color:var(--fg)}
+.setup-env{font:12px/1.3 ui-monospace,SFMono-Regular,monospace;color:var(--muted);
+  background:var(--field);border:1px solid var(--line);border-radius:6px;padding:2px 8px}
+.setup-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.setup-actions a{display:inline-flex;align-items:center;justify-content:center;min-height:38px;
+  padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:var(--field);
+  color:var(--fg);font-size:13.5px;font-weight:500;text-decoration:none}
+.setup-actions a:hover{background:var(--chip);text-decoration:none}
+.setup-actions a.primary{background:var(--accent);border-color:var(--accent);
+  color:var(--accent-fg);font-weight:600}
+.setup-actions a.primary:hover{filter:brightness(.94);text-decoration:none}
 footer{border-top:1px solid var(--line);margin-top:34px;padding:16px 0 40px;
   color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
 footer a{color:var(--muted);text-decoration:none}
@@ -2654,10 +2677,113 @@ def _quote_query(q: str, parsed_query=None) -> tuple[str, str]:
     return " ".join(parts), bare
 
 
+def _join_list(items: list[str]) -> str:
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return ", ".join(items[:-1]) + f", and {items[-1]}"
+
+
+def _zero_engine_setup_card(
+    mode: str,
+    q: str,
+    *,
+    total_engines: list[Spec] | None,
+    time_range: str,
+    ss: str,
+    personalized: bool,
+    order: str,
+    verbatim: bool,
+) -> str:
+    cap_mode = mode if mode in CAPABILITY_MODES else "web"
+    titles = {
+        "videos": "Video search needs an API key",
+        "images": "Image search needs an API key",
+        "news": "News search needs an API key",
+        "web": "Web search needs an API key",
+    }
+    base_descs = {
+        "videos": "Add a key for a video-capable engine to search videos:",
+        "images": "Add a key for an image-capable engine to search images:",
+        "news": "Add a key for a news-capable engine to search news:",
+        "web": "Add a key for a search engine to search the web:",
+    }
+    cta_labels = {
+        "videos": "Configure video API keys",
+        "images": "Configure image API keys",
+        "news": "Configure news API keys",
+        "web": "Configure API keys",
+    }
+    covered = (
+        [
+            CAPABILITY_LABELS[m]
+            for m in CAPABILITY_MODES
+            if m != cap_mode and any(supports_capability(s, m) for s in total_engines)
+        ]
+        if total_engines
+        else []
+    )
+    prefix = f"Your current setup covers {_join_list(covered)}. " if covered else ""
+    desc = prefix + base_descs[cap_mode]
+
+    capable_specs = specs_for_capability(cap_mode, SPECS)
+    rows_html = []
+    for spec in capable_specs:
+        env_name = spec.env[0] if spec.env else ""
+        env_html = f'<code class="setup-env">{escape(env_name)}</code>' if env_name else ""
+        rows_html.append(
+            f'<div class="setup-row">'
+            f'<span class="setup-eng">{escape(spec.label)}</span>'
+            f'{env_html}</div>'
+        )
+    list_html = f'<div class="setup-list">{"".join(rows_html)}</div>' if rows_html else ""
+
+    keys_href = f"/settings/keys?capability={cap_mode}"
+    actions = [f'<a class="primary" href="{escape(keys_href)}">{escape(cta_labels[cap_mode])}</a>']
+    if cap_mode != "web":
+        web_params: dict[str, str] = {"q": q} if q else {}
+        if time_range and time_range != "any":
+            web_params["time"] = time_range
+        if ss and ss != "moderate":
+            web_params["ss"] = ss
+        if not personalized:
+            web_params["personalized"] = "0"
+        if order in ("recency", "website"):
+            web_params["order"] = order
+        if verbatim:
+            web_params["verbatim"] = "1"
+        web_href = ("/search?" + urlencode(web_params)) if q else "/"
+        actions.append(f'<a href="{escape(web_href)}">Search Web instead</a>')
+
+    return (
+        f'<section class="setup-card" aria-labelledby="setup-heading">'
+        f'<h2 class="setup-title" id="setup-heading">{escape(titles[cap_mode])}</h2>'
+        f'<p class="setup-desc">{escape(desc)}</p>'
+        f'{list_html}'
+        f'<div class="setup-actions">{"".join(actions)}</div>'
+        f'</section>'
+    )
+
+
+def _footer_engine_count(mode: str, tab_count: int, total_count: int | None) -> str:
+    if mode in ("images", "news", "videos"):
+        tab_noun = {"images": "image", "news": "news", "videos": "video"}[mode]
+        tab_part = f"{tab_count} {tab_noun} {'engine' if tab_count == 1 else 'engines'}"
+        if total_count is not None and total_count != tab_count:
+            total_part = f"{total_count} {'engine' if total_count == 1 else 'engines'} total"
+            return f"{tab_part} · {total_part}"
+        return f"{tab_part} available"
+    return f"{tab_count} {'engine' if tab_count == 1 else 'engines'} available"
+
+
 def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  total_unique: int, elapsed: float, results: list[EngineResult],
                  engines_on: set[str], all_engines: list[Spec], time_range: str,
                  ss: str, theme: str = "", error: str = "",
+                 total_engines: list[Spec] | None = None,
                  cached_age: float | None = None,
                  impression_id: str = "",
                  reps: dict | None = None,
@@ -2706,9 +2832,14 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                              order=order, verbatim=verbatim)
     fail_box = _error_banner(failed, by_name, refresh_url)
 
-    noun = "engine" if len(ok) == 1 else "engines"
-    answered = (f'all {len(ok)} {noun} answered' if len(ok) == len(engines_on)
-                else f'{len(ok)} of {len(engines_on)} engines answered')
+    has_engines = bool(all_engines)
+    if not engines_on:
+        answered = "no engines queried"
+    elif len(ok) == len(engines_on):
+        noun = "engine" if len(ok) == 1 else "engines"
+        answered = f'all {len(ok)} {noun} answered'
+    else:
+        answered = f'{len(ok)} of {len(engines_on)} engines answered'
     # separate spans so a phone wraps between phrases, never inside one
     if cached_age is None:
         timing = f'<span>{elapsed:.2f}s</span>'
@@ -2866,11 +2997,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     if not body_hits and not instant_only:
         kind = {"images": "images", "news": "news articles", "videos": "videos"}.get(mode, "results")
         if not all_engines:
-            cap_name = {"images": "images", "news": "news", "videos": "video"}.get(mode)
-            msg = (f'No {cap_name}-capable engines are configured.'
-                   if cap_name else "No search engines are configured.")
-            body_hits = (f'<div class="none"><p class="none-title">{msg}</p>'
-                         f'<div class="none-actions"><a class="primary" href="/settings/keys">Add an API key</a></div></div>')
+            body_hits = _zero_engine_setup_card(
+                mode, q, total_engines=total_engines,
+                time_range=time_range, ss=ss, personalized=personalized,
+                order=order, verbatim=verbatim,
+            )
         elif failed and not ok:
             body_hits = (f'<div class="none"><p class="none-title">All search engines failed for <b>{escape(q)}</b>.</p>'
                          f'<p class="none-hint">Check your API keys or retry this search.</p>'
@@ -3007,7 +3138,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     )
     instant_html = _instant_card(instant_answer, web_url=web_fallback_url)
     diag_open = " open" if (total_unique == 0 or (results and not ok)) else ""
-    status_html = "" if instant_only else f"""  <div class="status">
+    status_html = "" if (instant_only or not has_engines) else f"""  <div class="status">
     <div class="status-main">
       <span class="count">{count_plain}</span>
       <span class="ssep" aria-hidden="true">·</span>
@@ -3030,7 +3161,11 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
       </div>
     </details>
   </div>"""
-    pages_html = "" if instant_only else f'<nav class="pages" aria-label="Result pages">{"".join(pages[0] + pages[1] + pages[2])}</nav>'
+    show_pages = bool(has_engines and not instant_only and (hits or page > 1))
+    pages_html = (
+        f'<nav class="pages" aria-label="Result pages">{"".join(pages[0] + pages[1] + pages[2])}</nav>'
+        if show_pages else ""
+    )
 
     ops_html = ""
     if parsed_query is not None and getattr(parsed_query, "has_operators", False):
@@ -3150,9 +3285,13 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   {_nav("/search", auth_enabled, prefs_href=prefs_href)}
 </div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized, order=order, verbatim=verbatim)}</div></header>"""
     h1_text = f"Search results for {q}" if q else "Search results"
+    filters_html = (
+        _filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized), order=order, verbatim=verbatim)
+        if has_engines else ""
+    )
     main_html = f"""  <h1 class="sr-only">{escape(h1_text)}</h1>
   {top_err}
-  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized), order=order, verbatim=verbatim)}
+  {filters_html}
   {ops_html}
 {status_html}
   {domain_banner_html}
@@ -3162,7 +3301,10 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
   {body_hits}
   {img_dialog}
   {pages_html}"""
-    footer = f"""<footer><span>trivet</span><span>{len(all_engines)} engines available</span>
+    footer_count = _footer_engine_count(
+        mode, len(all_engines), len(total_engines) if total_engines is not None else None
+    )
+    footer = f"""<footer><span>trivet</span><span>{escape(footer_count)}</span>
   <span>RRF fusion</span><a href="/settings/keys">API keys</a>
   <a href="{escape(prefs_href)}">Preferences</a>
   <a href="/settings/capsules">Capsules</a><a href="/settings/domains">Domains</a>
@@ -4047,10 +4189,13 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
               suggest: bool = False, *, health: dict[str, dict] | None = None,
               breakers: dict[str, dict | None] | None = None,
               is_error: bool = False, message_kind: str = "saved",
-              auth_enabled: bool = False) -> str:
+              auth_enabled: bool = False,
+              capability: str = "") -> str:
     """API keys: write-only in the UI, encrypted at rest by secrets_store."""
     health = health or {}
     breakers = breakers or {}
+    cap = capability if capability in CAPABILITY_MODES else ""
+    shown_engines = specs_for_capability(cap, engines) if cap else list(engines)
     source_labels = {"env": "Environment", ".env": ".env file", "infisical": "Infisical"}
     source_badges = {"env": "env", ".env": ".env", "infisical": "infisical"}
     if is_error and message_kind == "saved":
@@ -4135,11 +4280,17 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
             value="save",
             disabled=not can_store,
         )
+        cap_tags = "".join(
+            f'<span class="kcap{" is-match" if c == cap else ""}">{escape(CAPABILITY_LABELS[c])}</span>'
+            for c in spec_capabilities(spec)
+        )
+        cap_hidden = f'\n      <input type="hidden" name="capability" value="{escape(cap)}">' if cap else ""
         return f"""<form class="krow" method="post" action="/settings/keys" autocomplete="off">
       <input type="hidden" name="csrf" value="{escape(csrf)}">
-      <input type="hidden" name="key" value="{escape(key_name)}">
+      <input type="hidden" name="key" value="{escape(key_name)}">{cap_hidden}
       <div class="kname"><h2 class="srow-title">{escape(spec.label)}</h2>
-        <span class="ksub">{escape(spec.tier)} · {escape(key_name)}</span></div>
+        <span class="ksub">{escape(spec.tier)} · {escape(key_name)}</span>
+        <div class="kcaps" aria-label="Supported search tabs">{cap_tags}</div></div>
       <div class="kstate-cell">{state}</div>
       <input class="kinput" type="text" name="value" placeholder="paste key"
              aria-label="API key for {escape(spec.label)}"
@@ -4149,7 +4300,33 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
       <div class="kacts">{save_btn}{test_btn}{remove}</div>
     </form>"""
 
-    rows_list = _settings_list([row(s) for s in engines], "keys")
+    cap_pills = [
+        f'<a class="kcap-pill{" on" if not cap else ""}"'
+        f'{" aria-current=\"true\"" if not cap else ""} href="/settings/keys">All</a>'
+    ]
+    for mode_key in CAPABILITY_MODES:
+        active_cls = " on" if cap == mode_key else ""
+        aria = ' aria-current="true"' if cap == mode_key else ""
+        cap_pills.append(
+            f'<a class="kcap-pill{active_cls}"{aria} '
+            f'href="/settings/keys?capability={escape(mode_key)}">{escape(CAPABILITY_LABELS[mode_key])}</a>'
+        )
+    cap_note = ""
+    if cap:
+        cap_label = CAPABILITY_LABELS[cap]
+        cap_note = (
+            f'<div class="kcap-note">'
+            f'<span>Showing {len(shown_engines)} of {len(engines)} engines supporting '
+            f'<b>{escape(cap_label)}</b>.</span>'
+            f'<a class="kcap-reset" href="/settings/keys">Show all engines</a>'
+            f'</div>'
+        )
+    cap_bar = (
+        f'<div class="kcap-bar">'
+        f'<nav class="kcap-pills" aria-label="Filter engines by capability">{"".join(cap_pills)}</nav>'
+        f'{cap_note}</div>'
+    )
+    rows_list = _settings_list([row(s) for s in shown_engines], "keys")
     banner = ""
     if not can_store:
         banner = (
@@ -4177,6 +4354,7 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
   Keys are encrypted with AES-256-GCM before they touch the database, and the page
   only ever shows the last four characters. Leaving a field blank changes nothing.</p>
   {banner}{msg}
+  {cap_bar}
   {rows_list}
   <p style="color:var(--muted);font-size:12px;margin-top:16px">
   An engine appears in Preferences as soon as its key is saved. Keys set here win over
@@ -4195,6 +4373,24 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
 .kstate.off{color:var(--muted)}
 .ktag{display:inline-flex;align-items:center;font-size:10.5px;padding:1px 6px;border-radius:5px;
   border:1px solid var(--line);background:var(--chip);color:var(--muted);font-weight:500}
+.kcaps{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.kcap{display:inline-flex;align-items:center;font-size:10.5px;line-height:1.3;padding:1px 6px;
+  border-radius:5px;border:1px solid var(--line);background:var(--chip);color:var(--muted);
+  font-weight:500}
+.kcap.is-match{border-color:color-mix(in srgb,var(--accent) 45%,transparent);
+  background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);font-weight:600}
+.kcap-bar{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.kcap-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.kcap-pill{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;
+  border:1px solid var(--line);background:var(--field);color:var(--muted);
+  font-size:12.5px;font-weight:500;text-decoration:none}
+.kcap-pill:hover{background:var(--chip);color:var(--fg);text-decoration:none}
+.kcap-pill.on{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}
+.kcap-note{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;
+  padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);
+  font-size:12.5px;color:var(--muted)}
+.kcap-note b{color:var(--fg)}
+.kcap-reset{font-weight:600;color:var(--link);text-decoration:underline;text-underline-offset:2px}
 .kcool{color:var(--danger);font-size:11px;font-family:ui-monospace,SFMono-Regular,monospace}
 .kinput{width:100%;min-width:0;border:1px solid var(--line);border-radius:7px;
   background:var(--field);color:var(--fg);padding:7px 9px;font:inherit;font-size:13px;
