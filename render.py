@@ -302,13 +302,27 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
 @keyframes qpulse{0%,100%{opacity:.25}50%{opacity:.9}}
 @media (prefers-reduced-motion:reduce){.qdot,.qskel-line{animation:none;opacity:.65}}
 .qfoot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
-  margin-top:auto;padding-top:10px;font-size:12px;color:var(--muted)}
+  margin-top:10px;padding-top:10px;font-size:12px;color:var(--muted)}
+.quick.qloading .qfoot,.quick.qpending .qfoot{margin-top:auto}
 .qactions{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
-.qretry,.qcopy,.qaction{border:1px solid var(--line);background:var(--field);color:var(--fg);
+.qhead-actions{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.qretry,.qcopy,.qaction,.qask{border:1px solid color-mix(in srgb,var(--accent) 20%,var(--line));
+  background:var(--field);color:var(--fg);
   border-radius:7px;padding:4px 10px;font:inherit;font-size:12px;font-weight:500;
-  cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;min-height:28px}
-.qretry:hover,.qcopy:hover,.qaction:hover{background:var(--chip);text-decoration:none}
-.qcopy{margin-left:auto}
+  cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px;min-height:28px;
+  white-space:nowrap}
+.qretry:hover,.qcopy:hover,.qaction:hover,.qask:hover{background:var(--chip);text-decoration:none}
+.qregen svg{width:13px;height:13px;flex:0 0 auto;color:var(--muted)}
+.qprovider{border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));
+  background:var(--field);color:var(--fg);border-radius:6px;
+  padding:2px 8px;font:inherit;font-size:12px;font-weight:500;min-height:26px;cursor:pointer}
+.qprovider:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+.qfollow{display:flex;align-items:center;gap:8px;width:100%}
+.qfollow-in{flex:1;min-width:0;border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));
+  background:var(--field);color:var(--fg);border-radius:7px;padding:6px 11px;
+  font:inherit;font-size:13.5px;min-height:34px}
+.qfollow-in::placeholder{color:var(--muted)}
+.qask{min-height:34px;padding:6px 14px}
 .qerror-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .qnoscript{margin:8px 0 0;font-size:12px;color:var(--muted)}
 .qa-btn{margin-left:auto;display:inline-flex;align-items:center;gap:6px;min-height:30px;
@@ -358,7 +372,7 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
 .qsources summary{cursor:pointer;color:var(--muted);min-height:28px;padding:4px 0;font-weight:500;
   list-style:none;display:inline-flex;align-items:center;gap:5px}
 .qsources summary::-webkit-details-marker{display:none}
-.qsources summary::after{content:"\25be";font-size:11px;transition:transform .12s}
+.qsources summary::after{content:"▾";font-size:11px;transition:transform .12s}
 .qsources[open] summary::after{transform:rotate(180deg)}
 .qsources summary:hover{color:var(--fg);text-decoration:underline;text-underline-offset:3px}
 .qsources ol{margin:6px 0 0;padding-left:22px}
@@ -1317,8 +1331,8 @@ document.addEventListener('click',e=>{
       const api = (card && card.dataset.answerUrl) || lastApiUrl;
       if (!api) return;
       loadAnswer(withNoCache(api), (card && card.dataset.fallbackUrl) || lastFallback,
-                 (card && card.dataset.engineLabel) || lastLabel,
-                 (card && card.dataset.prefsUrl) || lastPrefs, true);
+                 (card && (card.dataset.answerLabel || card.dataset.engineLabel)) || lastLabel,
+                 (card && (card.dataset.answerPrefs || card.dataset.prefsUrl)) || lastPrefs, true);
       return;
     }
     const btn = e.target.closest && e.target.closest('a.qa-btn[data-answer-url]');
@@ -1326,6 +1340,59 @@ document.addEventListener('click',e=>{
     e.preventDefault();
     loadAnswer(btn.dataset.answerUrl, btn.href,
                btn.dataset.engineLabel || '', btn.dataset.prefsUrl || '/preferences', false);
+  });
+  document.addEventListener('change', e => {
+    const sel = e.target.closest && e.target.closest('select[data-answer-provider]');
+    if (!sel) return;
+    const card = sel.closest('.quick');
+    if (!card) return;
+    const engine = (sel.value || '').trim();
+    if (!engine) return;
+    let baseQ = (card.dataset.answerQuery || '').trim();
+    if (!baseQ) {
+      const api = card.dataset.answerUrl || lastApiUrl;
+      if (api) {
+        try { baseQ = (new URL(api, window.location.origin).searchParams.get('q') || '').trim(); }
+        catch (_) { baseQ = ''; }
+      }
+    }
+    if (!baseQ) return;
+    const opt = sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+    const label = (opt && opt.textContent ? opt.textContent.trim() : '') || engine;
+    const params = new URLSearchParams({q: baseQ, engine});
+    const url = '/api/answer?' + params.toString();
+    loadAnswer(url, card.dataset.fallbackUrl || lastFallback, label,
+               card.dataset.answerPrefs || card.dataset.prefsUrl || lastPrefs, true);
+  });
+  document.addEventListener('submit', e => {
+    const form = e.target.closest && e.target.closest('form[data-answer-followup]');
+    if (!form) return;
+    e.preventDefault();
+    const card = form.closest('.quick');
+    const input = form.querySelector('input[name="q"]');
+    const followUp = input ? input.value.trim() : '';
+    if (!followUp) { if (input) input.focus(); return; }
+    const baseQ = (card && card.dataset.answerQuery ? card.dataset.answerQuery : '').trim();
+    const sep = ' — ';
+    let combined = baseQ ? (baseQ + sep + followUp) : followUp;
+    if (combined.length > 512) {
+      if (followUp.length >= 512) {
+        combined = followUp.slice(0, 512).trim();
+      } else {
+        const budget = 512 - sep.length - followUp.length;
+        combined = budget > 0 ? (baseQ.slice(0, budget).trimEnd() + sep + followUp) : followUp;
+      }
+    }
+    const sel = card && card.querySelector('select[data-answer-provider]');
+    const engine = ((sel && sel.value) || (card && card.dataset.answerEngine) || '').trim();
+    const opt = sel && sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+    const label = (opt && opt.textContent ? opt.textContent.trim() : '')
+      || (card && (card.dataset.answerLabel || card.dataset.engineLabel)) || lastLabel;
+    const params = new URLSearchParams({q: combined});
+    if (engine) params.set('engine', engine);
+    const url = '/api/answer?' + params.toString();
+    loadAnswer(url, (card && card.dataset.fallbackUrl) || lastFallback, label,
+               (card && (card.dataset.answerPrefs || card.dataset.prefsUrl)) || lastPrefs, true);
   });
 })();
 """
@@ -2398,7 +2465,8 @@ def _answer_inline(text: str, visible_sources: list[tuple[object, str]],
 
 
 def _quick_answer(answer, new_tab: bool = False, *, query: str = "",
-                  sync_url: str = "", prefs_url: str = "/preferences") -> str:
+                  sync_url: str = "", prefs_url: str = "/preferences",
+                  answer_providers: list[tuple[str, str]] | None = None) -> str:
     if answer is None:
         return ""
     spec = BY_NAME.get(answer.engine)
@@ -2411,29 +2479,64 @@ def _quick_answer(answer, new_tab: bool = False, *, query: str = "",
         timing = f"{answer.ms / 1000:.1f}s"
         timing_title = "Answer provider latency"
     target = ' target="_blank"' if new_tab else ""
-    copy_btn = '<button type="button" class="qcopy">Copy</button>' if answer.ok else ""
+    api_url = ""
+    if query:
+        api_url = "/api/answer?" + urlencode({"q": query, "engine": answer.engine})
+    prefs_href = prefs_url or "/preferences"
+    providers_list = list(answer_providers or [])
+    multi_provider = len(providers_list) >= 2
+    if multi_provider:
+        if not any(name == answer.engine for name, _ in providers_list):
+            providers_list = [(answer.engine, label), *providers_list]
+        opts = "".join(
+            f'<option value="{escape(name)}"{" selected" if name == answer.engine else ""}>'
+            f'{escape(lbl)}</option>'
+            for name, lbl in providers_list
+        )
+        engine_html = (
+            f'<select class="qprovider" aria-label="Quick answer provider" '
+            f'data-answer-provider="1">{opts}</select>'
+        )
+    else:
+        engine_html = f'<span class="qengine">{escape(label)}</span>'
+    head_actions = ""
+    if answer.ok:
+        regen_btn = ""
+        if api_url:
+            regen_icon = (
+                '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+                'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+                '<path d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9'
+                'm11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>'
+            )
+            regen_btn = (
+                f'<button type="button" class="qretry qregen" data-answer-retry="1" '
+                f'title="Regenerate answer (bypass cache)">{regen_icon}<span>Regenerate</span></button>'
+            )
+        head_actions = (
+            f'<div class="qhead-actions">{regen_btn}'
+            f'<button type="button" class="qcopy">Copy</button></div>'
+        )
     head = (f'<div class="qhead"><h2 id="quick-answer-title">Quick answer</h2>'
             f'<span class="qsep" aria-hidden="true">·</span>'
-            f'<span class="qengine">{escape(label)}</span>'
-            f'<span class="qmeta" title="{timing_title}">{escape(timing)}</span>{copy_btn}</div>')
+            f'{engine_html}'
+            f'<span class="qmeta" title="{timing_title}">{escape(timing)}</span>{head_actions}</div>')
+    fallback_attr = f' data-fallback-url="{escape(sync_url)}"' if sync_url else ""
+    data_attrs = (
+        f' data-answer-query="{escape(query)}"'
+        f' data-answer-engine="{escape(answer.engine)}"'
+        f' data-answer-label="{escape(label)}"'
+        f' data-answer-prefs="{escape(prefs_href)}"'
+        f' data-answer-url="{escape(api_url)}"'
+        f'{fallback_attr}'
+    )
     if not answer.ok:
-        api_url = ""
-        if query:
-            api_url = "/api/answer?" + urlencode({"q": query, "engine": answer.engine})
         retry_sync = ""
         if sync_url:
             sep = "&" if "?" in sync_url else "?"
             nojs_url = sync_url if "nocache=" in sync_url else f"{sync_url}{sep}nocache=1"
             retry_sync = f'<noscript><p class="qnoscript"><a href="{escape(nojs_url)}">Retry without JavaScript</a></p></noscript>'
-        prefs_href = prefs_url or "/preferences"
         retry_btn = '<button type="button" class="qretry" data-answer-retry="1">Retry</button>' if api_url else ""
-        data_attrs = (
-            f' data-answer-query="{escape(query)}"'
-            f' data-answer-engine="{escape(answer.engine)}"'
-            f' data-answer-label="{escape(label)}"'
-            f' data-answer-prefs="{escape(prefs_href)}"'
-            f' data-answer-url="{escape(api_url)}"'
-        )
         return (f'<aside class="quick" aria-labelledby="quick-answer-title"{data_attrs}>{head}'
                 f'<div class="qerror-row"><p class="qerror">{escape(label)} could not answer: '
                 f'{escape(answer.error or "unknown error")} Web results are unaffected.</p></div>'
@@ -2453,8 +2556,22 @@ def _quick_answer(answer, new_tab: bool = False, *, query: str = "",
         sources = (f'<details class="qsources"><summary>{len(visible_sources)} '
                    f'{"source" if len(visible_sources) == 1 else "sources"}</summary>'
                    f'<ol>{rows}</ol></details>')
-    return (f'<aside class="quick" aria-labelledby="quick-answer-title">{head}'
-            f'<div class="qbody">{content}</div>{sources}</aside>')
+    follow_form = (
+        '<form class="qfollow" method="get" action="/search" data-answer-followup="1">'
+        '<input type="hidden" name="answer" value="1">'
+        '<input type="text" class="qfollow-in" name="q" '
+        'placeholder="Ask a follow-up question…" aria-label="Ask a follow-up question" '
+        'autocomplete="off" maxlength="400" required>'
+        '<button type="submit" class="qask">Ask</button>'
+        '</form>'
+    )
+    switch_fallback = (
+        f'<a class="qaction" href="{escape(prefs_href)}">Switch provider</a>'
+        if not multi_provider else ""
+    )
+    foot = f'<div class="qfoot">{follow_form}{switch_fallback}</div>'
+    return (f'<aside class="quick" aria-labelledby="quick-answer-title"{data_attrs}>{head}'
+            f'<div class="qbody">{content}</div>{sources}{foot}</aside>')
 
 
 _SWATCH_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -2494,9 +2611,15 @@ def _instant_card(answer, web_url: str = "") -> str:
 
 
 def _quick_answer_pending(engine: str, api_url: str, fallback_url: str,
-                          prefs_url: str = "/preferences") -> str:
+                          prefs_url: str = "/preferences",
+                          answer_providers: list[tuple[str, str]] | None = None) -> str:
     spec = BY_NAME.get(engine)
     label = spec.label if spec else engine
+    multi_provider = len(answer_providers or []) >= 2
+    foot = (
+        "" if multi_provider
+        else f'<div class="qfoot"><a class="qaction" href="{escape(prefs_url)}">Switch provider</a></div>'
+    )
     return (
         f'<aside class="quick qpending qloading" aria-labelledby="quick-answer-title" '
         f'aria-busy="true" data-answer-url="{escape(api_url)}" '
@@ -2511,7 +2634,7 @@ def _quick_answer_pending(engine: str, api_url: str, fallback_url: str,
         f'<div class="qskel" aria-hidden="true">'
         f'<div class="qskel-line"></div><div class="qskel-line mid"></div>'
         f'<div class="qskel-line short"></div></div>'
-        f'<div class="qfoot"><a class="qaction" href="{escape(prefs_url)}">Switch provider</a></div>'
+        f'{foot}'
         f'<noscript><p class="qnoscript">JavaScript is off — '
         f'<a href="{escape(fallback_url)}">load quick answer →</a> '
         f'(reuses cached web results).</p></noscript></aside>'
@@ -2677,6 +2800,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  answer_pending: bool = False,
                  answer_engine_name: str = "",
                  answer_available: bool = False,
+                 answer_providers: list[tuple[str, str]] | None = None,
                  nocache: bool = False,
                  img_size: str = "",
                  duration: str = "",
@@ -3063,10 +3187,12 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 
     if quick_answer is not None:
         qa_slot_inner = _quick_answer(quick_answer, new_tab, query=q,
-                                      sync_url=qa_fallback_url, prefs_url=prefs_href)
+                                      sync_url=qa_fallback_url, prefs_url=prefs_href,
+                                      answer_providers=answer_providers)
     elif answer_pending and answer_engine_name:
         qa_slot_inner = _quick_answer_pending(answer_engine_name, qa_api_url,
-                                              qa_fallback_url, prefs_url=prefs_href)
+                                              qa_fallback_url, prefs_url=prefs_href,
+                                              answer_providers=answer_providers)
     else:
         qa_slot_inner = ""
 

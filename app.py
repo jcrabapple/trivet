@@ -1764,6 +1764,7 @@ async def search_page(
         answer_pending=answer_pending,
         answer_engine_name=ans_engine,
         answer_available=can_answer,
+        answer_providers=[(s.name, s.label) for s in _answer_specs()],
         nocache=bool(nocache),
         img_size=prep.img_size,
         duration=prep.duration,
@@ -2455,7 +2456,12 @@ async def api_answer(
             "cached_age_s": res.cached_age,
             "error": res.error or None,
         }, headers={"Cache-Control": "no-store"})
-    html = render._quick_answer(res, new_tab=_cookie(request, "newtab") == "1", query=q)
+    html = render._quick_answer(
+        res,
+        new_tab=_cookie(request, "newtab") == "1",
+        query=q,
+        answer_providers=[(s.name, s.label) for s in _answer_specs()],
+    )
     return JSONResponse({
         "ok": res.ok,
         "engine": res.engine,
