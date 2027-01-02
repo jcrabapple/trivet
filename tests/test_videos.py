@@ -606,3 +606,94 @@ def test_videos_order_verbatim_cache_reuse_and_exports(env, monkeypatch):
     assert payload["results"][0]["proxy_thumb_url"].startswith("/img?")
     assert len(calls) == 1
 
+
+def test_video_thumbnail_fallback_markup_and_css(env):
+    render = _fresh("render")
+    merge_mod = _fresh("merge")
+    providers = _fresh("providers")
+
+    proxied_hit = merge_mod.MergedHit(
+        title='Crust of Rust: "async" & await',
+        url="https://www.youtube.com/watch?v=abc123",
+        engines=["brave"],
+        thumb_url="https://imgs.search.brave.com/thumb1.jpg",
+        duration="14:28",
+        channel="Jon Gjengset",
+    )
+    html_proxied = render._video_result(proxied_hit, providers.BY_NAME, position=1)
+    assert 'class="vthumb"' in html_proxied
+    assert 'aria-label="Crust of Rust: &quot;async&quot; &amp; await"' in html_proxied
+    assert 'alt=""' in html_proxied
+    assert "onerror=" not in html_proxied.lower()
+    assert '<div class="vthumb-empty" aria-hidden="true" hidden>' in html_proxied
+    assert '<span class="vdur">14:28</span>' in html_proxied
+
+    empty_hit = merge_mod.MergedHit(
+        title="No thumbnail clip",
+        url="https://vimeo.com/999",
+        engines=["brave"],
+        thumb_url="",
+        duration="04:12",
+    )
+    html_empty = render._video_result(empty_hit, providers.BY_NAME, position=2)
+    assert 'aria-label="No thumbnail clip"' in html_empty
+    assert "<img " not in html_empty
+    assert '<div class="vthumb-empty" aria-hidden="true"><svg' in html_empty
+
+    assert "color:var(--muted)" in render.CSS
+    assert ".vthumb:visited{color:var(--muted)}" in render.CSS
+    assert ".vthumb img[hidden],.vthumb.is-broken img{display:none}" in render.CSS
+    assert ".vthumb-empty[hidden]{display:none}" in render.CSS
+    assert ".dmenu.dmenu-left{left:0;right:auto}" in render.CSS
+    assert ":where(.vgrid .vres:nth-child(3n+1)) .dmenu{left:0;right:auto}" in render.CSS
+    assert ":where(.vgrid .vres:nth-child(odd)) .dmenu{left:0;right:auto}" in render.CSS
+
+
+def test_video_app_js_thumbnail_fallback_and_viewport_dmenu_hooks(env):
+    render = _fresh("render")
+    js = render.APP_JS
+
+    # Capturing error listener and startup naturalWidth === 0 sweep for .vthumb img
+    assert "markBrokenVideoThumb" in js
+    assert "document.addEventListener('error'" in js
+    assert "img.complete&&img.naturalWidth===0" in js
+    assert "thumb.classList.add('is-broken')" in js
+
+    # Viewport-aware domain menu toggle positioning and clamping
+    assert "positionDomainMenu" in js
+    assert "document.addEventListener('toggle'" in js
+    assert "details.dact" in js
+    assert "dmenu-left" in js
+    assert "getBoundingClientRect()" in js
+    assert "const margin=12;" in js
+
+    # Existing sibling-closing and keyboard navigation preserved
+    assert "details.dact[open],details.fdd[open]" in js
+    assert "article.vres" in js
+
+
+def test_img_proxy_error_status_codes_unchanged(env, monkeypatch):
+    app_mod = _fresh_app()
+    thumb_proxy = sys.modules["thumb_proxy"]
+    client = _SyncASGIClient(app_mod.app)
+
+    url = "https://imgs.search.brave.com/broken.jpg"
+    signed = thumb_proxy.proxy_path(url)
+
+    async def raise_proxy_error(_u: str):
+        raise thumb_proxy.ProxyError("upstream 500")
+
+    monkeypatch.setattr(thumb_proxy, "fetch_thumbnail", raise_proxy_error)
+    r502 = client.get(signed)
+    assert r502.status_code == 502
+    assert r502.headers["content-type"].startswith("text/plain")
+
+    async def raise_disallowed(_u: str):
+        raise thumb_proxy.DisallowedTarget("private ip")
+
+    monkeypatch.setattr(thumb_proxy, "fetch_thumbnail", raise_disallowed)
+    r403 = client.get(signed)
+    assert r403.status_code == 403
+    assert r403.headers["content-type"].startswith("text/plain")
+
+
