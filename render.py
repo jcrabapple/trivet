@@ -2692,6 +2692,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
     order = order if (mode != "images" and order in ("relevance", "recency", "website")) else "relevance"
     verbatim = bool(verbatim) and mode != "images"
     failed = [r for r in results if not r.ok and r.error and r.error != "no key"]
+    no_key = [r for r in results if not r.ok and r.error == "no key"]
     ok = [r for r in results if r.ok]
 
     refresh_url = (
@@ -2865,11 +2866,29 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
 
     if not body_hits and not instant_only:
         kind = {"images": "images", "news": "news articles", "videos": "videos"}.get(mode, "results")
+        clean_op_q = (getattr(parsed_query, "clean_query", "") or "").strip()
+        has_op_relax = bool(
+            parsed_query
+            and getattr(parsed_query, "has_operators", False)
+            and clean_op_q
+            and clean_op_q != q.strip()
+        )
+        relax_op_url = (
+            _search_url(clean_op_q, engines_on, time_range, ss, per, mode, page=1,
+                        capsule=cap_slug, img_size=img_size, duration=duration,
+                        web_override=web_override, personalized=personalized,
+                        order=order, verbatim=verbatim)
+            if has_op_relax else ""
+        )
         if not all_engines:
             cap_name = {"images": "images", "news": "news", "videos": "video"}.get(mode)
             msg = (f'No {cap_name}-capable engines are configured.'
                    if cap_name else "No search engines are configured.")
             body_hits = (f'<div class="none"><p class="none-title">{msg}</p>'
+                         f'<div class="none-actions"><a class="primary" href="/settings/keys">Add an API key</a></div></div>')
+        elif no_key and not ok and not failed:
+            body_hits = (f'<div class="none"><p class="none-title">No API keys are configured for your selected search engines.</p>'
+                         f'<p class="none-hint">Add at least one engine API key to run searches.</p>'
                          f'<div class="none-actions"><a class="primary" href="/settings/keys">Add an API key</a></div></div>')
         elif failed and not ok:
             body_hits = (f'<div class="none"><p class="none-title">All search engines failed for <b>{escape(q)}</b>.</p>'
@@ -2885,6 +2904,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                                    web_override=web_override, personalized=personalized,
                                    order=order, verbatim=verbatim)
             actions = [f'<a class="primary" href="{escape(back_url)}">Back to page {back_page}</a>']
+            if has_op_relax:
+                actions.append(f'<a href="{escape(relax_op_url)}">Search without operators</a>')
             if verbatim:
                 unverb_url = _search_url(q, engines_on, time_range, ss, per, mode, page=1,
                                          capsule=cap_slug, img_size=img_size, duration=duration,
@@ -2924,6 +2945,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                 f'<a class="primary" href="{escape(unverb_url)}">Turn off Verbatim</a>',
                 f'<a href="{escape(quoted_url)}">Search &ldquo;{escape(bare_q)}&rdquo; upstream</a>',
             ]
+            if has_op_relax:
+                actions.append(f'<a href="{escape(relax_op_url)}">Search without operators</a>')
             if capsule and mode == "web":
                 actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, personalized=personalized, order=order, verbatim=verbatim))}">Search all web</a>')
             if mode == "videos" and duration:
@@ -2935,8 +2958,13 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             if all_engine_names - engines_on:
                 actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized, order=order, verbatim=verbatim))}">All engines</a>')
             actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
+            verb_hint = (
+                "None of the cached candidates contained the exact query text."
+                if cached_age is not None
+                else "None of the returned results contained the exact query text."
+            )
             body_hits = (f'<div class="none"><p class="none-title">No verbatim {kind} for <b>{escape(q)}</b>.</p>'
-                         f'<p class="none-hint">None of the cached candidates contained the exact query text.</p>'
+                         f'<p class="none-hint">{verb_hint}</p>'
                          f'<div class="none-actions">{"".join(actions)}</div></div>')
         elif capsule and mode == "web":
             all_web_url = _search_url(q, engines_on, time_range, ss, per, mode, page=1,
@@ -2945,6 +2973,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             if getattr(capsule, "kind", "") == "indie" and smallweb_size == 0:
                 extra_note = " The Indie Web directory has not finished downloading yet."
             actions = [f'<a class="primary" href="{escape(all_web_url)}">Search all web →</a>']
+            if has_op_relax:
+                actions.append(f'<a href="{escape(relax_op_url)}">Search without operators</a>')
             if blocked_count > 0 and personalized:
                 actions.append(f'<a href="{escape(unpers_url)}">Show unpersonalized</a>')
                 actions.append('<a href="/settings/domains">Domain rules</a>')
@@ -2957,13 +2987,19 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                          f'{f"<p class=none-hint>{extra_note.strip()}</p>" if extra_note else ""}'
                          f'<div class="none-actions">{"".join(actions)}</div></div>')
         elif blocked_count > 0 and personalized:
+            actions = [
+                f'<a class="primary" href="{escape(unpers_url)}">Show unpersonalized results</a>',
+                '<a href="/settings/domains">Manage domain rules</a>',
+            ]
+            if has_op_relax:
+                actions.append(f'<a href="{escape(relax_op_url)}">Search without operators</a>')
+            actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
             body_hits = (f'<div class="none"><p class="none-title">All results for <b>{escape(q)}</b> were hidden by your domain rules.</p>'
-                         f'<div class="none-actions">'
-                         f'<a class="primary" href="{escape(unpers_url)}">Show unpersonalized results</a>'
-                         f'<a href="/settings/domains">Manage domain rules</a>'
-                         f'<a href="{escape(refresh_url)}">Refresh results</a></div></div>')
+                         f'<div class="none-actions">{"".join(actions)}</div></div>')
         else:
             actions = []
+            if has_op_relax:
+                actions.append(f'<a class="primary" href="{escape(relax_op_url)}">Search without operators</a>')
             if mode == "images" and img_size:
                 actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, web_override=web_override, personalized=personalized))}">All sizes</a>')
             if mode == "videos" and duration:

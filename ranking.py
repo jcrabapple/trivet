@@ -24,7 +24,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 import capsules
@@ -838,6 +838,61 @@ def diversify(ranked: list[Ranked], max_per_domain: int,
     return primary + deferred
 
 
+def filter_hits(
+    hits: list[Any],
+    *,
+    user_rules: dict[str, str] | None = None,
+    capsule: Any = None,
+    parsed_query: Any = None,
+    use_published: bool = True,
+    hit_filter: Callable[[Any], bool] | None = None,
+) -> list[Any]:
+    """Filter candidate hits by block rules, capsule scope, parsed operators, and media predicates.
+
+    An explicit `site:` operator overrides a capsule's domain include scope so
+    typing `site:fedoraproject.org` while inside Discussions/Docs still works.
+    """
+    filtered = hits
+    if user_rules:
+        filtered = [
+            h for h in filtered
+            if (domains.match_rule(
+                host_of(h.url) or hosts.normalize_host(getattr(h, "domain", "")),
+                user_rules,
+            ) or ("", ""))[1] != "block"
+        ]
+    has_site_override = bool(
+        parsed_query is not None and getattr(parsed_query, "include_domains", ())
+    )
+    if capsule is not None and not has_site_override:
+        filtered = [
+            h for h in filtered
+            if capsules.matches_hit(
+                capsule,
+                host_of(h.url) or hosts.normalize_host(getattr(h, "domain", "")),
+                h.url,
+            )
+        ]
+    if parsed_query is not None and (
+        getattr(parsed_query, "has_operators", False)
+        or getattr(parsed_query, "verbatim", False)
+    ):
+        filtered = [
+            h for h in filtered
+            if query_parser.matches_hit(
+                parsed_query,
+                host_of(h.url) or hosts.normalize_host(getattr(h, "domain", "")),
+                h.url,
+                h.title or "",
+                h.snippet or "",
+                getattr(h, "published", None) if use_published else None,
+            )
+        ]
+    if hit_filter is not None:
+        filtered = [h for h in filtered if hit_filter(h)]
+    return filtered
+
+
 def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
          diversify_results: bool = True,
          reputation: dict[str, Any] | None = None,
@@ -852,31 +907,13 @@ def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
     terms = query_terms(eff_query)
     intent = detect_intent(eff_query)
     reputation = reputation or {}
-    filtered = hits
-    if user_rules:
-        filtered = [
-            h for h in filtered
-            if (domains.match_rule(host_of(h.url), user_rules) or ("", ""))[1] != "block"
-        ]
-    # An explicit `site:` operator overrides a capsule's domain include scope so
-    # typing `site:fedoraproject.org` while inside Discussions/Docs still works.
-    has_site_override = bool(parsed_query is not None and getattr(parsed_query, "include_domains", ()))
-    if capsule is not None and not has_site_override:
-        filtered = [
-            h for h in filtered
-            if capsules.matches_hit(capsule, host_of(h.url), h.url)
-        ]
-    if parsed_query is not None and (
-        getattr(parsed_query, "has_operators", False)
-        or getattr(parsed_query, "verbatim", False)
-    ):
-        filtered = [
-            h for h in filtered
-            if query_parser.matches_hit(
-                parsed_query, host_of(h.url), h.url,
-                h.title or "", h.snippet or "", getattr(h, "published", None),
-            )
-        ]
+    filtered = filter_hits(
+        hits,
+        user_rules=user_rules,
+        capsule=capsule,
+        parsed_query=parsed_query,
+        use_published=True,
+    )
     engine_weights = cfg.get("engine_weights") or {}
     rrfs = [_weighted_rrf(h, engine_weights) for h in filtered]
     max_rrf = max(rrfs, default=0.0)

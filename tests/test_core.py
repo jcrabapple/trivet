@@ -7844,3 +7844,268 @@ def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
     open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
     assert open_rss and "token=" not in open_rss.group(1)
 
+
+def test_rrf_ranker_respects_site_capsule_override_and_domain_rules(env):
+    app_mod = _fresh("app")
+    import capsules
+    import query_parser
+    from merge import MergedHit
+
+    docs_cap = capsules.Capsule(
+        slug="docs",
+        name="Docs",
+        include_domains=("docs.python.org", "developer.mozilla.org"),
+    )
+    hits = [
+        MergedHit(
+            title="Fedora Release Notes",
+            url="https://fedoraproject.org/wiki/Releases",
+            snippet="Fedora Linux release details.",
+            engines=["brave"],
+            score=0.016,
+            best_rank=1,
+        ),
+        MergedHit(
+            title="Python Docs",
+            url="https://docs.python.org/3/",
+            snippet="Official Python documentation.",
+            engines=["brave"],
+            score=0.015,
+            best_rank=2,
+        ),
+    ]
+    parsed = query_parser.parse("site:fedoraproject.org release")
+    v1_ranked = app_mod._order(
+        hits, "site:fedoraproject.org release", "v1",
+        capsule=docs_cap, parsed_query=parsed,
+    )
+    rrf_ranked = app_mod._order(
+        hits, "site:fedoraproject.org release", "rrf",
+        capsule=docs_cap, parsed_query=parsed,
+    )
+    assert [r.hit.domain for r in v1_ranked] == ["fedoraproject.org"]
+    assert [r.hit.domain for r in rrf_ranked] == ["fedoraproject.org"]
+
+    # RRF relevance order honors block, pin, raise, and lower domain rules.
+    rule_hits = [
+        MergedHit(title="Lowered", url="https://lowered.example/a", snippet="s",
+                  engines=["brave"], score=0.020, best_rank=1),
+        MergedHit(title="Neutral", url="https://neutral.example/a", snippet="s",
+                  engines=["brave"], score=0.018, best_rank=2),
+        MergedHit(title="Raised", url="https://raised.example/a", snippet="s",
+                  engines=["brave"], score=0.015, best_rank=3),
+        MergedHit(title="Pinned", url="https://pinned.example/a", snippet="s",
+                  engines=["brave"], score=0.005, best_rank=4),
+        MergedHit(title="Blocked", url="https://blocked.example/a", snippet="s",
+                  engines=["brave"], score=0.050, best_rank=1),
+    ]
+    rules = {
+        "pinned.example": "pin",
+        "raised.example": "raise",
+        "lowered.example": "lower",
+        "blocked.example": "block",
+    }
+    rrf_rules = app_mod._order(rule_hits, "test", "rrf", user_rules=rules, order="relevance")
+    assert [r.hit.domain for r in rrf_rules] == [
+        "pinned.example",
+        "raised.example",
+        "neutral.example",
+        "lowered.example",
+    ]
+
+
+def test_count_blocked_matches_visible_filtering_across_modes(env):
+    app_mod = _fresh("app")
+    import capsules
+    import query_parser
+    from merge import MergedHit
+
+    docs_cap = capsules.Capsule(
+        slug="docs",
+        name="Docs",
+        include_domains=("docs.python.org",),
+    )
+    hits = [
+        MergedHit(
+            title="Fedora Good",
+            url="https://fedoraproject.org/a",
+            snippet="ok",
+            engines=["brave"],
+            score=0.02,
+            best_rank=1,
+            published="2020-01-01",
+        ),
+        MergedHit(
+            title="Fedora Blocked",
+            url="https://spam.fedoraproject.org/b",
+            snippet="blocked",
+            engines=["brave"],
+            score=0.019,
+            best_rank=2,
+            published="2020-01-01",
+        ),
+        MergedHit(
+            title="Python Blocked",
+            url="https://docs.python.org/3/",
+            snippet="outside site override",
+            engines=["brave"],
+            score=0.018,
+            best_rank=3,
+            published="2026-01-01",
+        ),
+    ]
+    rules = {"spam.fedoraproject.org": "block", "docs.python.org": "block"}
+
+    # Web mode with capsule + site: override: only spam.fedoraproject.org is blocked in-scope.
+    parsed_site = query_parser.parse("site:fedoraproject.org linux")
+    blocked_web = app_mod._count_blocked(hits, rules, capsule=docs_cap, parsed=parsed_site, mode="web")
+    v1_all = app_mod._order(hits, "site:fedoraproject.org linux", "v1", capsule=docs_cap, parsed_query=parsed_site)
+    v1_filt = app_mod._order(hits, "site:fedoraproject.org linux", "v1", user_rules=rules, capsule=docs_cap, parsed_query=parsed_site)
+    rrf_all = app_mod._order(hits, "site:fedoraproject.org linux", "rrf", capsule=docs_cap, parsed_query=parsed_site)
+    rrf_filt = app_mod._order(hits, "site:fedoraproject.org linux", "rrf", user_rules=rules, capsule=docs_cap, parsed_query=parsed_site)
+    assert blocked_web == len(v1_all) - len(v1_filt) == len(rrf_all) - len(rrf_filt) == 1
+
+    # Image mode ignores published date bounds (use_published=False), matching _order_images.
+    parsed_date = query_parser.parse("linux after:2025-01-01")
+    img_all = app_mod._order_images(hits, parsed_query=parsed_date)
+    img_filt = app_mod._order_images(hits, user_rules=rules, parsed_query=parsed_date)
+    blocked_img = app_mod._count_blocked(hits, rules, parsed=parsed_date, mode="images")
+    assert blocked_img == len(img_all) - len(img_filt) == 2
+
+    # Web mode enforces published date bounds (use_published=True), excluding the 2020 hit.
+    web_date_all = app_mod._order(hits, "linux after:2025-01-01", "rrf", parsed_query=parsed_date)
+    web_date_filt = app_mod._order(hits, "linux after:2025-01-01", "rrf", user_rules=rules, parsed_query=parsed_date)
+    blocked_web_date = app_mod._count_blocked(hits, rules, parsed=parsed_date, mode="web")
+    assert blocked_web_date == len(web_date_all) - len(web_date_filt) == 1
+
+
+def test_empty_state_operator_relaxation_no_key_and_verbatim_copy(env):
+    import providers
+    import query_parser
+    import render
+
+    specs = [s for s in providers.SPECS if s.name in ("brave", "exa")]
+
+    # 1. All engines returned error="no key" -> API key setup prompt linking to /settings/keys.
+    no_key_results = [
+        providers.EngineResult(name="brave", ok=False, error="no key"),
+        providers.EngineResult(name="exa", ok=False, error="no key"),
+    ]
+    no_key_html = render.results_page(
+        q="python", hits=[], page=1, per=10, total_unique=0, elapsed=0.01,
+        results=no_key_results, engines_on={"brave", "exa"}, all_engines=specs,
+        time_range="any", ss="moderate", theme="dark", cached_age=None,
+    )
+    assert 'href="/settings/keys"' in no_key_html
+    assert "No API keys are configured" in no_key_html
+    assert "No results for" not in no_key_html
+
+    # 2. Empty search with inline operators -> one-click relaxation link targeting clean_query.
+    op_query = "site:nonexistent.invalid rust async"
+    parsed_op = query_parser.parse(op_query)
+    ok_empty = [providers.EngineResult(name="brave", ok=True, ms=12, hits=[])]
+    op_html = render.results_page(
+        q=op_query, hits=[], page=1, per=10, total_unique=0, elapsed=0.02,
+        results=ok_empty, engines_on={"brave"}, all_engines=specs,
+        time_range="any", ss="moderate", theme="dark", cached_age=None,
+        parsed_query=parsed_op,
+    )
+    assert "Search without operators" in op_html
+    assert "q=rust+async" in op_html
+
+    # 3. Verbatim zero-result copy distinguishes live (cached_age=None) vs cached searches.
+    parsed_verb = query_parser.parse("obscure exact phrase", verbatim=True)
+    live_verb_html = render.results_page(
+        q="obscure exact phrase", hits=[], page=1, per=10, total_unique=0, elapsed=0.03,
+        results=ok_empty, engines_on={"brave"}, all_engines=specs,
+        time_range="any", ss="moderate", theme="dark", cached_age=None,
+        parsed_query=parsed_verb, verbatim=True,
+    )
+    assert "cached candidates" not in live_verb_html
+    assert "None of the returned results contained the exact query text." in live_verb_html
+
+    cached_verb_html = render.results_page(
+        q="obscure exact phrase", hits=[], page=1, per=10, total_unique=0, elapsed=0.0,
+        results=ok_empty, engines_on={"brave"}, all_engines=specs,
+        time_range="any", ss="moderate", theme="dark", cached_age=15.0,
+        parsed_query=parsed_verb, verbatim=True,
+    )
+    assert "cached candidates" in cached_verb_html
+
+
+def test_cached_json_payload_preserves_counts_consensus_and_pagination(env, monkeypatch):
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    from providers import EngineResult, Hit
+
+    client = _SyncASGIClient(app_mod.app)
+    monkeypatch.setattr(app_mod, "AUTH_USER", "")
+    monkeypatch.setattr(app_mod, "AUTH_PASS", "")
+
+    brave_hits = [
+        Hit(title="Shared One", url="https://shared.example/1", snippet="Shared hit one.", engine="brave", rank=1),
+        Hit(title="Brave Only", url="https://brave.example/2", snippet="Brave unique hit.", engine="brave", rank=2),
+        Hit(title="Brave Three", url="https://brave.example/3", snippet="Third hit.", engine="brave", rank=3),
+    ]
+    exa_hits = [
+        Hit(title="Shared One", url="https://shared.example/1", snippet="Shared hit one.", engine="exa", rank=1),
+        Hit(title="Exa Only", url="https://exa.example/2", snippet="Exa unique hit.", engine="exa", rank=2),
+    ]
+    calls = {"count": 0}
+
+    async def fake_run_engine(cli, spec, query, fetch, env_map, timeout, opts, mode="web", bypass_breaker=False):
+        calls["count"] += 1
+        if spec.name == "brave":
+            return EngineResult(name="brave", ok=True, ms=22, hits=list(brave_hits))
+        if spec.name == "exa":
+            return EngineResult(name="exa", ok=True, ms=31, hits=list(exa_hits))
+        return EngineResult(name=spec.name, ok=True, ms=0, skipped=True)
+
+    monkeypatch.setattr(app_mod, "run_engine", fake_run_engine)
+    monkeypatch.setattr(app_mod, "ENGINES", [s for s in app_mod.SPECS if s.name in ("brave", "exa")])
+
+    # Live call (cache miss)
+    r1 = client.get("/api/search?q=trivet+cache+stats&engines=brave,exa&limit=2&page=1")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["cached_age_s"] is None
+    assert d1["raw"] == 5
+    assert d1["unique"] == 4
+    assert {e["name"]: e["count"] for e in d1["engines"]} == {"brave": 3, "exa": 2}
+    assert d1["consensus"] == {"brave": 0.33, "exa": 0.5}
+    assert d1["page"] == 1
+    assert d1["per_page"] == 2
+    assert d1["total_pages"] == 2
+    assert d1["has_more"] is True
+    assert len(d1["results"]) == 2
+    assert calls["count"] == 2
+
+    # Cached call (cache hit): no upstream engine calls, identical counts/consensus/pagination
+    r2 = client.get("/api/search?q=trivet+cache+stats&engines=brave,exa&limit=2&page=1")
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["cached_age_s"] is not None
+    assert calls["count"] == 2
+    assert d2["raw"] == d1["raw"] == 5
+    assert d2["unique"] == d1["unique"] == 4
+    assert {e["name"]: e["count"] for e in d2["engines"]} == {"brave": 3, "exa": 2}
+    assert d2["consensus"] == d1["consensus"] == {"brave": 0.33, "exa": 0.5}
+    assert d2["page"] == 1
+    assert d2["per_page"] == 2
+    assert d2["total_pages"] == 2
+    assert d2["has_more"] is True
+
+    # Page 2 reports has_more=False
+    r3 = client.get("/api/search?q=trivet+cache+stats&engines=brave,exa&limit=2&page=2")
+    assert r3.status_code == 200
+    d3 = r3.json()
+    assert d3["page"] == 2
+    assert d3["per_page"] == 2
+    assert d3["total_pages"] == 2
+    assert d3["has_more"] is False
+    assert len(d3["results"]) == 2
+
+    # Older CACHE_VERSION cleanly triggers a cache miss in _from_cache
+    assert app_mod._from_cache({"v": app_mod.CACHE_VERSION - 1, "merged": [], "engines": []}) is None
+
+
