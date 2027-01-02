@@ -847,7 +847,10 @@ def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
          domain_affinity: dict[str, float] | None = None) -> list[Ranked]:
     cfg = config or load_config()
     eff_query = (parsed_query.clean_query
-                 if (parsed_query is not None and getattr(parsed_query, "clean_query", ""))
+                 if (parsed_query is not None and (
+                     getattr(parsed_query, "has_operators", False)
+                     or getattr(parsed_query, "clean_query", "")
+                 ))
                  else query)
     terms = query_terms(eff_query)
     intent = detect_intent(eff_query)

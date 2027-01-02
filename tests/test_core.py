@@ -7844,3 +7844,108 @@ def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
     open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
     assert open_rss and "token=" not in open_rss.group(1)
 
+
+def test_query_parser_multipath_site_exclude_path_operator_only_cli_and_unicode(env):
+    from merge import MergedHit
+
+    qp = _fresh("query_parser")
+    ranking = _fresh("ranking")
+    render = _fresh("render")
+    providers = _fresh("providers")
+
+    # 1. Multi-path OR on the same host + summary_chips + _quote_query.
+    p_multi = qp.parse("async site:github.com/python site:github.com/rust")
+    assert p_multi.clean_query == "async"
+    assert p_multi.include_domains == ("github.com",)
+    assert p_multi.include_paths == (("github.com", "/python"), ("github.com", "/rust"))
+    assert qp.matches_hit(p_multi, "github.com", "https://github.com/python/cpython")
+    assert qp.matches_hit(p_multi, "github.com", "https://github.com/rust/cargo")
+    assert not qp.matches_hit(p_multi, "github.com", "https://github.com/golang/go")
+    assert p_multi.summary_chips() == [
+        ("site", "github.com/python"),
+        ("site", "github.com/rust"),
+    ]
+    quoted_q, bare_q = render._quote_query(p_multi.raw, p_multi)
+    assert bare_q == "async"
+    assert quoted_q == '"async" site:github.com/python site:github.com/rust'
+
+    # 2. Path-segment boundaries (/docs vs /docs-archive).
+    p_docs = qp.parse("guide site:example.com/docs")
+    assert qp.matches_hit(p_docs, "example.com", "https://example.com/docs")
+    assert qp.matches_hit(p_docs, "example.com", "https://example.com/docs/")
+    assert qp.matches_hit(p_docs, "example.com", "https://example.com/docs/api")
+    assert not qp.matches_hit(p_docs, "example.com", "https://example.com/docs-archive")
+    assert not qp.matches_hit(p_docs, "example.com", "https://example.com/docs-archive/v1")
+
+    # 3. Mixed domain-only and path-scoped site: clauses on the same host and parent/subdomain.
+    p_mixed = qp.parse("cpython site:github.com site:github.com/python")
+    assert qp.matches_hit(p_mixed, "github.com", "https://github.com/python/cpython")
+    assert qp.matches_hit(p_mixed, "github.com", "https://github.com/rust/cargo")
+    assert not qp.matches_hit(p_mixed, "gitlab.com", "https://gitlab.com/python/cpython")
+
+    p_sub = qp.parse("guide site:example.com site:sub.example.com/docs")
+    assert qp.matches_hit(p_sub, "sub.example.com", "https://sub.example.com/other")
+    assert qp.matches_hit(p_sub, "example.com", "https://example.com/blog")
+    assert not qp.matches_hit(p_sub, "other.com", "https://other.com/docs")
+
+    # 4. Path-scoped -site: exclusions keep the rest of the host and enforce segment boundaries.
+    p_exc = qp.parse("python -site:github.com/spam-org")
+    assert p_exc.has_operators
+    assert p_exc.clean_query == "python"
+    assert p_exc.exclude_domains == ()
+    assert p_exc.exclude_paths == (("github.com", "/spam-org"),)
+    assert not qp.matches_hit(p_exc, "github.com", "https://github.com/spam-org")
+    assert not qp.matches_hit(p_exc, "github.com", "https://github.com/spam-org/repo")
+    assert qp.matches_hit(p_exc, "github.com", "https://github.com/spam-org-2/repo")
+    assert qp.matches_hit(p_exc, "github.com", "https://github.com/good-org/repo")
+    assert p_exc.summary_chips() == [("-site", "github.com/spam-org")]
+    assert p_exc.cache_signature() != qp.parse("python -site:github.com/other-org").cache_signature()
+    assert render._quote_query(p_exc.raw, p_exc) == ('"python" -site:github.com/spam-org', "python")
+
+    # 5. Operator-only query keeps clean_query empty without breaking ranking, verbatim, or providers.
+    p_only = qp.parse("site:archlinux.org")
+    assert p_only.has_operators
+    assert p_only.clean_query == ""
+    assert p_only.include_domains == ("archlinux.org",)
+    hits = [
+        MergedHit(title="Package Index", url="https://archlinux.org/packages/",
+                  snippet="Browse official repository packages.", engines=["brave"], score=0.02,
+                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+        MergedHit(title="site archlinux org", url="https://archlinux.org/news/",
+                  snippet="site archlinux org", engines=["brave"], score=0.02,
+                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+    ]
+    ranked = ranking.rank(hits, p_only.raw, parsed_query=p_only)
+    assert len(ranked) == 2
+    assert all(r.features.title == 0.0 and r.features.snippet == 0.0 for r in ranked)
+
+    p_only_verb = qp.parse("site:archlinux.org", verbatim=True)
+    assert qp.matches_hit(p_only_verb, "archlinux.org", "https://archlinux.org/packages/",
+                          title="Packages", snippet="Official repo")
+    assert not qp.matches_hit(p_only_verb, "debian.org", "https://debian.org/packages/",
+                              title="Packages", snippet="Official repo")
+    assert providers._scoped_query("", providers.QueryOpts(include_domains=("archlinux.org",))) == "site:archlinux.org"
+    assert render._quote_query(p_only.raw, p_only) == ("site:archlinux.org", "site:archlinux.org")
+
+    # 6. CLI flags stay in clean_query while trailing exclusions still parse.
+    p_cli = qp.parse("tar -xzf archive")
+    assert p_cli.clean_query == "tar -xzf archive"
+    assert p_cli.exclude_terms == ()
+    assert not p_cli.has_operators
+
+    p_cli_chain = qp.parse("tar -v -xzf archive -windows")
+    assert p_cli_chain.clean_query == "tar -v -xzf archive"
+    assert p_cli_chain.exclude_terms == ("windows",)
+
+    # 7. Unicode -term exclusions with Unicode word boundaries.
+    p_uni = qp.parse("coffee -café")
+    assert p_uni.clean_query == "coffee"
+    assert p_uni.exclude_terms == ("café",)
+    assert not qp.matches_hit(p_uni, "example.com", "https://example.com/1",
+                              title="Best Café in Paris", snippet="Espresso guide")
+    assert qp.matches_hit(p_uni, "example.com", "https://example.com/2",
+                          title="Best Cafe in Paris", snippet="Espresso guide")
+    assert qp.matches_hit(p_uni, "example.com", "https://example.com/3",
+                          title="Decaféinated Coffee", snippet="Roast notes")
+
+
