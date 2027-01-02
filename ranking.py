@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
@@ -318,21 +319,49 @@ class Ranked:
 
 
 # ------------------------------------------------------------------ tokenizing
+# CJK script ranges (Han, Hiragana, Katakana) for script-boundary segmentation
+# using only Python stdlib modules.
+_HAN_RE = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+_HIRAGANA_RE = r"[\u3040-\u309f]"
+_KATAKANA_RE = r"[\u30a0-\u30ff\u31f0-\u31ff]"
+_CJK_CLASS = r"\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_CJK_CHAR_RE = re.compile(rf"[{_CJK_CLASS}]")
+_HAN_CHAR_RE = re.compile(_HAN_RE)
+_NON_CJK_ALNUM = rf"[^\W_{_CJK_CLASS}]"
+_DOT_SPLIT_RE = re.compile(r"(?<![0-9])\.|\.(?![0-9])")
+_NEG_TERM_RE = re.compile(r'(?:^|\s)-"[^"\n]+"|(?:^|\s)-\w[\w._+#-]*')
+_TOKEN_RE = re.compile(
+    rf"[a-z]{{2,}}(?:[-/]\d{{1,3}}(?:\.\d{{1,3}})*)(?![a-z0-9])"
+    rf"|{_HAN_RE}+|{_HIRAGANA_RE}+|{_KATAKANA_RE}+"
+    rf"|{_NON_CJK_ALNUM}(?:{_NON_CJK_ALNUM}|[+#.])*"
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_CAMEL_WORD_RE = re.compile(r"[A-Za-z]+")
+_ATOMIC_COMPOUNDS = frozenset({
+    "javascript", "ecmascript", "typescript", "actionscript",
+    "coffeescript", "applescript", "postscript", "vbscript", "powershell",
+})
+
+
 def _split_punct(text: str) -> str:
-    """Keep version decimals (3.14), split identifier/extension dots and separators."""
-    s = text.lower().replace("_", " ").replace("-", " ").replace("/", " ")
-    return re.sub(r"(?<![0-9])\.|\.(?![0-9])", " ", s)
+    """Normalize Unicode with NFKC, keep version decimals (3.14), split underscores and non-decimal dots."""
+    s = unicodedata.normalize("NFKC", text).lower().replace("_", " ")
+    return _DOT_SPLIT_RE.sub(" ", s)
 
 
 def _word_tokens(text: str) -> list[str]:
-    return [w for w in re.findall(r"[a-z0-9][a-z0-9+#.]*", _split_punct(text)) if w]
+    return _TOKEN_RE.findall(_split_punct(text))
 
 
 def query_terms(query: str) -> list[str]:
     # Drop standalone negative terms (-word, -"phrase") so excluded words are never
     # treated as positive required terms by the ranker.
-    cleaned = re.sub(r'(?:^|\s)-"[^"\n]+"|(?:^|\s)-[a-zA-Z0-9][a-zA-Z0-9._+#-]*', " ", query or "")
-    return [t for t in _word_tokens(cleaned) if t not in STOPWORDS and len(t) > 1]
+    norm = unicodedata.normalize("NFKC", query or "")
+    cleaned = _NEG_TERM_RE.sub(" ", norm)
+    return [
+        t for t in _word_tokens(cleaned)
+        if t not in STOPWORDS and (len(t) > 1 or bool(_HAN_CHAR_RE.fullmatch(t)))
+    ]
 
 
 def detect_intent(query: str) -> str:
@@ -358,23 +387,55 @@ def _silent_e_stem(word: str) -> str | None:
     return None
 
 
+def _y_ies_stem(word: str) -> str | None:
+    """Normalize -y/-ies plural pairs ('library'/'libraries', 'query'/'queries')."""
+    if word.endswith("ies") and len(word) >= 6:
+        return word[:-3]
+    if word.endswith("y") and len(word) >= 4:
+        return word[:-1]
+    return None
+
+
 def _term_hits(term: str, words: list[str], word_set: set[str]) -> bool:
     """Word-boundary match with symmetric plural/stem tolerance for >=4-char words.
 
     Short 2-3 char tokens ('ai', 'uv', 'go', 'os') require exact whole-word match so
-    'ai' never matches 'said' or 'domain'. Longer words match small inflectional
-    suffixes in both directions ('kidneys' <-> 'kidney', 'grading' <-> 'grade').
+    'ai' never matches 'said' or 'domain'. Longer alphabetic words match small
+    inflectional suffixes in both directions ('kidneys' <-> 'kidney',
+    'grading' <-> 'grade', 'library' <-> 'libraries'). CJK terms match within
+    unspaced CJK runs.
     """
     if term in word_set:
         return True
-    if len(term) >= 4:
+    if _CJK_CHAR_RE.search(term):
+        return any(term in w for w in words if _CJK_CHAR_RE.search(w))
+    if len(term) >= 4 and term.isalpha():
         t_stem = _silent_e_stem(term)
+        t_y = _y_ies_stem(term)
         for w in words:
+            if not w.isalpha():
+                continue
             if (w.startswith(term) or (len(w) >= 4 and term.startswith(w))) and abs(len(w) - len(term)) <= 3:
                 return True
             if t_stem and len(w) >= 4 and _silent_e_stem(w) == t_stem:
                 return True
+            if t_y and len(w) >= 4 and _y_ies_stem(w) == t_y:
+                return True
     return False
+
+
+def _camel_segments(text: str) -> set[str]:
+    """Extract >=4-char camelCase compound segments while keeping atomic names intact."""
+    segs: set[str] = set()
+    for raw_w in _CAMEL_WORD_RE.findall(unicodedata.normalize("NFKC", text)):
+        if raw_w.lower() in _ATOMIC_COMPOUNDS:
+            continue
+        parts = _CAMEL_BOUNDARY_RE.split(raw_w)
+        if len(parts) > 1:
+            for p in parts:
+                if len(p) >= 4:
+                    segs.add(p.lower())
+    return segs
 
 
 def _coverage(terms: list[str], text: str) -> float:
@@ -384,13 +445,16 @@ def _coverage(terms: list[str], text: str) -> float:
     if not words:
         return 0.0
     wset = set(words)
-    low = text.lower()
+    camel_set: set[str] | None = None
     hits = 0.0
     for t in terms:
         if _term_hits(t, words, wset):
             hits += 1.0
-        elif len(t) >= 4 and t in low:
-            hits += 0.85          # glued compounds (e.g. coderabbit -> code)
+        elif len(t) >= 4 and t.isalpha():
+            if camel_set is None:
+                camel_set = _camel_segments(text)
+            if t in camel_set:
+                hits += 0.6       # boundary-aware camelCase compounds (e.g. CodeRabbit -> code)
     return min(1.0, hits / len(terms))
 
 
@@ -412,8 +476,9 @@ def _title_match(terms: list[str], title: str, url: str = "") -> float:
 
 
 def _phrase_bonus(query: str, text: str) -> float:
-    q = " ".join(query.lower().split())
-    return 0.25 if len(q) > 6 and q in " ".join(text.lower().split()) else 0.0
+    q = " ".join(unicodedata.normalize("NFKC", query).replace('"', " ").lower().split())
+    t = " ".join(unicodedata.normalize("NFKC", text).lower().split())
+    return 0.25 if len(q) > 6 and q in t else 0.0
 
 
 # --------------------------------------------------------------- domain prior
