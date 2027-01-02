@@ -5566,7 +5566,7 @@ def test_search_filter_aria_pagination_and_inline_script():
     )
     # No mismatched aria-label on filter <summary> triggers, and space separates label/value
     fdd_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', web_html)
-    assert len(fdd_summaries) == 4  # Capsule, Time, Engines, Order
+    assert len(fdd_summaries) == 5  # Capsule, Time, SafeSearch, Engines, Order
     for attrs, inner in fdd_summaries:
         assert "aria-label=" not in attrs
         assert '</span> <span class="fdd-val">' in inner
@@ -5607,7 +5607,7 @@ def test_search_filter_aria_pagination_and_inline_script():
         mode="images", img_size="wide", personalized=False,
     )
     img_summaries = re.findall(r'<details class="fdd[^"]*"><summary([^>]*)>(.*?)</summary>', unpers_html)
-    assert len(img_summaries) == 3  # Time, Size, Engines
+    assert len(img_summaries) == 4  # Time, Size, SafeSearch, Engines
     for attrs, inner in img_summaries:
         assert "aria-label=" not in attrs
         assert '</span> <span class="fdd-val">' in inner
@@ -7843,4 +7843,119 @@ def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
     assert open_page.status_code == 200
     open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
     assert open_rss and "token=" not in open_rss.group(1)
+
+
+def test_safesearch_filter_dropdown_and_override_preservation(env, monkeypatch):
+    import render
+    import providers
+    import ranking
+    from merge import MergedHit
+
+    brave = providers.BY_NAME["brave"]
+    firecrawl = providers.BY_NAME["firecrawl"]
+    hit = MergedHit(title="Python Docs", url="https://docs.python.org/",
+                    snippet="Python documentation", engines=["brave"],
+                    score=1.0, best_rank=1)
+    ranked_hits = ranking.rank([hit], "python")
+
+    # 1. Direct results_page() rendering across Web, Images, News, and Videos tabs.
+    for mode in ("web", "images", "news", "videos"):
+        html = render.results_page(
+            q="python", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.05,
+            results=[providers.EngineResult("brave", True, ms=12)],
+            engines_on={"brave"}, all_engines=[brave, firecrawl],
+            time_range="any", ss="moderate", mode=mode,
+        )
+        assert '<details class="fdd"><summary><span class="fdd-lbl">SafeSearch</span> <span class="fdd-val">Moderate</span>' in html
+        assert html.index('<span class="fdd-lbl">Time</span>') < html.index('<span class="fdd-lbl">SafeSearch</span>') < html.index('<span class="fdd-lbl">Engines</span>')
+        ss_block = html.split('<span class="fdd-lbl">SafeSearch</span>', 1)[1].split('</details>', 1)[0]
+        assert "ss=off" in ss_block
+        assert "ss=moderate" in ss_block
+        assert "ss=strict" in ss_block
+        assert 'class="on" aria-current="true"' in ss_block
+        assert '<span>Moderate</span><span aria-hidden="true">✓</span>' in ss_block
+        assert '<div class="fsep"></div>' in ss_block
+        assert 'Default in Preferences →</a>' in ss_block
+        assert '/preferences?next=' in ss_block
+        # Brave has safesearch=True, so the unsupported-engine note is omitted.
+        assert "Applied by Brave and Google (Serper)" not in ss_block
+        # Engines form always preserves non-empty ss, including moderate.
+        eng_block = html.split('<span class="fdd-lbl">Engines</span>', 1)[1].split('</details>', 1)[0]
+        assert '<input type="hidden" name="ss" value="moderate">' in eng_block
+
+    # 2. Active state for off/strict + provider note when no active engine enforces SafeSearch.
+    html_strict_fc = render.results_page(
+        q="python", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.05,
+        results=[providers.EngineResult("firecrawl", True, ms=12)],
+        engines_on={"firecrawl"}, all_engines=[brave, firecrawl],
+        time_range="any", ss="strict", mode="web",
+    )
+    assert '<details class="fdd is-active"><summary><span class="fdd-lbl">SafeSearch</span> <span class="fdd-val">Strict</span>' in html_strict_fc
+    ss_block_fc = html_strict_fc.split('<span class="fdd-lbl">SafeSearch</span>', 1)[1].split('</details>', 1)[0]
+    assert '<div class="fnote">Applied by Brave and Google (Serper)</div>' in ss_block_fc
+
+    html_off = render.results_page(
+        q="python", hits=[hit], page=1, per=10, total_unique=1, elapsed=0.05,
+        results=[providers.EngineResult("brave", True, ms=12)],
+        engines_on={"brave"}, all_engines=[brave],
+        time_range="any", ss="off", mode="web",
+    )
+    assert '<details class="fdd is-active"><summary><span class="fdd-lbl">SafeSearch</span> <span class="fdd-val">Off</span>' in html_off
+
+    # 3. End-to-end /search: explicit ss=moderate overrides tv_ss=strict cookie and
+    #    stays preserved across search box, tabs, and Engines form submissions.
+    _fresh("secrets_store")
+    app_mod = _fresh("app")
+    monkeypatch.setattr(app_mod, "AUTH_USER", "")
+    monkeypatch.setattr(app_mod, "AUTH_PASS", "")
+    app_mod.ENGINES = [brave, firecrawl]
+    captured_opts: list[tuple[str, str]] = []
+
+    async def fake_search(query, engine_names, page, per, ss, time_range, **kw):
+        captured_opts.append((kw.get("mode", "web"), ss))
+        return {
+            "results": [providers.EngineResult("brave", True, ms=10)],
+            "merged": [hit],
+            "ranked": ranked_hits,
+            "reps": {},
+            "user_rules": {},
+            "blocked_count": 0,
+            "window": [hit],
+            "elapsed": 0.02,
+            "fetch": 1,
+            "cached_age": None,
+            "personalized": True,
+            "order": "relevance",
+            "verbatim": False,
+        }
+
+    monkeypatch.setattr(app_mod, "search", fake_search)
+    client = _SyncASGIClient(app_mod.app)
+
+    # Without ss query param and default moderate, search form & tabs keep clean URLs.
+    default_resp = client.get("/search?q=python&engines=brave")
+    assert default_resp.status_code == 200
+    form_part = default_resp.text.split('<form class="search"', 1)[1].split('</form>', 1)[0]
+    tabs_part = default_resp.text.split('<nav class="tabs"', 1)[1].split('</nav>', 1)[0]
+    assert 'name="ss"' not in form_part
+    assert "ss=moderate" not in tabs_part
+
+    # With tv_ss=strict cookie + explicit ss=moderate override on Web, Images, and News.
+    client.cookies.set("tv_ss", "strict")
+    for tab in ("web", "images", "news"):
+        tab_q = f"&tab={tab}" if tab != "web" else ""
+        r = client.get(f"/search?q=python{tab_q}&ss=moderate&engines=brave")
+        assert r.status_code == 200
+        assert '<details class="fdd"><summary><span class="fdd-lbl">SafeSearch</span> <span class="fdd-val">Moderate</span>' in r.text
+        form_html = r.text.split('<form class="search"', 1)[1].split('</form>', 1)[0]
+        tabs_html = r.text.split('<nav class="tabs"', 1)[1].split('</nav>', 1)[0]
+        eng_html = r.text.split('<span class="fdd-lbl">Engines</span>', 1)[1].split('</details>', 1)[0]
+        assert '<input type="hidden" name="ss" value="moderate">' in form_html
+        assert "ss=moderate" in tabs_html
+        assert '<input type="hidden" name="ss" value="moderate">' in eng_html
+
+    assert ("web", "moderate") in captured_opts
+    assert ("images", "moderate") in captured_opts
+    assert ("news", "moderate") in captured_opts
+
 
