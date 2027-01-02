@@ -2633,11 +2633,11 @@ def _strip_operator(q: str, kind: str, val: str) -> str:
 
 
 def _quote_query(q: str, parsed_query=None) -> tuple[str, str]:
-    """Build a quoted query for upstream exact-phrase retry, preserving non-phrase operators."""
-    clean = getattr(parsed_query, "clean_query", "") if parsed_query is not None else ""
-    bare = " ".join((clean or q).replace('"', " ").split())
+    """Build a quoted query for exact-phrase retry, preserving non-phrase operators."""
+    source = getattr(parsed_query, "text_query", "") if parsed_query is not None else q
+    bare = " ".join((source or "").replace('"', " ").split())
     if not bare:
-        return q, q
+        return "", ""
     parts: list[str] = [f'"{bare}"']
     if parsed_query is not None:
         path_map = dict(getattr(parsed_query, "include_paths", ()) or ())
@@ -2916,14 +2916,17 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                                      web_override=web_override, personalized=personalized,
                                      order=order, verbatim=False)
             quoted_q, bare_q = _quote_query(q, parsed_query)
-            quoted_url = _search_url(quoted_q, engines_on, time_range, ss, per, mode, page=1,
-                                     capsule=cap_slug, img_size=img_size, duration=duration,
-                                     web_override=web_override, personalized=personalized,
-                                     order=order, verbatim=False)
             actions = [
                 f'<a class="primary" href="{escape(unverb_url)}">Turn off Verbatim</a>',
-                f'<a href="{escape(quoted_url)}">Search &ldquo;{escape(bare_q)}&rdquo; upstream</a>',
             ]
+            if quoted_q and bare_q:
+                quoted_url = _search_url(quoted_q, engines_on, time_range, ss, per, mode, page=1,
+                                         capsule=cap_slug, img_size=img_size, duration=duration,
+                                         web_override=web_override, personalized=personalized,
+                                         order=order, verbatim=False)
+                actions.append(
+                    f'<a href="{escape(quoted_url)}">Search engines for &ldquo;{escape(bare_q)}&rdquo;</a>'
+                )
             if capsule and mode == "web":
                 actions.append(f'<a href="{escape(_search_url(q, engines_on, time_range, ss, per, mode, page=1, personalized=personalized, order=order, verbatim=verbatim))}">Search all web</a>')
             if mode == "videos" and duration:
@@ -2936,7 +2939,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                 actions.append(f'<a href="{escape(_search_url(q, all_engine_names, time_range, ss, per, mode, page=1, capsule=cap_slug, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized, order=order, verbatim=verbatim))}">All engines</a>')
             actions.append(f'<a href="{escape(refresh_url)}">Refresh results</a>')
             body_hits = (f'<div class="none"><p class="none-title">No verbatim {kind} for <b>{escape(q)}</b>.</p>'
-                         f'<p class="none-hint">None of the cached candidates contained the exact query text.</p>'
+                         f'<p class="none-hint">No returned results contained the exact phrase.</p>'
                          f'<div class="none-actions">{"".join(actions)}</div></div>')
         elif capsule and mode == "web":
             all_web_url = _search_url(q, engines_on, time_range, ss, per, mode, page=1,
