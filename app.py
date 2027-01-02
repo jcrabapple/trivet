@@ -704,7 +704,11 @@ def _prefs(request: Request, ss: str | None, per: int | None,
     return ss, per, time_range
 
 
-CACHE_VERSION = 5   # 5 = candidates carry duration/channel/views for videos
+CACHE_VERSION = 6   # 6 = engines carry hit_count and payload carries precomputed consensus
+
+
+def _engine_hit_count(r: EngineResult) -> int:
+    return r.hit_count if r.hit_count is not None else len(r.hits)
 
 
 def _pool_for(mode: str) -> list:
@@ -717,10 +721,15 @@ def _pool_for(mode: str) -> list:
     return ENGINES
 
 
-def _from_cache(payload: dict, mode: str = "web") -> tuple[list, list] | None:
+def _from_cache(payload: dict, mode: str = "web") -> tuple[list, list, dict[str, float]] | None:
     if payload.get("v") != CACHE_VERSION:
         return None                      # older row shape: treat as a miss
     merged = [MergedHit(**h) for h in payload["merged"]]
+    raw_consensus = payload.get("consensus")
+    consensus = (
+        {str(k): float(v) for k, v in raw_consensus.items()}
+        if isinstance(raw_consensus, dict) else {}
+    )
     engines = []
     for e in payload["engines"]:
         ok = bool(e["ok"])
@@ -739,8 +748,9 @@ def _from_cache(payload: dict, mode: str = "web") -> tuple[list, list] | None:
             name=e["name"], ok=ok, ms=e["ms"], error=err,
             cost_usd=e.get("cost_usd"), skipped=skipped,
             cooldown_s=cooldown_s,
+            hit_count=int(e.get("hit_count", 0)),
         ))
-    return merged, engines
+    return merged, engines, consensus
 
 
 async def _run_specs(specs, query, fetch, opts, results_out, mode: str = "web",
@@ -764,22 +774,30 @@ def _count_blocked(merged: list, user_rules: dict[str, str],
                    capsule: capsules.Capsule | None = None,
                    parsed: query_parser.ParsedQuery | None = None,
                    img_size: str = "",
-                   duration: str = "") -> int:
+                   duration: str = "",
+                   mode: str = "web") -> int:
     if not user_rules:
         return 0
+    hit_filter: Callable[[Any], bool] | None = None
+    if img_size or duration:
+        def _media_ok(h: Any) -> bool:
+            if img_size and not _img_size_ok(h, img_size):
+                return False
+            if duration and not _video_duration_ok(h, duration):
+                return False
+            return True
+        hit_filter = _media_ok
+    candidates = ranking.filter_hits(
+        merged,
+        capsule=capsule,
+        parsed_query=parsed,
+        use_published=(mode != "images"),
+        hit_filter=hit_filter,
+    )
     n = 0
-    for h in merged:
-        if capsule is not None and not capsules.matches_hit(capsule, h.domain, h.url):
-            continue
-        if parsed is not None and not query_parser.matches_hit(
-                parsed, h.domain, h.url, h.title or "", h.snippet or "",
-                getattr(h, "published", None)):
-            continue
-        if img_size and not _img_size_ok(h, img_size):
-            continue
-        if duration and not _video_duration_ok(h, duration):
-            continue
-        matched = domains.match_rule(h.domain, user_rules)
+    for h in candidates:
+        host = ranking.host_of(h.url) or hosts.normalize_host(getattr(h, "domain", ""))
+        matched = domains.match_rule(host, user_rules)
         if matched and matched[1] == "block":
             n += 1
     return n
@@ -864,14 +882,16 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
         hit = cache.get(key, ttl=ttl)
         cached = _from_cache(hit, mode=mode) if hit else None
         if cached:
-            merged, engines = cached
+            merged, engines, consensus = cached
             reps = await reputation.check_domains([h.url for h in merged])
             ranked = _rank_for_mode(mode, merged, query, ranker, reps,
                                     user_rules=user_rules, capsule=active_cap,
                                     parsed_query=parsed, domain_affinity=affinity_map,
                                     img_size=img_size, duration=duration, order=sort_order)
-            blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
+            blocked = _count_blocked(merged, saved_rules, active_cap, parsed,
+                                     img_size=img_size, duration=duration, mode=mode) if personalized else 0
             return {"results": engines, "merged": merged, "ranked": ranked,
+                    "consensus": consensus, "page": page, "per_page": per,
                     "reps": reps, "user_rules": user_rules,
                     "blocked_count": blocked, "parsed_query": parsed,
                     "personalized": personalized,
@@ -938,6 +958,7 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
     # another site's URL, which reads as broken to a human. Exact-URL dedupe (below)
     # is always on; duplicates are surfaced rather than hidden when collapse is used.
     merged = merge(list(results), collapse_syndicated=False)
+    consensus = engine_consensus(results)
     elapsed = time.perf_counter() - t0
 
     # Cache runs when healthy engines succeeded and any non-ok entries are
@@ -952,7 +973,9 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
         cache.put(key, cache.normalize_query(query), {
             "v": CACHE_VERSION,
             "merged": [asdict(h) for h in merged],
+            "consensus": consensus,
             "engines": [{"name": r.name, "ok": r.ok, "ms": r.ms,
+                         "hit_count": len(r.hits),
                          "error": r.error, "cost_usd": r.cost_usd,
                          "skipped": r.skipped,
                          "cooldown_s": r.cooldown_s} for r in results],
@@ -964,8 +987,10 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                             user_rules=user_rules, capsule=active_cap,
                             parsed_query=parsed, domain_affinity=affinity_map,
                             img_size=img_size, duration=duration, order=sort_order)
-    blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
-    return {"results": results, "merged": merged, "ranked": ranked, "reps": reps,
+    blocked = _count_blocked(merged, saved_rules, active_cap, parsed,
+                             img_size=img_size, duration=duration, mode=mode) if personalized else 0
+    return {"results": results, "merged": merged, "ranked": ranked,
+            "consensus": consensus, "page": page, "per_page": per, "reps": reps,
             "user_rules": user_rules, "blocked_count": blocked, "parsed_query": parsed,
             "personalized": personalized,
             "order": sort_order, "verbatim": verbatim_on,
@@ -1014,26 +1039,23 @@ def _order(merged: list, query: str, ranker: str, reps: dict | None = None,
            order: str = "relevance") -> list:
     """Ranker v1 scores features; 'rrf' keeps the raw fusion order for comparison."""
     if ranker == "rrf":
-        filtered = merged
-        if user_rules:
-            filtered = [
-                h for h in filtered
-                if (domains.match_rule(h.domain, user_rules) or ("", ""))[1] != "block"
-            ]
-        if capsule is not None:
-            filtered = [
-                h for h in filtered
-                if capsules.matches_hit(capsule, h.domain, h.url)
-            ]
-        if parsed_query is not None and (parsed_query.has_operators or parsed_query.verbatim):
-            filtered = [
-                h for h in filtered
-                if query_parser.matches_hit(
-                    parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
-                    getattr(h, "published", None))
-            ]
-        ordered = sorted(filtered, key=lambda h: (-h.score, h.best_rank))
-        ranked = [ranking.Ranked(hit=h, score=h.score) for h in ordered]
+        filtered = ranking.filter_hits(
+            merged,
+            user_rules=user_rules,
+            capsule=capsule,
+            parsed_query=parsed_query,
+            use_published=True,
+        )
+        rules = user_rules or {}
+        scored = []
+        for h in filtered:
+            host = ranking.host_of(h.url) or hosts.normalize_host(getattr(h, "domain", ""))
+            matched = domains.match_rule(host, rules) if rules else None
+            act = matched[1] if matched else ""
+            s = h.score + _MEDIA_USER_DELTA.get(act, 0.0) if act else h.score
+            scored.append((0 if act == "pin" else 1, s, h))
+        scored.sort(key=lambda item: (item[0], -item[1], item[2].best_rank))
+        ranked = [ranking.Ranked(hit=h, score=s) for _, s, h in scored]
         return _apply_order(ranked, order, user_rules)
     ranked = ranking.rank(merged, query,
                           diversify_results=(order != "website"),
@@ -1057,18 +1079,18 @@ def _order_media(merged: list, reps: dict | None = None,
     """Shared media ranking pipeline: rules, query filter, reputation, pin-first sort."""
     reps = reps or {}
     user_rules = user_rules or {}
+    filtered = ranking.filter_hits(
+        merged,
+        user_rules=user_rules,
+        parsed_query=parsed_query,
+        use_published=use_published,
+        hit_filter=hit_filter,
+    )
     scored = []
-    for h in merged:
-        matched = domains.match_rule(h.domain, user_rules)
+    for h in filtered:
+        host = ranking.host_of(h.url) or hosts.normalize_host(getattr(h, "domain", ""))
+        matched = domains.match_rule(host, user_rules) if user_rules else None
         act = matched[1] if matched else ""
-        if act == "block":
-            continue
-        if parsed_query is not None and not query_parser.matches_hit(
-                parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
-                getattr(h, "published", None) if use_published else None):
-            continue
-        if hit_filter is not None and not hit_filter(h):
-            continue
         s = h.score
         if act:
             s += _MEDIA_USER_DELTA.get(act, 0.0)
@@ -1615,6 +1637,7 @@ def _export_response(
         q=q, mode=mode, active_capsule=active_capsule, instant_ans=instant_ans,
         data=data, quick_answer=None, rank=rank, explain=0,
         order=order, verbatim=verbatim,
+        page=data.get("page", 1), per_page=per,
     ))
 
 
@@ -2722,8 +2745,20 @@ def _search_json_payload(
     explain: int = 0,
     order: str = "relevance",
     verbatim: bool = False,
+    page: int | None = None,
+    per_page: int | None = None,
 ) -> dict[str, Any]:
     rows = _search_result_rows(data["window"], mode)
+    eff_page = max(1, int(page if page is not None else data.get("page", 1)))
+    eff_per = max(1, int(per_page if per_page is not None else data.get("per_page", len(rows) or 10)))
+    unique = len(data["ranked"])
+    total_pages = max(1, math.ceil(unique / eff_per))
+    has_more = eff_page < total_pages
+    consensus = (
+        data["consensus"]
+        if "consensus" in data
+        else engine_consensus(data["results"])
+    )
     return {
         "query": q,
         "mode": mode,
@@ -2751,10 +2786,14 @@ def _search_json_payload(
             "ms": quick_answer.ms, "cached_age_s": quick_answer.cached_age,
             "error": quick_answer.error or None,
         } if quick_answer else None),
-        "unique": len(data["ranked"]),
-        "raw": sum(len(r.hits) for r in data["results"] if r.ok),
-        "consensus": engine_consensus(data["results"]),
-        "engines": [{"name": r.name, "ok": r.ok, "count": len(r.hits), "ms": r.ms,
+        "page": eff_page,
+        "per_page": eff_per,
+        "total_pages": total_pages,
+        "has_more": has_more,
+        "unique": unique,
+        "raw": sum(_engine_hit_count(r) for r in data["results"] if r.ok),
+        "consensus": consensus,
+        "engines": [{"name": r.name, "ok": r.ok, "count": _engine_hit_count(r), "ms": r.ms,
                      "error": r.error, "cost_usd": r.cost_usd,
                      "skipped": r.skipped,
                      **({"cooldown_s": round(r.cooldown_s, 1)} if r.cooldown_s else {})}
@@ -2811,7 +2850,9 @@ async def api_search(
             "personalized": prep.personalized,
             "order": prep.order, "verbatim": prep.verbatim,
             "blocked_count": 0, "took_ms": 0, "cached_age_s": None,
-            "quick_answer": None, "unique": 0, "raw": 0, "consensus": {},
+            "quick_answer": None,
+            "page": page, "per_page": prep.per, "total_pages": 1, "has_more": False,
+            "unique": 0, "raw": 0, "consensus": {},
             "engines": [], "results": [], "ranker": "instant", "ranked_all": [],
         })
     if not _rate_ok(_session(request) or _client_ip(request)):
@@ -2829,6 +2870,7 @@ async def api_search(
         q=prep.q, mode=prep.mode, active_capsule=prep.capsule, instant_ans=prep.instant,
         data=data, quick_answer=quick_answer, rank=rank, explain=explain,
         order=prep.order, verbatim=prep.verbatim,
+        page=page, per_page=prep.per,
     ))
 
 
@@ -2836,9 +2878,9 @@ def cli(query: str, page: int, per: int, time_range: str) -> None:
     selected = [s.name for s in ENGINES]
     data = asyncio.run(search(query, selected, page, per, "moderate", time_range))
     print(f'\n"{query}"  {data["elapsed"]:.2f}s  {len(data["merged"])} merged from '
-          f'{sum(len(r.hits) for r in data["results"] if r.ok)} raw')
+          f'{sum(_engine_hit_count(r) for r in data["results"] if r.ok)} raw')
     for r in data["results"]:
-        state = f"{len(r.hits)} results {r.ms}ms" if r.ok else f"FAIL {r.error}"
+        state = f"{_engine_hit_count(r)} results {r.ms}ms" if r.ok else f"FAIL {r.error}"
         print(f"  {r.name:<10} {state}")
     print()
     for i, h in enumerate(data["window"], start=1):

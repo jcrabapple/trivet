@@ -319,6 +319,7 @@ class EngineResult:
     # "skipped" is not "failed" and must not be counted as one
     skipped: bool = False
     cooldown_s: float | None = None
+    hit_count: int | None = None
 
 
 def _clean(text: Any, limit: int = 240) -> str:
