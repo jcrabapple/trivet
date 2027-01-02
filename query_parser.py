@@ -65,14 +65,16 @@ class ParsedQuery:
         except ValueError:
             return ""
         ref = now or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
         age_days = (ref - dt).total_seconds() / 86400.0
-        if age_days <= 1.5:
+        if age_days <= 1.0:
             return "day"
-        if age_days <= 8.0:
+        if age_days <= 7.0:
             return "week"
-        if age_days <= 32.0:
+        if age_days <= 30.0:
             return "month"
-        if age_days <= 370.0:
+        if age_days <= 365.0:
             return "year"
         return "any"
 
@@ -241,7 +243,8 @@ def _host_matches(host: str, target: str) -> bool:
 def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
                 title: str = "", snippet: str = "",
                 published: str | None = None,
-                *, now: datetime | None = None) -> bool:
+                *, now: datetime | None = None,
+                check_dates: bool = True) -> bool:
     """Enforce parsed site:, -site:, -term, exact phrase, verbatim, and date bounds locally."""
     if parsed is None or not (parsed.has_operators or parsed.verbatim):
         return True
@@ -276,14 +279,19 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
         for term in parsed.exclude_terms:
             if re.search(r"(?<![a-z0-9])" + re.escape(term.lower()) + r"(?![a-z0-9])", text_hay):
                 return False
-    if (parsed.after or parsed.before) and published:
+    if check_dates and (parsed.after or parsed.before):
+        if not published:
+            return False
         ref = now or datetime.now(timezone.utc)
-        age_h = providers.parse_age_hours(published, now=ref.timestamp())
-        if age_h is not None:
-            pub_dt = datetime.fromtimestamp(ref.timestamp() - age_h * 3600.0, tz=timezone.utc)
-            pub_day = pub_dt.strftime("%Y-%m-%d")
-            if parsed.after and pub_day < parsed.after:
-                return False
-            if parsed.before and pub_day > parsed.before:
-                return False
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        age_h = providers.parse_signed_age_hours(published, now=ref.timestamp())
+        if age_h is None:
+            return False
+        pub_dt = datetime.fromtimestamp(ref.timestamp() - age_h * 3600.0, tz=timezone.utc)
+        pub_day = pub_dt.strftime("%Y-%m-%d")
+        if parsed.after and pub_day < parsed.after:
+            return False
+        if parsed.before and pub_day > parsed.before:
+            return False
     return True

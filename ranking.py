@@ -752,10 +752,10 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
     claimed = _years_in(hit.title or "") or _years_in(urlsplit(hit.url).path)
     claimed_current = bool(claimed and max(claimed) >= current_year and trust >= 0.75)
 
-    age_hours = providers.parse_age_hours(getattr(hit, "published", None),
-                                          now=now_dt.timestamp())
+    age_hours = providers.parse_signed_age_hours(getattr(hit, "published", None),
+                                                 now=now_dt.timestamp())
     half_life = 180.0 if intent.startswith("tech") else cfg["fresh_half_life_days"]
-    if age_hours is not None:
+    if age_hours is not None and age_hours >= 0.0:
         days = int(age_hours // 24)
         f.published_days = days
         f.fresh = friction_score(days, half_life)

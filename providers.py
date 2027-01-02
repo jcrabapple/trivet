@@ -353,22 +353,27 @@ def _clean(text: Any, limit: int = 240) -> str:
 
 _ALLOWED_SCHEMES = ("http://", "https://")
 _REL_AGE_RE = re.compile(
-    r"^(\d+)\s*(second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr)s?\s+ago$",
+    r"^(?:(\d+)\s*|(an?)\s+)"
+    r"(?:(second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr)s?"
+    r"|(s|m|h|d|w|y))\s+ago$",
     re.IGNORECASE,
 )
 _REL_UNIT_HOURS = {
-    "second": 1 / 3600, "sec": 1 / 3600,
-    "minute": 1 / 60, "min": 1 / 60,
-    "hour": 1.0, "hr": 1.0,
-    "day": 24.0,
-    "week": 168.0, "wk": 168.0,
+    "second": 1 / 3600, "sec": 1 / 3600, "s": 1 / 3600,
+    "minute": 1 / 60, "min": 1 / 60, "m": 1 / 60,
+    "hour": 1.0, "hr": 1.0, "h": 1.0,
+    "day": 24.0, "d": 24.0,
+    "week": 168.0, "wk": 168.0, "w": 168.0,
     "month": 730.0, "mo": 730.0,
-    "year": 8760.0, "yr": 8760.0,
+    "year": 8760.0, "yr": 8760.0, "y": 8760.0,
 }
 
 
-def parse_age_hours(raw: str | None, now: float | None = None) -> float | None:
-    """Parse ISO, RFC-2822, calendar, or relative date strings into hours old."""
+def parse_signed_age_hours(raw: str | None, now: float | None = None) -> float | None:
+    """Parse ISO, RFC-2822, calendar, or relative date strings into signed hours old.
+
+    Negative values indicate timestamps in the future relative to ``now``.
+    """
     if not raw:
         return None
     text = " ".join(str(raw).strip().split())
@@ -377,17 +382,22 @@ def parse_age_hours(raw: str | None, now: float | None = None) -> float | None:
     low = text.lower()
     if low == "just now":
         return 0.05
+    if low == "today":
+        return 0.0
     if low == "yesterday":
         return 24.0
     m = _REL_AGE_RE.match(low)
     if m:
-        return float(m.group(1)) * _REL_UNIT_HOURS[m.group(2)]
+        qty = float(m.group(1)) if m.group(1) else 1.0
+        unit = (m.group(3) or m.group(4)).lower()
+        return qty * _REL_UNIT_HOURS[unit]
 
     ref = now if now is not None else time.time()
     dt: datetime | None = None
     # ISO 8601 (with Z, offset, or naive UTC such as Brave's page_age)
+    iso_text = (text[:-1] + "+00:00") if text.endswith(("Z", "z")) else text
     try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(iso_text)
     except ValueError:
         pass
     # RFC 2822 (Tavily's "Tue, 10 Nov 2026 11:00:00 GMT")
@@ -407,7 +417,13 @@ def parse_age_hours(raw: str | None, now: float | None = None) -> float | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return max(0.0, (ref - dt.timestamp()) / 3600.0)
+    return (ref - dt.timestamp()) / 3600.0
+
+
+def parse_age_hours(raw: str | None, now: float | None = None) -> float | None:
+    """Parse ISO, RFC-2822, calendar, or relative date strings into non-negative hours old."""
+    hrs = parse_signed_age_hours(raw, now=now)
+    return max(0.0, hrs) if hrs is not None else None
 
 
 def fmt_news_age(raw: str | None, now: float | None = None) -> str:
@@ -530,7 +546,12 @@ def _strip_leading_title(snippet: str, title: str) -> str:
 
 def _hits(items, engine: str, *, url_key="url", title_key="title",
           snippet_keys=("highlights", "snippet", "description", "content", "text", "excerpt", "excerpts"),
-          published_key=None) -> list[Hit]:
+          published_key: str | tuple[str, ...] | None = None) -> list[Hit]:
+    pub_keys: tuple[str, ...] = (
+        (published_key,) if isinstance(published_key, str)
+        else tuple(published_key) if published_key
+        else ()
+    )
     out: list[Hit] = []
     for i, it in enumerate(items or [], start=1):
         if not isinstance(it, dict):
@@ -561,6 +582,14 @@ def _hits(items, engine: str, *, url_key="url", title_key="title",
             alt_score = it.get("relevance_score")
             raw_score = (alt_score if (not isinstance(alt_score, bool)
                                        and isinstance(alt_score, (int, float))) else None)
+        published: str | None = None
+        for pk in pub_keys:
+            pval = it.get(pk)
+            if pval is not None:
+                sval = str(pval).strip()
+                if sval:
+                    published = sval
+                    break
         out.append(Hit(
             title=title,
             url=url,
@@ -568,7 +597,7 @@ def _hits(items, engine: str, *, url_key="url", title_key="title",
             engine=engine,
             rank=i,
             score=float(raw_score) if raw_score is not None else None,
-            published=it.get(published_key) if published_key else None,
+            published=published,
         ))
     return out
 
@@ -704,7 +733,8 @@ async def keenable(client, query, limit, key, opts: QueryOpts):
         json={"query": q, "max_results": limit},
     )
     r.raise_for_status()
-    return _hits(r.json().get("results"), "keenable"), None
+    return _hits(r.json().get("results"), "keenable",
+                 published_key=("published_date", "publishedDate", "publish_date", "date")), None
 
 
 async def exa(client, query, limit, key, opts: QueryOpts):
@@ -788,7 +818,8 @@ async def linkup(client, query, limit, key, opts: QueryOpts):
                           headers={"Authorization": f"Bearer {key}"}, json=body)
     r.raise_for_status()
     data = r.json()
-    return _hits(data.get("results") if isinstance(data, dict) else data, "linkup"), None
+    return _hits(data.get("results") if isinstance(data, dict) else data, "linkup",
+                 published_key=("published_date", "publishedDate", "date", "publish_date")), None
 
 
 async def parallel(client, query, limit, key, opts: QueryOpts):
@@ -851,7 +882,8 @@ async def perplexity(client, query, limit, key, opts: QueryOpts):
 
 async def serper(client, query, limit, key, opts: QueryOpts):
     payload = await _serper_post(client, "search", query, limit, key, opts)
-    return _hits(payload.get("organic"), "serper"), None
+    return _hits(payload.get("organic"), "serper",
+                 published_key=("date", "published_date", "publishedDate")), None
 
 
 async def firecrawl(client, query, limit, key, opts: QueryOpts):
@@ -859,7 +891,8 @@ async def firecrawl(client, query, limit, key, opts: QueryOpts):
     data = payload.get("data") or []
     if isinstance(data, dict):
         data = data.get("web") or []
-    return _hits(data, "firecrawl"), None
+    return _hits(data, "firecrawl",
+                 published_key=("date", "published_date", "publishedDate", "publish_date")), None
 
 
 # ------------------------------------------------------------ image adapters
