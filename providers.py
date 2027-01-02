@@ -336,7 +336,8 @@ def _clean(text: Any, limit: int = 240) -> str:
         s = re.sub(r"<[^>]{1,1000}>", " ", s)
     if "&" in s:                                          # unescape entities even without tags
         s = html_module.unescape(s)
-    s = re.sub(r"[#*`>]+", "", s)                         # markdown punctuation
+    s = re.sub(r"(?:^|\s)#+(?=\s|$)", " ", s)             # markdown heading markers (keep C#, F#)
+    s = re.sub(r"[*`>]+", "", s)                          # other markdown punctuation
     s = re.sub(r"(?:\|[\s:]*-{2,}[\s:]*)+\|?", " ", s)    # markdown table dividers
     if s.count("|") >= 3:                                  # markdown table cell pipes
         s = s.replace("|", " ")
