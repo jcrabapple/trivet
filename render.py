@@ -4300,9 +4300,10 @@ def keys_page(engines: list[Spec], status: dict[str, dict], can_store: bool,
       <div class="kacts">{save_btn}{test_btn}{remove}</div>
     </form>"""
 
+    all_active_cls = " on" if not cap else ""
+    all_aria = ' aria-current="true"' if not cap else ""
     cap_pills = [
-        f'<a class="kcap-pill{" on" if not cap else ""}"'
-        f'{" aria-current=\"true\"" if not cap else ""} href="/settings/keys">All</a>'
+        f'<a class="kcap-pill{all_active_cls}"{all_aria} href="/settings/keys">All</a>'
     ]
     for mode_key in CAPABILITY_MODES:
         active_cls = " on" if cap == mode_key else ""
