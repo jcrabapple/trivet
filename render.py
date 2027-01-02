@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 from html import escape
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from _version import __version__ as VERSION
 import capsules
@@ -29,6 +29,7 @@ import thumb_proxy
 
 TIME_LABELS = (("any", "Any time"), ("day", "Past day"), ("week", "Past week"),
                ("month", "Past month"), ("year", "Past year"))
+SAFESEARCH_LABELS = (("off", "Off"), ("moderate", "Moderate"), ("strict", "Strict"))
 
 CSS = """
 :root{
@@ -236,6 +237,7 @@ html[data-theme="dark"] .pill{color:hsl(var(--h) 78% 74%);
 .fdd-menu a.on{background:color-mix(in srgb,var(--accent) 10%,transparent);
   color:var(--accent);font-weight:600}
 .fdd-menu .fsep{height:1px;background:var(--line);margin:4px 2px}
+.fdd-menu .fnote{padding:4px 9px 2px;font-size:11.5px;line-height:1.35;color:var(--muted)}
 .fdd-menu .fmanage{color:var(--muted);font-size:12px}
 .fdd-menu .fmanage:hover{color:var(--fg)}
 .fdd-form{margin:0;display:flex;flex-direction:column;gap:2px}
@@ -1497,7 +1499,8 @@ def _search_form(q: str, mode: str = "web", suggest: bool = False,
                  duration: str = "",
                  personalized: bool = True,
                  order: str = "relevance",
-                 verbatim: bool = False) -> str:
+                 verbatim: bool = False,
+                 ss_override: bool = False) -> str:
     # The submit stays a real button so Enter and keyboard users work with JS off;
     # autocomplete only enhances that form when both the preference and provider exist.
     hidden: list[str] = []
@@ -1511,7 +1514,7 @@ def _search_form(q: str, mode: str = "web", suggest: bool = False,
         hidden.append(f'<input type="hidden" name="duration" value="{escape(duration)}">')
     if time_range and time_range != "any":
         hidden.append(f'<input type="hidden" name="time" value="{escape(time_range)}">')
-    if ss and ss != "moderate":
+    if ss and (ss != "moderate" or ss_override):
         hidden.append(f'<input type="hidden" name="ss" value="{escape(ss)}">')
     if engines_on:
         hidden.append(f'<input type="hidden" name="engines" value="{escape(",".join(sorted(engines_on)))}">')
@@ -1546,7 +1549,7 @@ def _search_form(q: str, mode: str = "web", suggest: bool = False,
 
 def _tabs(q: str, time_range: str, ss: str, mode: str = "web",
           personalized: bool = True, order: str = "relevance",
-          verbatim: bool = False) -> str:
+          verbatim: bool = False, ss_override: bool = False) -> str:
     """Primary Web / Images / News / Videos mode switcher.
 
     Switching tabs intentionally drops per-tab `engines` and `per` overrides so
@@ -1558,7 +1561,7 @@ def _tabs(q: str, time_range: str, ss: str, mode: str = "web",
             params["tab"] = target
         if time_range and time_range != "any":
             params["time"] = time_range
-        if ss and ss != "moderate":
+        if ss and (ss != "moderate" or ss_override):
             params["ss"] = ss
         if not personalized:
             params["personalized"] = "0"
@@ -1842,7 +1845,8 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
              extra_html: str = "", img_size: str = "", duration: str = "",
              web_override: bool = False, personalized: bool = True,
              show_personalized: bool = False,
-             order: str = "relevance", verbatim: bool = False) -> str:
+             order: str = "relevance", verbatim: bool = False,
+             prefs_href: str = "/preferences") -> str:
     cap_slug = getattr(capsule, "slug", "") if capsule else ""
     time_map = dict(TIME_LABELS)
     order_map = dict(ORDER_LABELS)
@@ -1850,6 +1854,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
     cur_verbatim = bool(verbatim) and mode != "images"
 
     def base_params(**over) -> dict[str, object]:
+        eff_ss = str(over.pop("ss", ss))
         kw: dict[str, object] = {
             "capsule": cap_slug,
             "img_size": img_size,
@@ -1860,7 +1865,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
             "verbatim": cur_verbatim,
         }
         kw.update(over)
-        return _search_params(q, engines_on, time_range, ss, per, mode, **kw)
+        return _search_params(q, engines_on, time_range, eff_ss, per, mode, **kw)
 
     def base(**over):
         return "/search?" + urlencode(base_params(**over))
@@ -1954,8 +1959,31 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
             f'<div class="fdd-menu">{"".join(size_items)}</div></details>'
         )
 
-    # 3. Engines dropdown (multi-select form so several engines can be toggled in one search)
+    # 2c. SafeSearch dropdown
     active_specs = [s for s in all_engines if s.name in engines_on]
+    ss_map = dict(SAFESEARCH_LABELS)
+    cur_ss = ss if ss in ss_map else "moderate"
+    ss_label = ss_map[cur_ss]
+    ss_active = " is-active" if cur_ss != "moderate" else ""
+    ss_items = [
+        f'<a class="{"on" if cur_ss == key else ""}"{aria_cur if cur_ss == key else ""} href="{escape(base(ss=key))}">'
+        f'<span>{escape(label)}</span><span aria-hidden="true">{"✓" if cur_ss == key else ""}</span></a>'
+        for key, label in SAFESEARCH_LABELS
+    ]
+    ss_items.append('<div class="fsep"></div>')
+    if not any(s.safesearch for s in active_specs):
+        ss_items.append('<div class="fnote">Applied by Brave and Google (Serper)</div>')
+    ss_items.append(f'<a class="fmanage" href="{escape(prefs_href)}">Default in Preferences →</a>')
+    dropdowns.append(
+        f'<details class="fdd{ss_active}">'
+        f'<summary>'
+        f'<span class="fdd-lbl">SafeSearch</span> '
+        f'<span class="fdd-val">{escape(ss_label)}</span>'
+        f'<span class="fdd-chev" aria-hidden="true">▾</span></summary>'
+        f'<div class="fdd-menu">{"".join(ss_items)}</div></details>'
+    )
+
+    # 3. Engines dropdown (multi-select form so several engines can be toggled in one search)
     if not active_specs:
         eng_summary = "None"
     elif len(active_specs) == len(all_engines):
@@ -1976,7 +2004,7 @@ def _filters(q: str, engines_on: set[str], all_engines: list[Spec],
         hidden_fields.append(f'<input type="hidden" name="duration" value="{escape(duration)}">')
     if time_range and time_range != "any":
         hidden_fields.append(f'<input type="hidden" name="time" value="{escape(time_range)}">')
-    if ss and ss != "moderate":
+    if ss:
         hidden_fields.append(f'<input type="hidden" name="ss" value="{escape(ss)}">')
     if per:
         hidden_fields.append(f'<input type="hidden" name="per" value="{per}">')
@@ -2686,7 +2714,8 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                  verbatim: bool = False,
                  auth_enabled: bool = False,
                  domain_flash: dict | None = None,
-                 feed_token: str = "") -> str:
+                 feed_token: str = "",
+                 ss_override: bool = False) -> str:
     by_name = {s.name: s for s in all_engines}
     cap_slug = getattr(capsule, "slug", "") if (capsule and mode == "web") else ""
     order = order if (mode != "images" and order in ("relevance", "recency", "website")) else "relevance"
@@ -3141,18 +3170,25 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             f'</div></div>'
         )
 
+    has_ss_override = bool(ss_override)
+    if not has_ss_override and current_url:
+        try:
+            has_ss_override = bool(parse_qs(urlsplit(current_url).query).get("ss"))
+        except ValueError:
+            has_ss_override = False
+
     header = f"""<header class="top has-tabs"><div class="wrap inner">
   {_BRAND}
   {_search_form(q, mode, suggest=suggest, capsule=cap_slug,
                 time_range=time_range, ss=ss, engines_on=engines_on,
                 per=per, img_size=img_size, duration=duration, personalized=personalized,
-                order=order, verbatim=verbatim)}
+                order=order, verbatim=verbatim, ss_override=has_ss_override)}
   {_nav("/search", auth_enabled, prefs_href=prefs_href)}
-</div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized, order=order, verbatim=verbatim)}</div></header>"""
+</div><div class="wrap">{_tabs(q, time_range, ss, mode, personalized=personalized, order=order, verbatim=verbatim, ss_override=has_ss_override)}</div></header>"""
     h1_text = f"Search results for {q}" if q else "Search results"
     main_html = f"""  <h1 class="sr-only">{escape(h1_text)}</h1>
   {top_err}
-  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized), order=order, verbatim=verbatim)}
+  {_filters(q, engines_on, all_engines, time_range, ss, per, mode, capsule=capsule, all_capsules=all_capsules, extra_html=qa_btn_html, img_size=img_size, duration=duration, web_override=web_override, personalized=personalized, show_personalized=bool(user_rules or blocked_count > 0 or not personalized), order=order, verbatim=verbatim, prefs_href=prefs_href)}
   {ops_html}
 {status_html}
   {domain_banner_html}
