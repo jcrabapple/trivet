@@ -222,19 +222,25 @@ class ReputationService:
         return Reputation(host, "ads", name or data.get("rule", ""), "adguard")
 
     async def check_many(self, urls: Iterable[str]) -> dict[str, Reputation]:
-        """Resolve reputation for a page's results, keyed by host, cache-first.
+        """Resolve reputation for a page's results, cache-first.
 
-        Takes URLs rather than hosts so path-sensitive heuristics (warez download
-        pages) can see the path; the cache and the resolver are host-scoped.
+        Host-level signals (overrides, cache, host heuristics, AdGuard Home) are
+        keyed by host. Path-scoped heuristics are evaluated for every input URL
+        and keyed by exact URL so a single suspicious page on a shared host
+        never poisons clean URLs on that host.
         """
-        sample: dict[str, str] = {}
+        url_hosts: list[tuple[str, str]] = []
+        unique: list[str] = []
+        seen_hosts: set[str] = set()
         for u in urls:
             if not u:
                 continue
             host = hosts.host_of(u)
             if host:
-                sample.setdefault(host, u)
-        unique = list(sample)
+                url_hosts.append((u, host))
+                if host not in seen_hosts:
+                    seen_hosts.add(host)
+                    unique.append(host)
         out: dict[str, Reputation] = {}
         pending: list[str] = []
 
@@ -257,41 +263,44 @@ class ReputationService:
                 out[host] = heuristic
                 self._store([heuristic])
                 continue
-            path_heuristic = self._path_heuristic(host, sample.get(host, ""))
-            if path_heuristic:
-                out[host] = path_heuristic
-                continue
             pending.append(host)
 
-        if not pending:
-            return out
+        if pending:
+            password = _agh_password()
+            if not password:
+                for host in pending:
+                    out[host] = Reputation(host, "unknown", "no AdGuard credentials", "")
+            else:
+                async with httpx.AsyncClient() as client:
+                    try:
+                        resp = await client.get(f"{AGH_URL}/control/filtering/status",
+                                                auth=(AGH_USER, password),
+                                                timeout=CHECK_TIMEOUT)
+                        resp.raise_for_status()
+                        self._filter_names = _filter_names(resp.json())
+                    except Exception:  # noqa: BLE001
+                        self._filter_names = {}
 
-        password = _agh_password()
-        if not password:
-            for host in pending:
-                out[host] = Reputation(host, "unknown", "no AdGuard credentials", "")
-            return out
+                    results = await _gather_limited(
+                        [self._agh_lookup(client, password, h) for h in pending], limit=8)
 
-        async with httpx.AsyncClient() as client:
-            try:
-                resp = await client.get(f"{AGH_URL}/control/filtering/status",
-                                        auth=(AGH_USER, password),
-                                        timeout=CHECK_TIMEOUT)
-                resp.raise_for_status()
-                self._filter_names = _filter_names(resp.json())
-            except Exception:  # noqa: BLE001
-                self._filter_names = {}
+                fresh: list[Reputation] = []
+                for host, rep in zip(pending, results):
+                    rep = rep or Reputation(host, "unknown", "AdGuard unreachable", "")
+                    out[host] = rep
+                    if rep.category != "unknown":
+                        fresh.append(rep)
+                self._store(fresh)
 
-            results = await _gather_limited(
-                [self._agh_lookup(client, password, h) for h in pending], limit=8)
-
-        fresh: list[Reputation] = []
-        for host, rep in zip(pending, results):
-            rep = rep or Reputation(host, "unknown", "AdGuard unreachable", "")
-            out[host] = rep
-            if rep.category != "unknown":
-                fresh.append(rep)
-        self._store(fresh)
+        for u, host in url_hosts:
+            host_rep = out.get(host)
+            if host_rep and host_rep.source == "list" and host_rep.category == "none":
+                continue
+            if host_rep and host_rep.category in ("malware", "spam", "suspicious"):
+                continue
+            path_rep = self._path_heuristic(host, u)
+            if path_rep:
+                out[u] = path_rep
         return out
 
 

@@ -2811,7 +2811,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
             excl_url = _search_url(_site_query(q, h.domain, exclude=True), engines_on, time_range,
                                    ss, per, mode, page=1, personalized=personalized)
             img_tiles.append(_image_result(
-                h, by_name, reps.get(h.domain), new_tab,
+                h, by_name, reps.get(h.url) or reps.get(h.domain), new_tab,
                 user_rule=rule_act, matched_domain=matched_dom, csrf=csrf,
                 next_url=next_url, more_site_url=more_url, exclude_site_url=excl_url,
                 is_small=smallweb.is_small(h.domain)))
@@ -2830,7 +2830,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                                    ss, per, mode, page=1, duration=duration, personalized=personalized,
                                    order=order, verbatim=verbatim)
             vid_cards.append(_video_result(
-                h, by_name, (page - 1) * per + i, reps.get(h.domain), new_tab,
+                h, by_name, (page - 1) * per + i, reps.get(h.url) or reps.get(h.domain), new_tab,
                 user_rule=rule_act, matched_domain=matched_dom, csrf=csrf,
                 next_url=next_url, more_site_url=more_url, exclude_site_url=excl_url,
                 is_small=smallweb.is_small(h.domain)))
@@ -2856,7 +2856,7 @@ def results_page(*, q: str, hits: list[MergedHit], page: int, per: int,
                 elif is_ver:
                     indie_badge = "indie web"
             rendered_hits.append(_result(
-                h, by_name, (page - 1) * per + i, reps.get(h.domain),
+                h, by_name, (page - 1) * per + i, reps.get(h.url) or reps.get(h.domain),
                 new_tab, mode=mode, user_rule=rule_act, matched_domain=matched_dom,
                 csrf=csrf, next_url=next_url, more_site_url=more_url,
                 exclude_site_url=excl_url, indie_badge=indie_badge,

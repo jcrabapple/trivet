@@ -885,7 +885,7 @@ def rank(hits: list[Any], query: str, *, config: dict[str, Any] | None = None,
     pool_engines = len(pool_names) if pool_names else 4
     multi_pool = any(len(getattr(h, "sources", []) or []) >= 2 for h in filtered)
     scored = [score_hit(h, eff_query, terms, intent, max_rrf, cfg,
-                        rep=reputation.get(h.domain),
+                        rep=reputation.get(h.url) or reputation.get(h.domain),
                         multi_engine_pool=multi_pool,
                         pool_engines=pool_engines,
                         hit_rrf=rrf,
