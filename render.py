@@ -383,6 +383,8 @@ dialog.ipreview .ipfoot a{color:var(--link);font-weight:500}
   max-width:calc(100vw - 24px);
   background:var(--field);border:1px solid var(--line);border-radius:10px;padding:10px;
   box-shadow:0 10px 28px rgba(0,0,0,.18);display:flex;flex-direction:column;gap:4px}
+.dmenu.dmenu-left{left:0;right:auto}
+.dmenu.dmenu-right{left:auto;right:0}
 .dmenu-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
   font-size:11.5px;color:var(--fg);font-weight:600;padding:2px 4px 5px;
   border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -460,6 +462,7 @@ figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,v
 .ititle:hover,.ititle:focus-visible{color:var(--link);text-decoration:underline}
 .imeta{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);min-width:0;position:relative}
 .imeta .dom{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+.imeta .dact{position:static}
 .imeta .dact summary{width:20px;height:20px;font-size:12px}
 .iagree{color:var(--ok);font-weight:600;font-size:11px;flex:0 0 auto}
 .ifull{flex:0 0 auto;color:var(--muted);font-size:11px;
@@ -467,17 +470,21 @@ figure.ires.kb-active{position:relative;z-index:1;background:color-mix(in srgb,v
 .ifull:hover{color:var(--fg);border-color:var(--accent);text-decoration:none}
 .vgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
   gap:24px 18px;margin:14px 0 10px}
+:where(.vgrid .vres:nth-child(3n+1)) .dmenu{left:0;right:auto}
 .vres{margin:0;min-width:0;display:flex;flex-direction:column;border-radius:10px;
   transition:background .1s,box-shadow .1s}
 article.vres.kb-active{position:relative;z-index:1;background:color-mix(in srgb,var(--accent) 8%,transparent);
   box-shadow:0 0 0 2px var(--accent);margin:-6px;padding:6px;border-radius:12px}
 .vthumb{position:relative;display:block;aspect-ratio:16/9;width:100%;border-radius:10px;
-  overflow:hidden;background:var(--chip);border:1px solid var(--line);text-decoration:none}
+  overflow:hidden;background:var(--chip);border:1px solid var(--line);color:var(--muted);text-decoration:none}
+.vthumb:visited{color:var(--muted)}
 .vthumb img{width:100%;height:100%;object-fit:cover;display:block;
   transition:transform .16s ease}
+.vthumb img[hidden],.vthumb.is-broken img{display:none}
 .vthumb:hover img{transform:scale(1.02)}
 .vthumb-empty{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
   color:var(--muted)}
+.vthumb-empty[hidden]{display:none}
 .vthumb-empty svg{width:34px;height:34px;opacity:.55}
 .vdur{position:absolute;right:7px;bottom:7px;padding:2px 6px;border-radius:5px;
   background:rgba(15,17,21,.78);color:#fff;font-size:11px;font-weight:500;
@@ -491,11 +498,14 @@ article.vres.kb-active{position:relative;z-index:1;background:color-mix(in srgb,
   margin-top:5px;font-size:12px;color:var(--muted);min-width:0;position:relative}
 .vmeta-main{display:flex;align-items:center;gap:5px;min-width:0;flex:1;overflow:hidden}
 .vchan{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.vmeta .dact{position:static}
 .vmeta .dact summary{width:22px;height:20px;font-size:12px}
 .vsub{margin:3px 0 0;font-size:11.5px;color:var(--muted);line-height:1.35;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media (max-width:860px){
   .vgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 14px}
+  :where(.vgrid .vres:nth-child(3n+1)) .dmenu{left:auto;right:0}
+  :where(.vgrid .vres:nth-child(odd)) .dmenu{left:0;right:auto}
 }
 .pages{display:flex;gap:10px;justify-content:space-between;align-items:center;
   margin:26px 0 12px;font-size:14px}
@@ -589,6 +599,7 @@ footer a:hover,footer a:focus-visible{text-decoration:underline}
   .ititle{font-size:12.5px}
   .ifull{padding:2px 7px;min-height:24px;display:inline-flex;align-items:center}
   .vgrid{grid-template-columns:1fr;gap:20px}
+  :where(.vgrid .vres:nth-child(odd)) .dmenu{left:auto;right:0}
   .vthumb{border-radius:8px}
   .vhead{font-size:15px}
   .pages{gap:8px;margin:22px 0 8px}
@@ -1125,6 +1136,55 @@ document.addEventListener('click',e=>{
   }
   const cur=e.target.closest&&e.target.closest('details.dact,details.fdd');
   document.querySelectorAll('details.dact[open],details.fdd[open]').forEach(d=>{if(d!==cur) d.open=false;});
+});
+// Video thumbnail fallback: swap failed /img loads to the .vthumb-empty placeholder
+const markBrokenVideoThumb=(img)=>{
+  if(!img||img.tagName!=='IMG') return;
+  const thumb=img.closest&&img.closest('.vthumb');
+  if(!thumb) return;
+  thumb.classList.add('is-broken');
+  img.hidden=true;
+  const empty=thumb.querySelector('.vthumb-empty');
+  if(empty) empty.hidden=false;
+};
+document.addEventListener('error',e=>{
+  const img=e.target;
+  if(img&&img.tagName==='IMG'&&img.closest&&img.closest('.vthumb')){
+    markBrokenVideoThumb(img);
+  }
+},true);
+document.querySelectorAll('.vthumb img').forEach(img=>{
+  if(img.complete&&img.naturalWidth===0) markBrokenVideoThumb(img);
+});
+// Viewport-aware domain menu positioning: flip left when right-alignment overflows
+const positionDomainMenu=(details)=>{
+  const menu=details&&details.querySelector('.dmenu');
+  if(!menu) return;
+  menu.style.transform='';
+  menu.classList.remove('dmenu-left','dmenu-right');
+  if(!details.open) return;
+  menu.classList.add('dmenu-right');
+  const margin=12;
+  const vw=document.documentElement.clientWidth||window.innerWidth;
+  const container=details.closest('.vgrid, .igrid')||details.closest('.wrap');
+  const minLeft=container?Math.max(margin,container.getBoundingClientRect().left):margin;
+  let rect=menu.getBoundingClientRect();
+  if(rect.left<minLeft){
+    menu.classList.remove('dmenu-right');
+    menu.classList.add('dmenu-left');
+    rect=menu.getBoundingClientRect();
+  }
+  let dx=0;
+  if(rect.right>vw-margin) dx-=(rect.right-(vw-margin));
+  if(rect.left+dx<margin) dx+=(margin-(rect.left+dx));
+  if(dx) menu.style.transform='translateX('+(Math.round(dx*10)/10)+'px)';
+};
+document.addEventListener('toggle',e=>{
+  const d=e.target;
+  if(d&&d.matches&&d.matches('details.dact')) positionDomainMenu(d);
+},true);
+window.addEventListener('resize',()=>{
+  document.querySelectorAll('details.dact[open]').forEach(positionDomainMenu);
 });
 // Progressive quick answers: non-blocking load, AbortController, Copy, and in-place Retry
 (() => {
@@ -2308,14 +2368,15 @@ def _video_result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
     src = thumb_proxy.proxy_path(hit.thumb_url) if hit.thumb_url else ""
     page_href = _safe_href(hit.url)
     target = ' target="_blank"' if new_tab else ""
+    thumb_label = hit.title or hit.domain or "Open video"
+    empty_svg = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>'
     if src:
-        thumb_inner = f'<img src="{escape(src)}" alt="{escape(hit.title)}" loading="lazy" decoding="async">'
-    else:
         thumb_inner = (
-            '<div class="vthumb-empty" aria-hidden="true">'
-            '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>'
-            '</div>'
+            f'<img src="{escape(src)}" alt="" loading="lazy" decoding="async">'
+            f'<div class="vthumb-empty" aria-hidden="true" hidden>{empty_svg}</div>'
         )
+    else:
+        thumb_inner = f'<div class="vthumb-empty" aria-hidden="true">{empty_svg}</div>'
     dur_html = f'<span class="vdur">{escape(hit.duration)}</span>' if hit.duration else ""
     creator = hit.channel or (hit.source_name if hit.source_name.lower() != hit.domain.lower() else "")
     chan_dom = f"{creator} · {hit.domain}" if creator else hit.domain
@@ -2328,7 +2389,7 @@ def _video_result(hit: MergedHit, engines: dict[str, Spec], position: int = 0,
                         exclude_site_url=exclude_site_url, page_url=hit.url,
                         rep=rep, is_small=is_small, matched_domain=matched_domain)
     return f"""<article class="vres">
-  <a class="vthumb" href="{escape(page_href)}" rel="noopener"{target} data-pos="{position}">
+  <a class="vthumb" href="{escape(page_href)}" rel="noopener"{target} data-pos="{position}" aria-label="{escape(thumb_label)}">
     {thumb_inner}
     {dur_html}
   </a>
