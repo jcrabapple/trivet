@@ -23,7 +23,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
@@ -49,10 +49,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "snippet": 0.05,
         "domain": 0.22,
         "fresh": 0.05,
-        # 0.0 on purpose: a positive recency weight promoted whoever re-dates a
-        # listicle, and measured worse on both the doc queries and the review
-        # queries. Staleness is handled by the penalties below instead.
-        "fresh_tech": 0.0,
+        # Bounded positive weight for tech recency/choice: rewards fresh technical
+        # pages (e.g. changelogs) while SEO listicle penalties and publisher-trust
+        # priors keep re-dated listicles demoted.
+        "fresh_tech": 0.03,
         "quality": 0.05,
     },
     "penalties": {
@@ -159,15 +159,22 @@ GITHUB_FILE_RE = re.compile(
 
 # A *choice* query wants current options, not an encyclopedia concept or SDK docs.
 CHOICE_RE = re.compile(
-    r"\b(best|top|vs|versus|which|compare|comparison|alternative|alternatives|"
+    r"\b(best|top\s+\d+|vs|versus|which|compare|comparison|alternative|alternatives|"
     r"recommend|recommended|should i|worth it)\b", re.I)
+_BARE_TOP_RE = re.compile(r"\btop\b", re.I)
+_TOP_SYSTEM_RE = re.compile(
+    r"\b(command|commands|cmd|linux|unix|man|manpage|process|processes|htop|procps)\b",
+    re.I)
 
 GENERAL_REFERENCE = ("wikipedia.org", "britannica.com", "encyclopedia.com",
                      "dictionary.com", "merriam-webster.com", "wikidata.org")
 
 RECENCY_RE = re.compile(
-    r"\b(20[2-9]\d|latest|newest|new|news|today|tonight|current|"
-    r"updated?|changelog|announcement|roadmap)\b", re.I)
+    r"\b(20[2-9]\d|latest|newest|news|today|tonight|current|"
+    r"updated?|changelog|announcement|roadmap|"
+    r"new(?!\s+(?:york(?:er)?|zealand|jersey|mexico|orleans|england|delhi|"
+    r"hampshire|brunswick|south\s+wales|caledonia|guinea|haven|taipei)\b))\b",
+    re.I)
 FACT_RE = re.compile(r"\b(date|history|historically|when|timeline|since)\b", re.I)
 YEAR_RE = re.compile(r"\b(20[2-9]\d)\b")
 
@@ -475,6 +482,8 @@ def is_choice_query(query: str, terms: list[str] | None = None) -> bool:
     """A pick-my-option query: explicit choice words, or a tech category-noun query."""
     if CHOICE_RE.search(query):
         return True
+    if _BARE_TOP_RE.search(query) and not _TOP_SYSTEM_RE.search(query):
+        return True
     return bool(TECH_RE.search(query) and CATEGORY_NOUN_RE.search(query))
 
 
@@ -749,7 +758,9 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
     now_dt = datetime.now(timezone.utc)
     current_year = now_dt.year
     years_in_query = _years_in(query)
-    claimed = _years_in(hit.title or "") or _years_in(urlsplit(hit.url).path)
+    title_years = _years_in(hit.title or "")
+    path_years = _years_in(urlsplit(hit.url).path)
+    claimed = title_years or path_years
     claimed_current = bool(claimed and max(claimed) >= current_year and trust >= 0.75)
 
     age_hours = providers.parse_age_hours(getattr(hit, "published", None),
@@ -759,11 +770,12 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
         days = int(age_hours // 24)
         f.published_days = days
         f.fresh = friction_score(days, half_life)
-        if years_in_query and (current_year - days // 365) < max(years_in_query) - 1 and not claimed_current:
+        pub_year = (now_dt - timedelta(hours=age_hours)).year
+        if years_in_query and pub_year < max(years_in_query) - 1 and not claimed_current:
             f.penalties += pen["stale_for_year"]
         # Staleness applies to recency and product-choice queries ("best browser"),
         # not evergreen docs or troubleshooting Q&A ("asyncio create_task", "grub bitlocker").
-        if (intent == "tech_recency" or (intent == "tech" and choice)) and not claimed_current:
+        if (intent in ("tech_recency", "recency") or (intent == "tech" and choice)) and not claimed_current:
             if days > 1080:
                 f.penalties += pen["tech_stale_3y"]
             elif days > 540:
@@ -771,8 +783,13 @@ def score_hit(hit: Any, query: str, terms: list[str], intent: str,
     else:
         f.fresh = 0.0
 
-    if choice and not years_in_query and claimed:
-        newest = max(claimed)
+    # URL path years only act as a fallback when the title has no year and
+    # published_days does not already prove the page is recent.
+    year_source = title_years or (
+        path_years if (f.published_days is None or f.published_days > 365) else []
+    )
+    if choice and not years_in_query and year_source:
+        newest = max(year_source)
         if newest <= current_year - 2:
             f.penalties += pen["title_year_old"]
         elif newest == current_year - 1:

@@ -58,12 +58,14 @@ def listicle_score(title: str) -> float:
     score = 0.0
     if LISTICLE_RE.search(title):
         score += 0.55
-    if YEAR_IN_TITLE_RE.search(title):
-        score += 0.20
     if RANKING_WORDS_RE.search(title):
         score += 0.15
     if GUIDE_SPAM_RE.search(title):
         score += 0.25
+    # A bare year in a title is not a listicle marker on its own; it only
+    # amplifies an existing listicle, ranking, or guide-spam signal.
+    if score > 0.0 and YEAR_IN_TITLE_RE.search(title):
+        score += 0.20
     return min(1.0, score)
 
 
@@ -124,6 +126,8 @@ def seo_penalty(title: str, url: str, snippet: str, publisher_trust: float) -> S
     if f.listicle < 0.2:
         f.structure = 0.0        # a plain doc page with a long path is not a listicle
         f.boilerplate = 0.0
+        f.penalty = 0.0
+        return f
     smell = (0.6 * f.listicle + 0.25 * f.structure + 0.15 * f.boilerplate)
     f.penalty = max(0.0, min(1.0, smell * (1.0 - publisher_trust)))
     return f
