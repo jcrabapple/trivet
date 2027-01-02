@@ -7298,10 +7298,12 @@ def test_query_parser_verbatim_matching_and_cache_signature(env):
     assert plain.verbatim is False
     assert verb.verbatim is True
     assert plain.has_operators is False
-    assert verb.has_operators is False
-    assert plain.cache_signature() == verb.cache_signature() == ""
+    assert verb.has_operators is True
+    assert plain.cache_signature() == ""
+    assert verb.cache_signature() != ""
+    assert plain.cache_signature() != verb.cache_signature()
 
-    # Case-insensitive literal match across title, snippet, and URL
+    # Case-insensitive word-boundary token matching across title, snippet, and URL
     assert qp.matches_hit(verb, "docs.python.org", "https://docs.python.org/3/library/asyncio.html",
                           title="Using Asyncio Create_Task", snippet="Coroutines") is True
     assert qp.matches_hit(verb, "example.com", "https://example.com/blog",
@@ -7309,18 +7311,262 @@ def test_query_parser_verbatim_matching_and_cache_signature(env):
     assert qp.matches_hit(verb, "example.com", "https://example.com/asyncio%20create_task",
                           title="Other", snippet="asyncio create_task") is True
     assert qp.matches_hit(verb, "example.com", "https://example.com/python-tasks",
-                          title="Asyncio tasks", snippet="create_task schedules coroutines") is False
+                          title="Asyncio tasks", snippet="create_task schedules coroutines") is True
+    assert qp.matches_hit(verb, "example.com", "https://example.com/python-tasks",
+                          title="Asyncio tasks", snippet="schedules coroutines") is False
 
-    # Works alongside operators without altering cache_signature
+    # Works alongside operators and isolates cache_signature for verbatim
     op_plain = qp.parse("site:docs.python.org asyncio create_task")
     op_verb = qp.parse("site:docs.python.org asyncio create_task", verbatim=True)
-    assert op_plain.cache_signature() == op_verb.cache_signature()
+    assert op_plain.cache_signature() != op_verb.cache_signature()
     assert qp.matches_hit(op_verb, "docs.python.org", "https://docs.python.org/task",
                           title="asyncio create_task", snippet="docs") is True
     assert qp.matches_hit(op_verb, "other.org", "https://other.org/task",
                           title="asyncio create_task", snippet="docs") is False
     assert qp.matches_hit(op_verb, "docs.python.org", "https://docs.python.org/task",
+                          title="asyncio", snippet="create_task separately") is True
+    # Explicit quoted phrase in verbatim mode stays contiguous within a single field
+    op_verb_quoted = qp.parse('site:docs.python.org "asyncio create_task"', verbatim=True)
+    assert qp.matches_hit(op_verb_quoted, "docs.python.org", "https://docs.python.org/task",
                           title="asyncio", snippet="create_task separately") is False
+
+
+def test_exact_phrase_word_boundaries_field_isolation_and_curly_quotes(env):
+    qp = _fresh("query_parser")
+
+    # Word boundary enforcement: "cat" must not match "Caterpillar Tractor" or "wildcat"
+    p_cat = qp.parse('"cat"')
+    assert qp.matches_hit(p_cat, "example.com", "https://example.com/machines",
+                          title="Caterpillar Tractor", snippet="Heavy equipment") is False
+    assert qp.matches_hit(p_cat, "example.com", "https://example.com/wildcat",
+                          title="Wildcat habitat", snippet="Wildcat facts") is False
+    assert qp.matches_hit(p_cat, "example.com", "https://example.com/pets",
+                          title="My cat.", snippet="Caring for pets") is True
+    assert qp.matches_hit(p_cat, "example.com", "https://example.com/pets",
+                          title="Pets", snippet="Best cat-food brands") is True
+
+    # Unicode alphanumeric boundary: "caf" must not match "café"
+    p_caf = qp.parse('"caf"')
+    assert qp.matches_hit(p_caf, "example.com", "https://example.com/paris",
+                          title="Best café in Paris", snippet="Coffee guide") is False
+
+    # Cross-field isolation: "foo bar" must not bridge title -> snippet or snippet -> url
+    p_fb = qp.parse('"foo bar"')
+    assert qp.matches_hit(p_fb, "example.com", "https://example.com/page",
+                          title="All about foo", snippet="bar is next") is False
+    assert qp.matches_hit(p_fb, "example.com", "https://example.com/bar",
+                          title="Guide", snippet="ends with foo") is False
+    assert qp.matches_hit(p_fb, "example.com", "https://example.com/page",
+                          title="All about foo bar", snippet="unrelated") is True
+    assert qp.matches_hit(p_fb, "example.com", "https://example.com/page",
+                          title="Guide", snippet="contains foo   bar inside") is True
+
+    # Typographic quote and curly apostrophe normalization
+    p_dont = qp.parse('"don\'t"')
+    assert qp.matches_hit(p_dont, "example.com", "https://example.com/post",
+                          title="Why I don\u2019t use globals", snippet="Notes") is True
+    assert qp.matches_hit(p_dont, "example.com", "https://example.com/post",
+                          title="Do's and don\u2019ts", snippet="Style guide") is False
+    p_curly = qp.parse('"don\u2019t panic"')
+    assert qp.matches_hit(p_curly, "example.com", "https://example.com/guide",
+                          title="Guide", snippet="Always remember: don't panic!") is True
+
+
+def test_verbatim_token_matching_and_quoted_phrases(env):
+    qp = _fresh("query_parser")
+
+    # Multi-word verbatim query requires every token with word boundaries across fields
+    p_verb = qp.parse("rust borrow checker", verbatim=True)
+    assert qp.matches_hit(p_verb, "doc.rust-lang.org", "https://doc.rust-lang.org/book",
+                          title="Rust Ownership", snippet="Understanding the borrow checker") is True
+    assert qp.matches_hit(p_verb, "example.com", "https://example.com/rust",
+                          title="Borrow rules", snippet="The checker enforces safety") is True
+    # Substrings of longer words must not satisfy word-boundary token checks
+    assert qp.matches_hit(p_verb, "example.com", "https://example.com/page",
+                          title="Crusty bread", snippet="Borrowed checkers game") is False
+    # Missing token fails
+    assert qp.matches_hit(p_verb, "doc.rust-lang.org", "https://doc.rust-lang.org/book",
+                          title="Rust Ownership", snippet="Understanding lifetimes") is False
+
+    # Explicit quoted phrase in verbatim mode stays contiguous within a single field
+    p_mixed = qp.parse('rust "borrow checker"', verbatim=True)
+    assert qp.matches_hit(p_mixed, "example.com", "https://example.com/rust",
+                          title="How to borrow", snippet="checker internals") is False
+    assert qp.matches_hit(p_mixed, "example.com", "https://example.com/page",
+                          title="Rust Guide", snippet="The borrow checker prevents data races") is True
+
+    # Curly apostrophes normalize in verbatim mode
+    p_apos = qp.parse("don't panic", verbatim=True)
+    assert qp.matches_hit(p_apos, "example.com", "https://example.com/guide",
+                          title="Don\u2019t forget", snippet="Never panic in production") is True
+
+    # Operator-only verbatim query does not require literal operator token in hit text
+    p_op_only = qp.parse("site:docs.rs", verbatim=True)
+    assert qp.matches_hit(p_op_only, "docs.rs", "https://docs.rs/tokio",
+                          title="Tokio crate", snippet="Async runtime") is True
+
+
+def test_cache_signature_order_invariant_and_reordered_cache_reuse(env, monkeypatch):
+    import providers
+
+    qp = _fresh("query_parser")
+
+    # Reordered site:, -site:, exact phrases, -term, and path operators produce the same signature
+    q1 = qp.parse('site:a.com site:b.com -site:x.org -site:y.org -foo -bar "alpha beta" "gamma delta" rust')
+    q2 = qp.parse('site:b.com site:a.com -site:y.org -site:x.org -bar -foo "gamma delta" "alpha beta" rust')
+    assert q1.cache_signature() == q2.cache_signature()
+    assert q1.cache_signature() != ""
+
+    p1 = qp.parse("site:docs.rs/tokio site:docs.rs/serde async")
+    p2 = qp.parse("site:docs.rs/serde site:docs.rs/tokio async")
+    assert p1.cache_signature() == p2.cache_signature()
+
+    # Deduplication even when ParsedQuery is constructed directly
+    manual_a = qp.ParsedQuery(
+        raw="q", clean_query="q",
+        include_domains=("B.COM", "a.com", "a.com"),
+        exclude_domains=("z.org", "m.org"),
+        exact_phrases=("Don\u2019t Panic", "Hello World"),
+        exclude_terms=("Beta", "alpha"),
+        include_paths=(("b.com", "/Z"), ("a.com", "/a"), ("a.com", "/A")),
+    )
+    manual_b = qp.ParsedQuery(
+        raw="q", clean_query="q",
+        include_domains=("a.com", "b.com"),
+        exclude_domains=("m.org", "z.org"),
+        exact_phrases=("hello world", "don't panic"),
+        exclude_terms=("alpha", "beta"),
+        include_paths=(("a.com", "/a"), ("b.com", "/z")),
+    )
+    assert manual_a.cache_signature() == manual_b.cache_signature()
+
+    # End-to-end cache reuse for reordered operators in app.py
+    env.setenv("BRAVE_API_KEY", "test-key")
+    app = _fresh("app")
+    calls: list[tuple[str, str]] = []
+
+    async def fake_run_engine(client, spec, query, fetch, env_map, timeout, opts,
+                              mode="web", bypass_breaker=False):
+        calls.append((spec.name, query))
+        return providers.EngineResult(
+            name=spec.name, ok=True, ms=15,
+            hits=[
+                providers.Hit(title="Rust on A", url="https://a.com/rust",
+                              snippet="Rust guide on A", engine=spec.name, rank=1),
+                providers.Hit(title="Rust on B", url="https://b.com/rust",
+                              snippet="Rust guide on B", engine=spec.name, rank=2),
+            ],
+        )
+
+    monkeypatch.setattr(app, "run_engine", fake_run_engine)
+    client = _SyncASGIClient(app.app)
+    auth_mod = _fresh("auth")
+    hdrs = {"Cookie": f"{auth_mod.COOKIE_NAME}={auth_mod.issue_token('admin')}"}
+
+    r1 = client.get("/api/search?q=site:a.com+site:b.com+rust&engines=brave", headers=hdrs)
+    assert r1.status_code == 200
+    assert len(calls) == 1
+
+    r2 = client.get("/api/search?q=site:b.com+site:a.com+rust&engines=brave", headers=hdrs)
+    assert r2.status_code == 200
+    assert len(calls) == 1
+    assert r2.json()["cached_age_s"] is not None
+    assert [x["url"] for x in r1.json()["results"]] == [x["url"] for x in r2.json()["results"]]
+
+
+def test_verbatim_upstream_hints_cache_isolation_and_fast_tier_scheduling(env, monkeypatch):
+    import providers
+
+    # 1. _scoped_query forwards verbatim quoting hints safely within the 450-char budget
+    assert providers._scoped_query(
+        "rust borrow checker",
+        providers.QueryOpts(verbatim=True),
+    ) == '"rust" "borrow" "checker"'
+    assert providers._scoped_query(
+        'rust "borrow checker"',
+        providers.QueryOpts(verbatim=True, include_domains=("doc.rust-lang.org",)),
+    ) == '"rust" "borrow checker" site:doc.rust-lang.org'
+    assert providers._scoped_query(
+        "rust borrow checker",
+        providers.QueryOpts(verbatim=False),
+    ) == "rust borrow checker"
+    # Budget guard: long query near 450 chars falls back safely without exceeding 450
+    long_q = " ".join(f"tok{i:02d}" for i in range(60))  # 359 chars unquoted, 479 chars quoted
+    scoped_long = providers._scoped_query(long_q, providers.QueryOpts(verbatim=True))
+    assert len(scoped_long) <= 450
+    assert scoped_long == long_q
+
+    # 2. Verbatim cache isolation and fast-tier-first scheduling in app.py
+    env.setenv("BRAVE_API_KEY", "test-key")
+    env.setenv("VALYU_API_KEY", "test-key")
+    app = _fresh("app")
+
+    seen: list[tuple[str, bool]] = []
+    fast_verbatim_hits: list[providers.Hit] = []
+
+    async def fake_run_engine(client, spec, query, fetch, env_map, timeout, opts,
+                              mode="web", bypass_breaker=False):
+        seen.append((spec.name, opts.verbatim))
+        if spec.name == "brave":
+            if opts.verbatim:
+                return providers.EngineResult(name="brave", ok=True, ms=20, hits=list(fast_verbatim_hits))
+            return providers.EngineResult(
+                name="brave", ok=True, ms=20,
+                hits=[
+                    providers.Hit(
+                        title=f"Rust memory guide {i}",
+                        url=f"https://nonverb-{i}.example/post",
+                        snippet="Ownership and lifetimes overview",
+                        engine="brave", rank=i + 1,
+                    )
+                    for i in range(10)
+                ],
+            )
+        return providers.EngineResult(
+            name=spec.name, ok=True, ms=120,
+            hits=[
+                providers.Hit(
+                    title="Rust borrow checker deep dive",
+                    url="https://deep.example/borrow-checker",
+                    snippet="Deep tier hit for rust borrow checker",
+                    engine=spec.name, rank=1,
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(app, "run_engine", fake_run_engine)
+    client = _SyncASGIClient(app.app)
+    auth_mod = _fresh("auth")
+    hdrs = {"Cookie": f"{auth_mod.COOKIE_NAME}={auth_mod.issue_token('admin')}"}
+
+    # Non-verbatim fills the page on fast tier (brave only, valyu skipped)
+    r_norm = client.get("/api/search?q=rust+borrow+checker&engines=brave,valyu&per=10", headers=hdrs)
+    assert r_norm.status_code == 200
+    assert seen == [("brave", False)]
+
+    # Verbatim immediately after misses non-verbatim cache, forwards verbatim=True,
+    # and triggers deep tier (valyu) because fast tier returned 0 verbatim survivors (< per)
+    fast_verbatim_hits = []
+    r_verb_thin = client.get("/api/search?q=rust+borrow+checker&engines=brave,valyu&per=10&verbatim=1", headers=hdrs)
+    assert r_verb_thin.status_code == 200
+    assert seen == [("brave", False), ("brave", True), ("valyu", True)]
+    assert [x["url"] for x in r_verb_thin.json()["results"]] == ["https://deep.example/borrow-checker"]
+
+    # When fast tier already fills the page for a verbatim query, deep tier is skipped
+    seen.clear()
+    fast_verbatim_hits = [
+        providers.Hit(
+            title=f"Rust borrow checker {i}",
+            url=f"https://fast-{i}.example/post",
+            snippet="Exact rust borrow checker notes",
+            engine="brave", rank=i + 1,
+        )
+        for i in range(10)
+    ]
+    r_verb_full = client.get("/api/search?q=rust+borrow+checker&engines=brave,valyu&per=10&verbatim=1&nocache=1", headers=hdrs)
+    assert r_verb_full.status_code == 200
+    assert seen == [("brave", True)]
+    assert len(r_verb_full.json()["results"]) == 10
 
 
 def test_recency_and_website_order_web_and_news_with_pins_and_no_diversify(env):
@@ -7472,7 +7718,7 @@ def test_order_and_verbatim_cache_reuse_api_and_serp_ui(env, monkeypatch):
     ]
     assert len(calls) == 1
 
-    # 3. Toggling verbatim=1 filters cached candidates locally with ZERO upstream calls
+    # 3. Toggling verbatim=1 uses an isolated cache key and runs upstream retrieval once
     r_verb = client.get("/api/search?q=python+asyncio+create_task&engines=brave&order=recency&verbatim=1", headers=hdrs)
     assert r_verb.status_code == 200
     d_verb = r_verb.json()
@@ -7482,13 +7728,13 @@ def test_order_and_verbatim_cache_reuse_api_and_serp_ui(env, monkeypatch):
         "https://alpha.dev/create-task",
         "https://docs.python.org/3/library/asyncio-task.html",
     ]
-    assert len(calls) == 1
+    assert len(calls) == 2
 
-    # 4. Web HTML SERP renders active Order & Verbatim controls and preserves params everywhere
+    # 4. Web HTML SERP renders active Order & Verbatim controls and reuses the verbatim cache
     html_resp = client.get("/search?q=python+asyncio+create_task&engines=brave&order=recency&verbatim=1", headers=hdrs)
     assert html_resp.status_code == 200
     body = html_resp.text
-    assert len(calls) == 1  # Still cached!
+    assert len(calls) == 2  # Still cached under verbatim key!
     assert '<details class="fdd is-active"><summary><span class="fdd-lbl">Order</span> <span class="fdd-val">Recency</span>' in body
     assert 'class="verb-toggle is-active" aria-pressed="true"' in body
     assert '<span>Verbatim: On</span>' in body

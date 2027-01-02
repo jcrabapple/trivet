@@ -27,6 +27,44 @@ _DATE_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?$")
 # Tokenize keeping double-quoted phrases (and negated -"phrases") intact.
 _TOKEN_RE = re.compile(r'(-?)"([^"\n]+)"|(\S+)')
 _EXCL_TERM_RE = re.compile(r"^-([a-zA-Z0-9][a-zA-Z0-9._+#-]{1,40})$")
+_QUOTE_TRANS = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201a": "'",
+    "\u201b": "'",
+    "\u02bc": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u201e": '"',
+    "\u201f": '"',
+})
+
+
+def _normalize_text(text: str) -> str:
+    """Normalize typographic quotes, curly apostrophes, case, and whitespace."""
+    if not text:
+        return ""
+    return " ".join(text.translate(_QUOTE_TRANS).lower().split())
+
+
+def _boundary_match(needle: str, field: str) -> bool:
+    """Match normalized needle in normalized field with alphanumeric word boundaries."""
+    if not needle or not field:
+        return False
+    return bool(re.search(r"(?<![^\W_])" + re.escape(needle) + r"(?![^\W_])", field))
+
+
+def _is_operator_token(bare: str) -> bool:
+    low = bare.lower()
+    if (
+        (low.startswith("site:") and len(bare) > 5)
+        or (low.startswith("-site:") and len(bare) > 6)
+        or (low.startswith("after:") and len(bare) > 6)
+        or (low.startswith("before:") and len(bare) > 7)
+    ):
+        return True
+    em = _EXCL_TERM_RE.match(bare)
+    return bool(em and ":" not in em.group(1))
 
 
 @dataclass(frozen=True)
@@ -48,6 +86,7 @@ class ParsedQuery:
             self.include_domains or self.exclude_domains
             or self.exact_phrases or self.exclude_terms
             or self.include_paths or self.after or self.before
+            or self.verbatim
         )
 
     def provider_include(self) -> tuple[str, ...]:
@@ -80,13 +119,14 @@ class ParsedQuery:
         if not self.has_operators:
             return ""
         raw = json.dumps([
-            list(self.include_domains),
-            list(self.exclude_domains),
-            [p.lower() for p in self.exact_phrases],
-            [t.lower() for t in self.exclude_terms],
-            [list(pair) for pair in self.include_paths],
+            sorted({d.lower() for d in self.include_domains}),
+            sorted({d.lower() for d in self.exclude_domains}),
+            sorted({_normalize_text(p) for p in self.exact_phrases}),
+            sorted({_normalize_text(t) for t in self.exclude_terms}),
+            sorted([list(pair) for pair in {(d.lower(), p.lower()) for d, p in self.include_paths}]),
             self.after,
             self.before,
+            bool(self.verbatim),
         ])
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
@@ -258,23 +298,34 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
                 return False
     if parsed.exclude_domains and any(_host_matches(h, d) for d in parsed.exclude_domains):
         return False
+    norm_fields: list[str] | None = None
+    if parsed.exact_phrases or parsed.verbatim:
+        norm_fields = [_normalize_text(f) for f in (title, snippet, url) if f]
     if parsed.exact_phrases:
-        haystack = " ".join(f"{title} {snippet} {url}".lower().split())
         for phrase in parsed.exact_phrases:
-            if phrase.lower() not in haystack:
+            norm_phrase = _normalize_text(phrase)
+            if norm_phrase and not any(_boundary_match(norm_phrase, f) for f in norm_fields):
                 return False
     if parsed.verbatim:
-        needle = " ".join(parsed.clean_query.replace('"', " ").split()).lower()
-        if needle and not any(
-            needle in " ".join(field.lower().split())
-            for field in (title, snippet, url)
-            if field
-        ):
-            return False
+        for m in _TOKEN_RE.finditer(parsed.clean_query or ""):
+            neg_q, quoted, bare = m.group(1), m.group(2), m.group(3)
+            if quoted is not None:
+                if neg_q == "-":
+                    continue
+                norm_phrase = _normalize_text(quoted)
+                if norm_phrase and not any(_boundary_match(norm_phrase, f) for f in norm_fields):
+                    return False
+                continue
+            if bare and _is_operator_token(bare):
+                continue
+            norm_tok = _normalize_text(bare or "")
+            if norm_tok and not any(_boundary_match(norm_tok, f) for f in norm_fields):
+                return False
     if parsed.exclude_terms:
-        text_hay = " ".join(f"{title} {snippet}".lower().split())
+        text_fields = [_normalize_text(f) for f in (title, snippet) if f]
         for term in parsed.exclude_terms:
-            if re.search(r"(?<![a-z0-9])" + re.escape(term.lower()) + r"(?![a-z0-9])", text_hay):
+            norm_term = _normalize_text(term)
+            if norm_term and any(_boundary_match(norm_term, f) for f in text_fields):
                 return False
     if (parsed.after or parsed.before) and published:
         ref = now or datetime.now(timezone.utc)
