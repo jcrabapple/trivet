@@ -242,13 +242,13 @@ def _indie_query(query: str, opts: QueryOpts) -> str:
     low = query.lower()
     if any(tok in low for tok in ("site:", "blog", "essay", "notes", "personal")):
         return query
-    return f"{query} (blog OR essay OR notes)"
+    return f"{query} (blog OR essay OR notes)" if query else "(blog OR essay OR notes)"
 
 
 def _scoped_query(query: str, opts: QueryOpts, max_sites: int = 8) -> str:
     """Append compact site:/-site:/-term/date clauses for query-string engines."""
     base = _indie_query(query, opts)
-    parts = [base]
+    parts = [base] if base else []
     low = base.lower()
     if opts.include_domains and "site:" not in low:
         sites = [d for d in opts.include_domains if d and not d.endswith(".")][:max_sites]

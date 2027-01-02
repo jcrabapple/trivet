@@ -2634,17 +2634,32 @@ def _strip_operator(q: str, kind: str, val: str) -> str:
 
 def _quote_query(q: str, parsed_query=None) -> tuple[str, str]:
     """Build a quoted query for upstream exact-phrase retry, preserving non-phrase operators."""
-    clean = getattr(parsed_query, "clean_query", "") if parsed_query is not None else ""
-    bare = " ".join((clean or q).replace('"', " ").split())
+    if parsed_query is not None and (
+        getattr(parsed_query, "has_operators", False)
+        or getattr(parsed_query, "clean_query", "")
+    ):
+        clean = getattr(parsed_query, "clean_query", "")
+    else:
+        clean = q
+    bare = " ".join(clean.replace('"', " ").split())
     if not bare:
         return q, q
     parts: list[str] = [f'"{bare}"']
     if parsed_query is not None:
-        path_map = dict(getattr(parsed_query, "include_paths", ()) or ())
+        inc_by_dom: dict[str, list[str]] = {}
+        for dom, pref in getattr(parsed_query, "include_paths", ()) or ():
+            inc_by_dom.setdefault(dom, []).append(pref)
         for d in getattr(parsed_query, "include_domains", ()) or ():
-            parts.append(f"site:{d}{path_map.get(d, '')}")
+            prefs = inc_by_dom.get(d)
+            if prefs:
+                for pref in prefs:
+                    parts.append(f"site:{d}{pref}")
+            else:
+                parts.append(f"site:{d}")
         for d in getattr(parsed_query, "exclude_domains", ()) or ():
             parts.append(f"-site:{d}")
+        for dom, pref in getattr(parsed_query, "exclude_paths", ()) or ():
+            parts.append(f"-site:{dom}{pref}")
         for t in getattr(parsed_query, "exclude_terms", ()) or ():
             parts.append(f'-"{t}"' if " " in t else f"-{t}")
         if getattr(parsed_query, "after", ""):

@@ -26,7 +26,36 @@ _TLD_SUFFIX_RE = re.compile(r"^\.[a-z]{2,15}(?:\.[a-z]{2,10})?$")
 _DATE_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?$")
 # Tokenize keeping double-quoted phrases (and negated -"phrases") intact.
 _TOKEN_RE = re.compile(r'(-?)"([^"\n]+)"|(\S+)')
-_EXCL_TERM_RE = re.compile(r"^-([a-zA-Z0-9][a-zA-Z0-9._+#-]{1,40})$")
+_EXCL_TERM_RE = re.compile(r"^-([^\W_][\w.+#-]{1,40})$")
+_CLI_FLAG_RE = re.compile(r"^-[a-zA-Z0-9]{1,12}$")
+_CLI_COMMANDS = frozenset({
+    "apt", "apt-get", "awk", "base64", "bash", "bc", "bzip2", "cat", "chmod",
+    "chown", "clang", "cmake", "cp", "crontab", "curl", "cut", "dd", "df",
+    "diff", "dig", "dmesg", "dnf", "dpkg", "du", "env", "eza", "fd", "fdisk",
+    "ffmpeg", "ffprobe", "file", "find", "g++", "gcc", "gpg", "grep", "gunzip",
+    "gzip", "head", "helm", "hexdump", "ip", "iptables", "journalctl", "jq",
+    "kill", "kubectl", "less", "ln", "ls", "lsblk", "lscpu", "lsof", "lspci",
+    "lsusb", "make", "man", "mkdir", "mktemp", "modprobe", "mount", "mv",
+    "mysql", "nc", "ncat", "netstat", "nft", "nice", "nmap", "objdump",
+    "openssl", "pacman", "patch", "pgrep", "ping", "pkill", "ps", "psql",
+    "readelf", "readlink", "realpath", "rg", "rm", "rpm", "rsync", "scp",
+    "screen", "sed", "sh", "shred", "sort", "split", "ss", "ssh", "ssh-keygen",
+    "stat", "strace", "su", "sudo", "sysctl", "systemctl", "tail", "tar",
+    "tcpdump", "tee", "timeout", "tmux", "touch", "tr", "ufw", "ulimit",
+    "umount", "uname", "uniq", "unzip", "watch", "wc", "wget", "xargs", "xxd",
+    "xz", "yq", "yum", "zip", "zsh",
+})
+
+
+def _is_cli_flag(token: str, kept_tokens: list[str]) -> bool:
+    if not kept_tokens or not _CLI_FLAG_RE.match(token):
+        return False
+    i = len(kept_tokens) - 1
+    while i >= 0 and kept_tokens[i].startswith("-"):
+        i -= 1
+    if i < 0:
+        return False
+    return kept_tokens[i].lower() in _CLI_COMMANDS
 
 
 @dataclass(frozen=True)
@@ -38,6 +67,7 @@ class ParsedQuery:
     exact_phrases: tuple[str, ...] = ()
     exclude_terms: tuple[str, ...] = ()
     include_paths: tuple[tuple[str, str], ...] = ()  # (domain, /path-prefix)
+    exclude_paths: tuple[tuple[str, str], ...] = ()  # (domain, /path-prefix)
     after: str = ""            # YYYY-MM-DD
     before: str = ""           # YYYY-MM-DD
     verbatim: bool = False
@@ -47,7 +77,8 @@ class ParsedQuery:
         return bool(
             self.include_domains or self.exclude_domains
             or self.exact_phrases or self.exclude_terms
-            or self.include_paths or self.after or self.before
+            or self.include_paths or self.exclude_paths
+            or self.after or self.before
         )
 
     def provider_include(self) -> tuple[str, ...]:
@@ -85,6 +116,7 @@ class ParsedQuery:
             [p.lower() for p in self.exact_phrases],
             [t.lower() for t in self.exclude_terms],
             [list(pair) for pair in self.include_paths],
+            [list(pair) for pair in self.exclude_paths],
             self.after,
             self.before,
         ])
@@ -92,11 +124,20 @@ class ParsedQuery:
 
     def summary_chips(self) -> list[tuple[str, str]]:
         chips: list[tuple[str, str]] = []
-        path_map = dict(self.include_paths)
+        inc_by_dom: dict[str, list[str]] = {}
+        for dom, pref in self.include_paths:
+            inc_by_dom.setdefault(dom, []).append(pref)
         for d in self.include_domains:
-            chips.append(("site", d + path_map.get(d, "")))
+            prefs = inc_by_dom.get(d)
+            if prefs:
+                for pref in prefs:
+                    chips.append(("site", d + pref))
+            else:
+                chips.append(("site", d))
         for d in self.exclude_domains:
             chips.append(("-site", d))
+        for dom, pref in self.exclude_paths:
+            chips.append(("-site", dom + pref))
         for p in self.exact_phrases:
             chips.append(("exact", f'"{p}"'))
         for t in self.exclude_terms:
@@ -154,7 +195,9 @@ def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
 
     inc: list[str] = []
     inc_paths: list[tuple[str, str]] = []
+    inc_unscoped: set[str] = set()
     exc: list[str] = []
+    exc_paths: list[tuple[str, str]] = []
     phrases: list[str] = []
     exc_terms: list[str] = []
     after = ""
@@ -180,13 +223,19 @@ def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
             if target:
                 if target not in inc:
                     inc.append(target)
-                if path_pref and (target, path_pref) not in inc_paths:
-                    inc_paths.append((target, path_pref))
+                if path_pref:
+                    if (target, path_pref) not in inc_paths:
+                        inc_paths.append((target, path_pref))
+                else:
+                    inc_unscoped.add(target)
                 continue
         elif low.startswith("-site:") and len(bare) > 6:
-            target, _ = _parse_site_target(bare[6:])
+            target, path_pref = _parse_site_target(bare[6:])
             if target:
-                if target not in exc:
+                if path_pref:
+                    if (target, path_pref) not in exc_paths:
+                        exc_paths.append((target, path_pref))
+                elif target not in exc:
                     exc.append(target)
                 continue
         elif low.startswith("after:") and len(bare) > 6:
@@ -201,20 +250,23 @@ def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
                 continue
         else:
             em = _EXCL_TERM_RE.match(bare)
-            if em and ":" not in em.group(1):
+            if em and ":" not in em.group(1) and not _is_cli_flag(bare, kept_tokens):
                 term = em.group(1)
                 if term.lower() not in {t.lower() for t in exc_terms}:
                     exc_terms.append(term)
                 continue
         kept_tokens.append(bare)
 
+    if inc_unscoped:
+        inc_paths = [(d, p) for d, p in inc_paths if d not in inc_unscoped]
+    if exc:
+        exc_set = set(exc)
+        exc_paths = [(d, p) for d, p in exc_paths if d not in exc_set]
+
     if after and before and after > before:
         after, before = before, after
 
     clean = " ".join(kept_tokens).strip()
-    if not clean:
-        # e.g. user searched only "site:archlinux.org"
-        clean = raw
 
     return ParsedQuery(
         raw=raw,
@@ -224,6 +276,7 @@ def parse(raw_query: str, *, verbatim: bool = False) -> ParsedQuery:
         exact_phrases=tuple(phrases),
         exclude_terms=tuple(exc_terms),
         include_paths=tuple(inc_paths),
+        exclude_paths=tuple(exc_paths),
         after=after,
         before=before,
         verbatim=verbatim,
@@ -238,6 +291,14 @@ def _host_matches(host: str, target: str) -> bool:
     return host == target or host.endswith("." + target)
 
 
+def _path_matches(url_path: str, prefix: str) -> bool:
+    p = (url_path or "/").lower()
+    pref = prefix.lower().rstrip("/")
+    if not pref:
+        return True
+    return p == pref or p.startswith(pref + "/")
+
+
 def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
                 title: str = "", snippet: str = "",
                 published: str | None = None,
@@ -246,17 +307,29 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
     if parsed is None or not (parsed.has_operators or parsed.verbatim):
         return True
     h = hosts.clean_host(host, url)
-    if parsed.include_domains and not any(_host_matches(h, d) for d in parsed.include_domains):
-        return False
-    if parsed.include_paths and url:
+    if parsed.include_paths or parsed.exclude_paths:
         try:
-            u_path = (urlsplit(url).path or "/").lower()
+            u_path = (urlsplit(url).path or "/").lower() if url else "/"
         except ValueError:
             u_path = "/"
-        for dom, pref in parsed.include_paths:
-            if _host_matches(h, dom) and not u_path.startswith(pref.lower()):
-                return False
+    else:
+        u_path = "/"
+    if parsed.include_domains or parsed.include_paths:
+        path_domains = {dom for dom, _ in parsed.include_paths}
+        unscoped_domains = [d for d in parsed.include_domains if d not in path_domains]
+        matched_domain = any(_host_matches(h, d) for d in unscoped_domains)
+        matched_path = any(
+            _host_matches(h, dom) and _path_matches(u_path, pref)
+            for dom, pref in parsed.include_paths
+        )
+        if not (matched_domain or matched_path):
+            return False
     if parsed.exclude_domains and any(_host_matches(h, d) for d in parsed.exclude_domains):
+        return False
+    if parsed.exclude_paths and any(
+        _host_matches(h, dom) and _path_matches(u_path, pref)
+        for dom, pref in parsed.exclude_paths
+    ):
         return False
     if parsed.exact_phrases:
         haystack = " ".join(f"{title} {snippet} {url}".lower().split())
@@ -274,7 +347,7 @@ def matches_hit(parsed: ParsedQuery | None, host: str, url: str,
     if parsed.exclude_terms:
         text_hay = " ".join(f"{title} {snippet}".lower().split())
         for term in parsed.exclude_terms:
-            if re.search(r"(?<![a-z0-9])" + re.escape(term.lower()) + r"(?![a-z0-9])", text_hay):
+            if re.search(r"(?<!\w)" + re.escape(term.lower()) + r"(?!\w)", text_hay):
                 return False
     if (parsed.after or parsed.before) and published:
         ref = now or datetime.now(timezone.utc)
