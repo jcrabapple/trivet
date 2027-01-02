@@ -54,7 +54,8 @@ import thumb_proxy
 from merge import MergedHit, engine_consensus, merge
 from providers import (BY_NAME, DEFAULT_ENGINES, SPECS, EngineResult, QueryOpts,
                        available, key_for, load_env, load_env_with_sources,
-                       parse_age_hours, parse_duration_seconds, run_engine)
+                       parse_age_hours, parse_duration_seconds,
+                       parse_signed_age_hours, run_engine)
 
 PER_CHOICES = (10, 20, 30)
 IMAGE_PER_DEFAULT = 24
@@ -764,7 +765,8 @@ def _count_blocked(merged: list, user_rules: dict[str, str],
                    capsule: capsules.Capsule | None = None,
                    parsed: query_parser.ParsedQuery | None = None,
                    img_size: str = "",
-                   duration: str = "") -> int:
+                   duration: str = "",
+                   check_dates: bool = True) -> int:
     if not user_rules:
         return 0
     n = 0
@@ -773,7 +775,8 @@ def _count_blocked(merged: list, user_rules: dict[str, str],
             continue
         if parsed is not None and not query_parser.matches_hit(
                 parsed, h.domain, h.url, h.title or "", h.snippet or "",
-                getattr(h, "published", None)):
+                getattr(h, "published", None) if check_dates else None,
+                check_dates=check_dates):
             continue
         if img_size and not _img_size_ok(h, img_size):
             continue
@@ -870,7 +873,7 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                                     user_rules=user_rules, capsule=active_cap,
                                     parsed_query=parsed, domain_affinity=affinity_map,
                                     img_size=img_size, duration=duration, order=sort_order)
-            blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
+            blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration, check_dates=(mode != "images")) if personalized else 0
             return {"results": engines, "merged": merged, "ranked": ranked,
                     "reps": reps, "user_rules": user_rules,
                     "blocked_count": blocked, "parsed_query": parsed,
@@ -964,7 +967,7 @@ async def search(query: str, engine_names: list[str], page: int, per: int,
                             user_rules=user_rules, capsule=active_cap,
                             parsed_query=parsed, domain_affinity=affinity_map,
                             img_size=img_size, duration=duration, order=sort_order)
-    blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration) if personalized else 0
+    blocked = _count_blocked(merged, saved_rules, active_cap, parsed, img_size=img_size, duration=duration, check_dates=(mode != "images")) if personalized else 0
     return {"results": results, "merged": merged, "ranked": ranked, "reps": reps,
             "user_rules": user_rules, "blocked_count": blocked, "parsed_query": parsed,
             "personalized": personalized,
@@ -990,9 +993,12 @@ def _apply_order(ranked: list[ranking.Ranked], order: str,
         indexed = []
         for idx, item in enumerate(ranked):
             pin_tier = 0 if _is_pinned(item, user_rules) else 1
-            age = parse_age_hours(getattr(item.hit, "published", None), now=now)
-            indexed.append(((pin_tier, 0 if age is not None else 1,
-                             age if age is not None else 0.0, idx), item))
+            age = parse_signed_age_hours(getattr(item.hit, "published", None), now=now)
+            if age is None or age < 0.0:
+                date_tier, sort_age = 1, 0.0
+            else:
+                date_tier, sort_age = 0, age
+            indexed.append(((pin_tier, date_tier, sort_age, idx), item))
         indexed.sort(key=lambda pair: pair[0])
         return [item for _, item in indexed]
     if order == "website":
@@ -1065,7 +1071,8 @@ def _order_media(merged: list, reps: dict | None = None,
             continue
         if parsed_query is not None and not query_parser.matches_hit(
                 parsed_query, h.domain, h.url, h.title or "", h.snippet or "",
-                getattr(h, "published", None) if use_published else None):
+                getattr(h, "published", None) if use_published else None,
+                check_dates=use_published):
             continue
         if hit_filter is not None and not hit_filter(h):
             continue
@@ -1107,8 +1114,10 @@ def _order_news(merged: list, reps: dict | None = None,
     now = time.time()
 
     def _recency_delta(h) -> float:
-        age = parse_age_hours(h.published, now=now)
-        return 0.0015 if age is None else (0.018 / (1.0 + age / 36.0))
+        age = parse_signed_age_hours(h.published, now=now)
+        if age is None or age < 0.0:
+            return 0.0015
+        return 0.018 / (1.0 + age / 36.0)
 
     ranked = _order_media(
         merged, reps, user_rules=user_rules, parsed_query=parsed_query,

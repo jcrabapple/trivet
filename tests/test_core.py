@@ -1205,17 +1205,29 @@ def test_order_news_rules_reputation_date_bounds_and_recency(env, monkeypatch):
     assert now_calls == 1
     assert "https://blocked.example/1" not in by_url
     assert "https://old.example/2" not in by_url
-    # Pin-first beats fresh; list-source malware flag is exempt on pinned domain; unknown age adds 0.0015.
+    # Strict after: rejects undated hits even when pinned.
+    assert "https://pinned.example/3" not in by_url
     assert urls == [
-        "https://pinned.example/3",
         "https://fresh.example/4",
         "https://flagged.example/5",
     ]
-    assert by_url["https://pinned.example/3"].score == pytest.approx(0.005 + 0.020 + 0.0015)
     # 36h age -> 0.018 / (1 + 36/36) = 0.009 recency bonus.
     assert by_url["https://fresh.example/4"].score == pytest.approx(0.020 + 0.009)
     # Adguard malware penalty (-0.010) applies to flagged.example.
     assert by_url["https://flagged.example/5"].score == pytest.approx(0.020 + 0.009 - 0.010)
+
+    # Without date bounds, undated pinned hits pass; list-source malware flag is exempt on pinned domain; unknown age adds 0.0015.
+    unfiltered = app_mod._order_news(
+        [blocked, pinned_list_flagged, fresh, flagged_adguard],
+        reps=reps, user_rules=user_rules, parsed_query=qp_mod.parse("kernel"),
+    )
+    unfiltered_by_url = {r.hit.url: r for r in unfiltered}
+    assert [r.hit.url for r in unfiltered] == [
+        "https://pinned.example/3",
+        "https://fresh.example/4",
+        "https://flagged.example/5",
+    ]
+    assert unfiltered_by_url["https://pinned.example/3"].score == pytest.approx(0.005 + 0.020 + 0.0015)
 
 
 def test_strip_leading_title_cleans_duplicated_headlines(env):
@@ -2675,20 +2687,20 @@ def test_query_parser_operators_and_local_enforcement(env):
                               "Podman Containers", "No phrase here.", "2025-05-10", now=fixed_now)
     assert not qp.matches_hit(p, "docs.podman.io", "https://docs.podman.io/old",
                               "Podman Quadlet Unit Guide", "Old release.", "2023-01-15", now=fixed_now)
-    # Undated page is kept rather than falsely penalized for missing metadata.
-    assert qp.matches_hit(p, "docs.podman.io", "https://docs.podman.io/undated",
-                          "Podman Quadlet Unit Guide", "Undated doc.", None, now=fixed_now)
+    # Undated page is rejected when explicit after:/before: bounds are active.
+    assert not qp.matches_hit(p, "docs.podman.io", "https://docs.podman.io/undated",
+                              "Podman Quadlet Unit Guide", "Undated doc.", None, now=fixed_now)
 
     hits = [
         MergedHit(title="Podman Quadlet Unit Guide", url="https://docs.podman.io/a",
                   snippet="Systemd quadlet unit reference.", engines=["brave"], score=0.016,
-                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+                  best_rank=1, published="2025-05-10", sources=[{"e": "brave", "r": 1, "s": None}]),
         MergedHit(title="Podman Quadlet Unit on Medium", url="https://medium.com/b",
                   snippet="Systemd quadlet unit blog.", engines=["brave"], score=0.020,
-                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+                  best_rank=1, published="2025-05-10", sources=[{"e": "brave", "r": 1, "s": None}]),
         MergedHit(title="Podman Basics", url="https://docs.podman.io/c",
                   snippet="Containers without phrase.", engines=["brave"], score=0.020,
-                  best_rank=1, sources=[{"e": "brave", "r": 1, "s": None}]),
+                  best_rank=1, published="2025-05-10", sources=[{"e": "brave", "r": 1, "s": None}]),
     ]
     ranked = ranking.rank(hits, p.raw, parsed_query=p)
     assert [r.hit.url for r in ranked] == ["https://docs.podman.io/a"]
@@ -7843,4 +7855,165 @@ def test_search_rss_feed_token_auth_and_revocation(env, monkeypatch):
     assert open_page.status_code == 200
     open_rss = re.search(r'<a href="([^"]+)" title="Export as RSS">', open_page.text)
     assert open_rss and "token=" not in open_rss.group(1)
+
+
+def test_strict_date_bounds_reject_undated_unparseable_and_future_dates(env):
+    from datetime import datetime, timezone
+    qp = _fresh("query_parser")
+    fixed_now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+    p_after = qp.parse("kernel after:2026-06-01")
+    p_before = qp.parse("kernel before:2026-06-15")
+    p_plain = qp.parse("kernel site:lwn.net")
+
+    # Undated and unparseable hits are rejected when after: or before: is set.
+    assert not qp.matches_hit(p_after, "lwn.net", "https://lwn.net/1", "Kernel", "notes", None, now=fixed_now)
+    assert not qp.matches_hit(p_after, "lwn.net", "https://lwn.net/2", "Kernel", "notes", "", now=fixed_now)
+    assert not qp.matches_hit(p_after, "lwn.net", "https://lwn.net/3", "Kernel", "notes", "not-a-date", now=fixed_now)
+    assert not qp.matches_hit(p_before, "lwn.net", "https://lwn.net/4", "Kernel", "notes", None, now=fixed_now)
+    assert not qp.matches_hit(p_before, "lwn.net", "https://lwn.net/5", "Kernel", "notes", "garbage", now=fixed_now)
+
+    # Unfiltered (no after:/before:) queries still accept undated hits.
+    assert qp.matches_hit(p_plain, "lwn.net", "https://lwn.net/6", "Kernel", "notes", None, now=fixed_now)
+
+    # Future timestamps fail before: checks (UTC Z, naive UTC, and timezone offset).
+    assert not qp.matches_hit(p_before, "lwn.net", "https://lwn.net/f1", "Kernel", "notes",
+                              "2026-06-16T00:00:00Z", now=fixed_now)
+    assert not qp.matches_hit(p_before, "lwn.net", "https://lwn.net/f2", "Kernel", "notes",
+                              "2026-06-20T08:00:00", now=fixed_now)
+    assert not qp.matches_hit(p_before, "lwn.net", "https://lwn.net/f3", "Kernel", "notes",
+                              "2026-06-15T22:00:00-05:00", now=fixed_now)  # 2026-06-16T03:00:00Z
+    # Boundary day on or before before: passes.
+    assert qp.matches_hit(p_before, "lwn.net", "https://lwn.net/ok", "Kernel", "notes",
+                          "2026-06-15T10:00:00Z", now=fixed_now)
+    assert qp.matches_hit(p_after, "lwn.net", "https://lwn.net/rel", "Kernel", "notes",
+                          "3h ago", now=fixed_now)
+    assert qp.matches_hit(p_after, "lwn.net", "https://lwn.net/today", "Kernel", "notes",
+                          "today", now=fixed_now)
+
+
+def test_parse_age_hours_common_relative_strings_and_signed_future(env):
+    from datetime import datetime, timezone
+    providers = _fresh("providers")
+    ref = datetime(2026, 11, 11, 6, 0, 0, tzinfo=timezone.utc).timestamp()
+
+    assert providers.parse_age_hours("today", now=ref) == pytest.approx(0.0)
+    assert providers.parse_age_hours("Today", now=ref) == pytest.approx(0.0)
+    assert providers.parse_age_hours("an hour ago", now=ref) == pytest.approx(1.0)
+    assert providers.parse_age_hours("a day ago", now=ref) == pytest.approx(24.0)
+    assert providers.parse_age_hours("a minute ago", now=ref) == pytest.approx(1 / 60)
+    assert providers.parse_age_hours("a week ago", now=ref) == pytest.approx(168.0)
+    assert providers.parse_age_hours("a month ago", now=ref) == pytest.approx(730.0)
+    assert providers.parse_age_hours("a year ago", now=ref) == pytest.approx(8760.0)
+    assert providers.parse_age_hours("3h ago", now=ref) == pytest.approx(3.0)
+    assert providers.parse_age_hours("2d ago", now=ref) == pytest.approx(48.0)
+    assert providers.parse_age_hours("5m ago", now=ref) == pytest.approx(5 / 60)
+    assert providers.parse_age_hours("30s ago", now=ref) == pytest.approx(30 / 3600)
+    assert providers.parse_age_hours("2w ago", now=ref) == pytest.approx(336.0)
+    assert providers.parse_age_hours("1y ago", now=ref) == pytest.approx(8760.0)
+    assert providers.parse_age_hours("5ms ago", now=ref) is None
+
+    # Round-trip fmt_news_age output back through parse_age_hours.
+    assert providers.parse_age_hours(providers.fmt_news_age("3 hours ago", now=ref), now=ref) == pytest.approx(3.0)
+    assert providers.parse_age_hours(providers.fmt_news_age("2 days ago", now=ref), now=ref) == pytest.approx(48.0)
+
+    # Signed helper preserves negative offsets for future dates; clamped helper stays non-negative.
+    assert providers.parse_signed_age_hours("2026-11-11T08:00:00Z", now=ref) == pytest.approx(-2.0)
+    assert providers.parse_age_hours("2026-11-11T08:00:00Z", now=ref) == 0.0
+    assert providers.fmt_news_age("2026-11-11T08:00:00Z", now=ref) == "just now"
+
+
+def test_derived_time_range_no_truncation(env):
+    from datetime import datetime, timezone
+    qp = _fresh("query_parser")
+    ref = datetime(2026, 6, 15, 0, 0, 0, tzinfo=timezone.utc)
+
+    assert qp.parse("q after:2026-06-14").derived_time_range(now=ref) == "day"    # 1.0d
+    assert qp.parse("q after:2026-06-13").derived_time_range(now=ref) == "week"   # 2.0d
+    assert qp.parse("q after:2026-06-08").derived_time_range(now=ref) == "week"   # 7.0d
+    assert qp.parse("q after:2026-06-07").derived_time_range(now=ref) == "month"  # 8.0d
+    assert qp.parse("q after:2026-05-16").derived_time_range(now=ref) == "month"  # 30.0d
+    assert qp.parse("q after:2026-05-14").derived_time_range(now=ref) == "year"   # 32.0d
+    assert qp.parse("q after:2025-06-15").derived_time_range(now=ref) == "year"   # 365.0d
+    assert qp.parse("q after:2025-06-14").derived_time_range(now=ref) == "any"    # 366.0d
+    # 1.5 days ago must not truncate to "day".
+    ref_noon = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+    assert qp.parse("q after:2026-06-14").derived_time_range(now=ref_noon) == "week"
+
+
+def test_web_adapters_populate_published_dates(env):
+    import asyncio
+    import httpx
+    providers = _fresh("providers")
+    opts = providers.QueryOpts()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "api.keenable.ai":
+            return httpx.Response(200, json={"results": [
+                {"title": "K1", "url": "https://k.example/1", "snippet": "s1", "published_date": "2026-05-01"},
+                {"title": "K2", "url": "https://k.example/2", "snippet": "s2", "date": "2d ago"},
+            ]})
+        if host == "api.linkup.so":
+            return httpx.Response(200, json={"results": [
+                {"name": "L1", "url": "https://l.example/1", "content": "c1", "publishedDate": "2026-05-02T10:00:00Z"},
+                {"name": "L2", "url": "https://l.example/2", "content": "c2", "date": "2026-05-03"},
+            ]})
+        if host == "google.serper.dev":
+            return httpx.Response(200, json={"organic": [
+                {"title": "S1", "link": "https://s.example/1", "snippet": "s1", "date": "3 days ago"},
+            ]})
+        if host == "api.firecrawl.dev":
+            return httpx.Response(200, json={"data": {"web": [
+                {"title": "F1", "url": "https://f.example/1", "description": "d1", "date": "2026-05-04"},
+                {"title": "F2", "url": "https://f.example/2", "description": "d2", "publishedDate": "2026-05-05"},
+            ]}})
+        raise AssertionError(f"unexpected host: {host}")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            k_hits, _ = await providers.keenable(client, "test", 5, "k-key", opts)
+            l_hits, _ = await providers.linkup(client, "test", 5, "l-key", opts)
+            s_hits, _ = await providers.serper(client, "test", 5, "s-key", opts)
+            f_hits, _ = await providers.firecrawl(client, "test", 5, "f-key", opts)
+            return k_hits, l_hits, s_hits, f_hits
+
+    k_hits, l_hits, s_hits, f_hits = asyncio.run(run())
+    assert [h.published for h in k_hits] == ["2026-05-01", "2d ago"]
+    assert [h.published for h in l_hits] == ["2026-05-02T10:00:00Z", "2026-05-03"]
+    assert [h.published for h in s_hits] == ["3 days ago"]
+    assert [h.published for h in f_hits] == ["2026-05-04", "2026-05-05"]
+
+
+def test_future_dates_do_not_outrank_current_pages_or_break_scoring(env):
+    from merge import MergedHit
+    app_mod = _fresh("app")
+    ranking = _fresh("ranking")
+
+    future_hit = MergedHit(
+        title="Future Article", url="https://future.example/1",
+        snippet="python asyncio guide future", engines=["brave"],
+        score=0.020, best_rank=1, published="2099-01-01T00:00:00Z",
+    )
+    recent_hit = MergedHit(
+        title="Current Article", url="https://recent.example/2",
+        snippet="python asyncio guide current", engines=["brave"],
+        score=0.020, best_rank=2, published="2 hours ago",
+    )
+
+    # Recency order places current pages ahead of future-dated pages.
+    rec_web = app_mod._rank_for_mode("web", [future_hit, recent_hit], "python asyncio", "v1", None, order="recency")
+    assert [r.hit.url for r in rec_web] == ["https://recent.example/2", "https://future.example/1"]
+
+    # News ranking gives future-dated hit the neutral delta rather than beating a 2h-old story.
+    news_ranked = app_mod._order_news([future_hit, recent_hit])
+    assert [r.hit.url for r in news_ranked] == ["https://recent.example/2", "https://future.example/1"]
+
+    # Feature scoring leaves future-dated hit with neutral freshness (0.0) and non-negative published_days.
+    ranked_v1 = ranking.rank([future_hit, recent_hit], "python asyncio")
+    by_url = {r.hit.url: r for r in ranked_v1}
+    assert by_url["https://future.example/1"].features.fresh == 0.0
+    assert by_url["https://future.example/1"].features.published_days is None
+    assert by_url["https://recent.example/2"].features.fresh > 0.0
+
 
